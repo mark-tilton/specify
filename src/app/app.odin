@@ -60,9 +60,6 @@ Session_Snapshot :: struct {
 	show_block_metadata: bool   `json:"show_block_metadata"`,
 	font_size_px:        f32    `json:"font_size_px"`,
 
-	capture_open:       bool   `json:"capture_open"`,
-	capture_text:       string `json:"capture_text"`,
-
 	cmd_open:           bool   `json:"cmd_open"`,
 	cmd_text:           string `json:"cmd_text"`,
 
@@ -101,10 +98,6 @@ App_State :: struct {
 	explorer_open:            bool,
 	help_open:                bool,
 	show_block_metadata:      bool,
-
-	capture_open:             bool,
-	capture_buf:              [2048]u8,
-	capture_len:              i32,
 
 	cmd_open:                 bool,
 	cmd_buf:                  [256]u8,
@@ -175,8 +168,6 @@ save_reload_snapshot :: proc(app: ^App_State, host: ^shared.Host_API) {
 		help_open           = app.help_open,
 		show_block_metadata = app.show_block_metadata,
 		font_size_px        = app.renderer.atlas.base_px,
-		capture_open       = app.capture_open,
-		capture_text       = shared.get_fixed_str(app.capture_buf[:], app.capture_len),
 		cmd_open           = app.cmd_open,
 		cmd_text           = shared.get_fixed_str(app.cmd_buf[:], app.cmd_len),
 		picker_open        = app.picker_open,
@@ -443,8 +434,11 @@ execute_command :: proc(app: ^App_State, host: ^shared.Host_API, raw_cmd: string
 		return
 	}
 	if cmd == "capture" || cmd == "c" {
-		app.capture_open = true
-		app.capture_len = 0
+		editor.buffer_insert_block_below(&app.buf, app.db)
+		_, _, pane_w, pane_h := editor_pane_bounds(app, host)
+		editor.buffer_relayout(&app.buf, &app.renderer, pane_w, app.show_block_metadata)
+		editor.buffer_ensure_cursor_visible(&app.buf, pane_h)
+		refresh_sidebar_caches(app)
 		return
 	}
 	if cmd == "inbox" {
@@ -685,8 +679,6 @@ app_init :: proc "c" (host: ^shared.Host_API) -> rawptr {
 			_ = ui.atlas_set_base_size(&app.renderer.atlas, snap.font_size_px, host.dpi_scale)
 			app.buf.layout_width = -1
 		}
-		app.capture_open = snap.capture_open
-		shared.set_fixed_str(app.capture_buf[:], &app.capture_len, snap.capture_text)
 		app.cmd_open = snap.cmd_open
 		shared.set_fixed_str(app.cmd_buf[:], &app.cmd_len, snap.cmd_text)
 		app.picker_open = snap.picker_open
@@ -841,7 +833,7 @@ app_event :: proc "c" (state: rawptr, host: ^shared.Host_API, event: ^sdl.Event)
 						return
 					}
 				}
-			} else if !app.capture_open && !app.cmd_open && !app.picker_open && !app.help_open && !app.answer_open {
+			} else if !app.cmd_open && !app.picker_open && !app.help_open && !app.answer_open {
 				px, py, _, _ := editor_pane_bounds(app, host)
 				editor.buffer_click_at(&app.buf, app.db, &app.renderer, mx - px, my - py)
 				host.needs_redraw = true
@@ -859,11 +851,6 @@ app_event :: proc "c" (state: rawptr, host: ^shared.Host_API, event: ^sdl.Event)
 
 		if app.answer_open {
 			append_to_fixed_buf(app.answer_buf[:], &app.answer_len, txt)
-			host.needs_redraw = true
-			return
-		}
-		if app.capture_open {
-			append_to_fixed_buf(app.capture_buf[:], &app.capture_len, txt)
 			host.needs_redraw = true
 			return
 		}
@@ -970,43 +957,6 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 			app.answer_is_comment = false
 			app.answer_len = 0
 			app.answer_payload_len = 0
-			host.needs_redraw = true
-		}
-		return
-	}
-
-	if app.capture_open {
-		switch key {
-		case sdl.K_ESCAPE:
-			app.capture_open = false
-			app.capture_len = 0
-			host.needs_redraw = true
-		case sdl.K_BACKSPACE:
-			backspace_fixed_buf(app.capture_buf[:], &app.capture_len)
-			host.needs_redraw = true
-		case sdl.K_RETURN, sdl.K_KP_ENTER:
-			body := strings.trim_space(shared.get_fixed_str(app.capture_buf[:], app.capture_len))
-			if len(body) > 0 {
-				if app.buf.page.slug == "inbox" {
-					after_id := editor.has_cursor_block(&app.buf) ? editor.current_block_id(&app.buf) : ""
-					new_id := vault.capture_crumb_at(app.db, body, after_id, context.temp_allocator)
-					refresh_sidebar_caches(app)
-					editor.buffer_reload_preserving_state(&app.buf, app.db)
-					editor.buffer_restore_cursor(&app.buf, new_id, 0)
-					_, _, pane_w, pane_h := editor_pane_bounds(app, host)
-					editor.buffer_relayout(&app.buf, &app.renderer, pane_w, app.show_block_metadata)
-					editor.buffer_ensure_cursor_visible(&app.buf, pane_h)
-				} else {
-					_ = vault.capture_crumb(app.db, body, context.temp_allocator)
-					refresh_sidebar_caches(app)
-					if app.buf.page.slug == "stream" {
-						editor.buffer_reload_preserving_state(&app.buf, app.db)
-					}
-				}
-				set_toast(app, "captured crumb -> inbox (agy notified)")
-			}
-			app.capture_open = false
-			app.capture_len = 0
 			host.needs_redraw = true
 		}
 		return
@@ -1179,9 +1129,11 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 				host.needs_redraw = true
 				return
 			case sdl.K_C:
-				app.capture_open = true
-				app.capture_len = 0
+				editor.buffer_insert_block_below(&app.buf, app.db)
+				editor.buffer_relayout(&app.buf, &app.renderer, pane_w, app.show_block_metadata)
+				editor.buffer_ensure_cursor_visible(&app.buf, pane_h)
 				app.suppress_next_text_input = true
+				refresh_sidebar_caches(app)
 				host.needs_redraw = true
 				return
 			case sdl.K_A:
@@ -1537,8 +1489,6 @@ app_step :: proc "c" (state: rawptr, host: ^shared.Host_API) {
 
 	if app.answer_open {
 		render_answer_float(app, r, host)
-	} else if app.capture_open {
-		render_capture_float(app, r, host)
 	} else if app.picker_open {
 		render_picker_float(app, r, host)
 	} else if app.cmd_open {
@@ -1783,7 +1733,7 @@ render_page_buffer :: proc(
 	}
 
 	if len(app.buf.block_layouts) == 0 {
-		msg := app.buf.page.slug == "inbox" ? "Inbox is clear. Press i or <Space>c to write a block — agy will organize it into Pages." : "Press i or o to write your first block. Esc commits and wakes agy to organize Pages & propose refinements."
+		msg := app.buf.page.slug == "inbox" ? "Inbox is clear. Press i, <Space>o, or <Space>c to write a new block — agy will organize it into Pages." : "No blocks on this page yet. Press i, <Space>o, or <Space>c to create a new block in Inbox."
 		ui.draw_text(r, px + ui.GUTTER_TOTAL_W, title_screen_y + app.buf.title_h + 12.0, msg, ui.COL_FUJI_GRAY, .Regular)
 		return
 	}
@@ -2272,36 +2222,6 @@ render_answer_float :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host
 }
 
 @(private)
-render_capture_float :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API) {
-	fw := min(f32(620.0), max(host.logical_w - 40.0, 120.0))
-	m_reg := r.atlas.metrics[.Regular]
-	txt := shared.get_fixed_str(app.capture_buf[:], app.capture_len)
-	full := fmt.tprintf("> %s", txt)
-	max_w := max(fw - 24.0, max(m_reg.cell_w, 1.0))
-	lines := wrap_input_lines(r, full, max_w, .Regular)
-	line_count := max(len(lines), 1)
-	max_fh := max(host.logical_h * 0.6, f32(66.0) + m_reg.line_height)
-	fh := min(f32(66.0) + f32(line_count) * m_reg.line_height, max_fh)
-	fx := math.round((host.logical_w - fw) * 0.5)
-	fy := math.round(host.logical_h * 0.22)
-
-	ui.draw_box(r, fx, fy, fw, fh, ui.COL_SUMI0, ui.COL_SUMI6, 1.0)
-	ui.push_clip(r, fx + 1, fy + 1, fw - 2, fh - 2)
-	defer ui.pop_clip(r)
-
-	ui.draw_text(r, fx + 12, fy + 8, "capture crumb (<Space>c) — saves to vault.db without touching current page", ui.COL_CRYSTAL_BLUE, .Small)
-	ui.draw_rect(r, fx + 1, fy + 28, fw - 2, 1, ui.COL_SUMI4)
-
-	input_h := max(fh - 66.0, m_reg.line_height)
-	max_visible := max(int(math.floor((input_h + 0.01) / max(m_reg.line_height, 1.0))), 1)
-	ui.push_clip(r, fx + 10, fy + 34, fw - 20, max(fh - 60.0, 0))
-	_ = draw_wrapped_input_lines(r, fx + 12, fy + 36, max_w, lines[:], ui.COL_FUJI_WHITE, ui.COL_SPRING_GREEN, max_visible)
-	ui.pop_clip(r)
-
-	ui.draw_text(r, fx + 12, fy + fh - 22, "Enter: capture to inbox   Esc: cancel", ui.COL_FUJI_GRAY, .Small)
-}
-
-@(private)
 render_cmd_float :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API) {
 	fw := min(f32(500.0), host.logical_w - 40.0)
 	fh := f32(68.0)
@@ -2362,8 +2282,8 @@ render_help_float :: proc(r: ^ui.Renderer, host: ^shared.Host_API) {
 		{"i / a / Esc",         "edit block inline (Esc commits & wakes agy)"},
 		{"c{m} / C",            "change motion (cc, cw, cb, ce, c0, c$, ciw, caw)"},
 		{"o / O",               "open new line below / above in block"},
-		{"<Space>o / <Space>O", "insert new block below / above"},
-		{"<Space>c",            "capture context-free crumb -> inbox"},
+		{"<Space>o / <Space>O", "new block in Inbox (below / above in Inbox)"},
+		{"<Space>c",            "new block in Inbox (below current in Inbox)"},
 		{"<Space>a",            "run agy on current block immediately"},
 		{"<Space><Space>",      "fuzzy page & block picker"},
 		{"<Space>i",            "toggle Inbox / Stream"},

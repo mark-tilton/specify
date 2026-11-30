@@ -970,58 +970,32 @@ buffer_change_char :: proc(b: ^Page_Buffer, db: ^vault.DB) {
 	buffer_delete_range(b, db, pos, end_b)
 }
 
-// `<Space>o`: insert a brand-new block inline right below the current block (or into Stream/Inbox).
+// `<Space>o`: insert a brand-new block in Inbox (below current block if already in Inbox, or at top of Inbox otherwise).
 buffer_insert_block_below :: proc(b: ^Page_Buffer, db: ^vault.DB) {
 	if db == nil do return
 	buffer_flush_action(b, db)
 
-	slug := strings.clone(b.page.slug, context.temp_allocator)
-	if slug == "inbox" || slug == "stream" {
-		// In Stream/Inbox, create a brand-new unplaced block ready to type;
-		// agy runs once you finish typing and press Esc (so we don't fire on an empty string).
-		new_id := vault.capture_crumb(db, "", context.temp_allocator)
-		_ = buffer_load_page(b, db, slug)
-		buffer_restore_cursor(b, new_id, 0)
-		b.mode = .Insert
-		return
+	after_id := ""
+	if b.page.slug == "inbox" && has_cursor_block(b) {
+		after_id = strings.clone(b.page.items[b.cursor_item].block_id, context.temp_allocator)
 	}
-
-	insert_ord: i32 = 0
-	if has_cursor_block(b) {
-		insert_ord = b.page.items[b.cursor_item].ord + 1
-	} else if len(b.page.items) > 0 {
-		insert_ord = b.page.items[len(b.page.items) - 1].ord + 1
-	}
-
-	page_id := strings.clone(b.page.id, context.temp_allocator)
-	new_id := vault.create_block_inline(db, page_id, insert_ord, "", "prose", record_action = false, allocator = context.temp_allocator)
-	_ = buffer_load_page(b, db, slug)
+	new_id := vault.capture_crumb_at(db, "", after_id, context.temp_allocator)
+	_ = buffer_load_page(b, db, "inbox")
 	buffer_restore_cursor(b, new_id, 0)
 	b.mode = .Insert
 }
 
-// `<Space>O`: insert a brand-new block inline right above the current block (or into Stream/Inbox).
+// `<Space>O`: insert a brand-new block in Inbox (above current block if already in Inbox, or at top of Inbox otherwise).
 buffer_insert_block_above :: proc(b: ^Page_Buffer, db: ^vault.DB) {
 	if db == nil do return
 	buffer_flush_action(b, db)
 
-	slug := strings.clone(b.page.slug, context.temp_allocator)
-	if slug == "inbox" || slug == "stream" {
-		new_id := vault.capture_crumb(db, "", context.temp_allocator)
-		_ = buffer_load_page(b, db, slug)
-		buffer_restore_cursor(b, new_id, 0)
-		b.mode = .Insert
-		return
+	after_id := ""
+	if b.page.slug == "inbox" && has_cursor_block(b) && b.cursor_item > 0 {
+		after_id = strings.clone(b.page.items[b.cursor_item - 1].block_id, context.temp_allocator)
 	}
-
-	insert_ord: i32 = 0
-	if has_cursor_block(b) {
-		insert_ord = b.page.items[b.cursor_item].ord
-	}
-
-	page_id := strings.clone(b.page.id, context.temp_allocator)
-	new_id := vault.create_block_inline(db, page_id, insert_ord, "", "prose", record_action = false, allocator = context.temp_allocator)
-	_ = buffer_load_page(b, db, slug)
+	new_id := vault.capture_crumb_at(db, "", after_id, context.temp_allocator)
+	_ = buffer_load_page(b, db, "inbox")
 	buffer_restore_cursor(b, new_id, 0)
 	b.mode = .Insert
 }
