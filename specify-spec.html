@@ -23,11 +23,12 @@
     --emerald: #22c55e;
     --amber: #f59e0b;
     --rose: #f43f5e;
-    --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-    --font-mono: 'JetBrains Mono', 'Fira Code', 'Iosevka', 'Cascadia Code', ui-monospace, SFMono-Regular, Menlo, monospace;
+    --font-sans: 'JetBrains Mono', 'JetBrainsMono Nerd Font', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace;
+    --font-mono: 'JetBrains Mono', 'JetBrainsMono Nerd Font', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace;
   }
 
   * { box-sizing: border-box; }
+  button, input, textarea { font-family: inherit; }
   html, body {
     margin: 0;
     padding: 0;
@@ -1377,38 +1378,38 @@
 
                 <!-- Box 1: Static Scene Cache -->
                 <rect x="14" y="20" width="230" height="112" rx="9" fill="#131b2b" stroke="#38bdf8" stroke-width="1.4"/>
-                <text x="28" y="42" fill="#7dd3fc" font-family="monospace" font-size="11.5" font-weight="700">1. STATIC SCENE CACHE</text>
-                <text x="28" y="60" fill="#94a3b8" font-family="monospace" font-size="10">Offscreen GPUTexture (Retained)</text>
-                <text x="28" y="80" fill="#cbd5e1" font-family="sans-serif" font-size="11">• L0 Chrome + L1 Blocks + L2 Diffs</text>
-                <text x="28" y="98" fill="#cbd5e1" font-family="sans-serif" font-size="11">• Repainted ONLY on notify()/scroll</text>
-                <text x="28" y="116" fill="#22c55e" font-family="monospace" font-size="10">0% CPU/GPU on animation frames</text>
+                <text x="28" y="42" fill="#7dd3fc" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="11.5" font-weight="700">1. STATIC SCENE CACHE</text>
+                <text x="28" y="60" fill="#94a3b8" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="10">Offscreen GPUTexture (Retained)</text>
+                <text x="28" y="80" fill="#cbd5e1" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="11">• L0 Chrome + L1 Blocks + L2 Diffs</text>
+                <text x="28" y="98" fill="#cbd5e1" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="11">• Repainted ONLY on notify()/scroll</text>
+                <text x="28" y="116" fill="#22c55e" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="10">0% CPU/GPU on animation frames</text>
 
                 <!-- Box 2: Animation Scheduler -->
                 <rect x="14" y="156" width="230" height="108" rx="9" fill="#131b2b" stroke="#22c55e" stroke-width="1.4"/>
-                <text x="28" y="178" fill="#86efac" font-family="monospace" font-size="11.5" font-weight="700">2. ANIMATION SCHEDULER</text>
-                <text x="28" y="196" fill="#94a3b8" font-family="monospace" font-size="10">Layer L3 · ui.animated(id)</text>
-                <text x="28" y="216" fill="#cbd5e1" font-family="sans-serif" font-size="11">• Spring (x,y) agent cursors &amp; caret</text>
-                <text x="28" y="234" fill="#cbd5e1" font-family="sans-serif" font-size="11">• Damage = Union(prev, curr) + 2px</text>
-                <text x="28" y="252" fill="#f59e0b" font-family="monospace" font-size="10">Skips render/layout/prepaint!</text>
+                <text x="28" y="178" fill="#86efac" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="11.5" font-weight="700">2. ANIMATION SCHEDULER</text>
+                <text x="28" y="196" fill="#94a3b8" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="10">Layer L3 · ui.animated(id)</text>
+                <text x="28" y="216" fill="#cbd5e1" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="11">• Spring (x,y) agent cursors &amp; caret</text>
+                <text x="28" y="234" fill="#cbd5e1" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="11">• Damage = Union(prev, curr) + 2px</text>
+                <text x="28" y="252" fill="#f59e0b" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="10">Skips render/layout/prepaint!</text>
 
                 <!-- Box 3: Persistent Composited Surface -->
                 <rect x="292" y="46" width="286" height="190" rx="10" fill="#162033" stroke="#a78bfa" stroke-width="1.6"/>
-                <text x="308" y="70" fill="#c4b5fd" font-family="monospace" font-size="12" font-weight="700">3. PERSISTENT COMPOSITED FBO</text>
-                <text x="308" y="88" fill="#94a3b8" font-family="monospace" font-size="10">GPULoadOp.LOAD (NO full clear!)</text>
+                <text x="308" y="70" fill="#c4b5fd" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="12" font-weight="700">3. PERSISTENT COMPOSITED FBO</text>
+                <text x="308" y="88" fill="#94a3b8" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="10">GPULoadOp.LOAD (NO full clear!)</text>
                 <rect x="308" y="102" width="254" height="54" rx="6" fill="#0d1320" stroke="#22c55e" stroke-dasharray="4 3"/>
-                <text x="320" y="121" fill="#86efac" font-family="monospace" font-size="10.5">SetGPUScissor(damage_rect)</text>
-                <text x="320" y="138" fill="#cbd5e1" font-family="sans-serif" font-size="10.5">a) Blit Static Cache[damage_rect]</text>
-                <text x="320" y="151" fill="#cbd5e1" font-family="sans-serif" font-size="10.5">b) Draw ONLY intersecting L3 quads</text>
-                <text x="308" y="182" fill="#cbd5e1" font-family="sans-serif" font-size="11">Solves double/triple swapchain</text>
-                <text x="308" y="198" fill="#cbd5e1" font-family="sans-serif" font-size="11">buffer_age ghosting cleanly.</text>
-                <text x="308" y="220" fill="#7dd3fc" font-family="monospace" font-size="10.5">Touches &lt;1% screen pixels · &lt;0.1ms</text>
+                <text x="320" y="121" fill="#86efac" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="10.5">SetGPUScissor(damage_rect)</text>
+                <text x="320" y="138" fill="#cbd5e1" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="10.5">a) Blit Static Cache[damage_rect]</text>
+                <text x="320" y="151" fill="#cbd5e1" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="10.5">b) Draw ONLY intersecting L3 quads</text>
+                <text x="308" y="182" fill="#cbd5e1" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="11">Solves double/triple swapchain</text>
+                <text x="308" y="198" fill="#cbd5e1" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="11">buffer_age ghosting cleanly.</text>
+                <text x="308" y="220" fill="#7dd3fc" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="10.5">Touches &lt;1% screen pixels · &lt;0.1ms</text>
 
                 <!-- Box 4: Swapchain -->
                 <rect x="626" y="88" width="160" height="106" rx="9" fill="#131b2b" stroke="#fb923c" stroke-width="1.4"/>
-                <text x="642" y="114" fill="#fdba74" font-family="monospace" font-size="11.5" font-weight="700">4. SWAPCHAIN</text>
-                <text x="642" y="134" fill="#cbd5e1" font-family="sans-serif" font-size="11">BlitGPUTexture</text>
-                <text x="642" y="152" fill="#94a3b8" font-family="monospace" font-size="10">Wayland wl_surface</text>
-                <text x="642" y="170" fill="#86efac" font-family="monospace" font-size="10">120fps · 0% idle</text>
+                <text x="642" y="114" fill="#fdba74" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="11.5" font-weight="700">4. SWAPCHAIN</text>
+                <text x="642" y="134" fill="#cbd5e1" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="11">BlitGPUTexture</text>
+                <text x="642" y="152" fill="#94a3b8" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="10">Wayland wl_surface</text>
+                <text x="642" y="170" fill="#86efac" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="10">120fps · 0% idle</text>
 
                 <!-- Arrows -->
                 <path d="M 244 76 L 290 112" stroke="#38bdf8" stroke-width="1.8" fill="none" marker-end="url(#arrSky)"/>
@@ -1538,14 +1539,14 @@ composited_fbo     -> swapchain      : "Present (Wayland Vulkan)"</code></pre>
 
                 <!-- Left Rail: Input Top-Down -->
                 <line x1="68" y1="26" x2="68" y2="232" stroke="#f59e0b" stroke-width="2" marker-end="url(#arrDown)"/>
-                <text x="16" y="132" fill="#fcd34d" font-family="monospace" font-size="10.5" transform="rotate(-90 22 132)">INPUT DISPATCH (L5 → L0)</text>
+                <text x="16" y="132" fill="#fcd34d" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="10.5" transform="rotate(-90 22 132)">INPUT DISPATCH (L5 → L0)</text>
 
                 <!-- Right Rail: Composite Bottom-Up -->
                 <line x1="732" y1="236" x2="732" y2="30" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrUp)"/>
-                <text x="774" y="132" fill="#7dd3fc" font-family="monospace" font-size="10.5" transform="rotate(90 768 132)">GPU COMPOSITE (L0 → L5)</text>
+                <text x="774" y="132" fill="#7dd3fc" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="10.5" transform="rotate(90 768 132)">GPU COMPOSITE (L0 → L5)</text>
 
                 <!-- 6 Stacked Layer Bars -->
-                <g font-family="monospace" font-size="11">
+                <g font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="11">
                   <rect x="115" y="18" width="570" height="30" rx="6" fill="#231932" stroke="#a78bfa" stroke-width="1.3"/>
                   <text x="132" y="37" fill="#ddd6fe" font-weight="700">L5 · MODAL OVERLAYS</text>
                   <text x="345" y="37" fill="#94a3b8">:command · fuzzy finder · help · captures input</text>
@@ -1691,20 +1692,20 @@ gpu_flow   = "L0 -> L5 (L3 isolated to damage-rect partial pass)"</code></pre>
               <div class="viz-stage" style="padding: 8px;">
                 <svg viewBox="0 0 680 76" xmlns="http://www.w3.org/2000/svg">
                   <rect x="8" y="16" width="136" height="44" rx="6" fill="#131b2b" stroke="#22c55e"/>
-                  <text x="20" y="35" fill="#86efac" font-family="monospace" font-size="10" font-weight="700">Vim &lt;Esc&gt; Commit</text>
-                  <text x="20" y="50" fill="#94a3b8" font-family="monospace" font-size="9">blake3 diff batch</text>
+                  <text x="20" y="35" fill="#86efac" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="10" font-weight="700">Vim &lt;Esc&gt; Commit</text>
+                  <text x="20" y="50" fill="#94a3b8" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="9">blake3 diff batch</text>
 
                   <rect x="184" y="16" width="150" height="44" rx="6" fill="#131b2b" stroke="#38bdf8"/>
-                  <text x="196" y="35" fill="#7dd3fc" font-family="monospace" font-size="10" font-weight="700">Event Bus Debounce</text>
-                  <text x="196" y="50" fill="#94a3b8" font-family="monospace" font-size="9">10s idle | @mention</text>
+                  <text x="196" y="35" fill="#7dd3fc" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="10" font-weight="700">Event Bus Debounce</text>
+                  <text x="196" y="50" fill="#94a3b8" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="9">10s idle | @mention</text>
 
                   <rect x="374" y="16" width="136" height="44" rx="6" fill="#131b2b" stroke="#a78bfa"/>
-                  <text x="386" y="35" fill="#c4b5fd" font-family="monospace" font-size="10" font-weight="700">MCP Tool Turn</text>
-                  <text x="386" y="50" fill="#94a3b8" font-family="monospace" font-size="9">stream-json / ACP</text>
+                  <text x="386" y="35" fill="#c4b5fd" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="10" font-weight="700">MCP Tool Turn</text>
+                  <text x="386" y="50" fill="#94a3b8" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="9">stream-json / ACP</text>
 
                   <rect x="550" y="16" width="122" height="44" rx="6" fill="#131b2b" stroke="#fb923c"/>
-                  <text x="562" y="35" fill="#fdba74" font-family="monospace" font-size="10" font-weight="700">L2/L3 UI Update</text>
-                  <text x="562" y="50" fill="#94a3b8" font-family="monospace" font-size="9">cursor + diff card</text>
+                  <text x="562" y="35" fill="#fdba74" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="10" font-weight="700">L2/L3 UI Update</text>
+                  <text x="562" y="50" fill="#94a3b8" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="9">cursor + diff card</text>
 
                   <line x1="144" y1="38" x2="182" y2="38" stroke="#64748b" stroke-width="1.5"/>
                   <line x1="334" y1="38" x2="372" y2="38" stroke="#64748b" stroke-width="1.5"/>
@@ -1748,44 +1749,44 @@ gpu_flow   = "L0 -> L5 (L3 isolated to damage-rect partial pass)"</code></pre>
 
                 <!-- Human + Specify UI -->
                 <rect x="14" y="24" width="176" height="176" rx="9" fill="#131b2b" stroke="#22c55e" stroke-width="1.5"/>
-                <text x="28" y="48" fill="#86efac" font-family="monospace" font-size="11.5" font-weight="700">SPECIFY UI (ODIN)</text>
-                <text x="28" y="68" fill="#cbd5e1" font-family="sans-serif" font-size="11">• Human Vim Editor</text>
-                <text x="28" y="86" fill="#cbd5e1" font-family="sans-serif" font-size="11">• L0–L5 Modal Stack</text>
-                <text x="28" y="104" fill="#cbd5e1" font-family="sans-serif" font-size="11">• L3 Floating Cursors</text>
-                <text x="28" y="122" fill="#cbd5e1" font-family="sans-serif" font-size="11">• L2 Accept/Reject</text>
+                <text x="28" y="48" fill="#86efac" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="11.5" font-weight="700">SPECIFY UI (ODIN)</text>
+                <text x="28" y="68" fill="#cbd5e1" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="11">• Human Vim Editor</text>
+                <text x="28" y="86" fill="#cbd5e1" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="11">• L0–L5 Modal Stack</text>
+                <text x="28" y="104" fill="#cbd5e1" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="11">• L3 Floating Cursors</text>
+                <text x="28" y="122" fill="#cbd5e1" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="11">• L2 Accept/Reject</text>
                 <rect x="26" y="140" width="152" height="46" rx="6" fill="#0d1320" stroke="#242e42"/>
-                <text x="36" y="159" fill="#7dd3fc" font-family="monospace" font-size="10">plan/&lt;slug&gt; worktree</text>
-                <text x="36" y="175" fill="#94a3b8" font-family="monospace" font-size="9.5">auto-commit + blake3</text>
+                <text x="36" y="159" fill="#7dd3fc" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="10">plan/&lt;slug&gt; worktree</text>
+                <text x="36" y="175" fill="#94a3b8" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="9.5">auto-commit + blake3</text>
 
                 <!-- Embedded MCP Server -->
                 <rect x="240" y="44" width="172" height="136" rx="9" fill="#162033" stroke="#38bdf8" stroke-width="1.5"/>
-                <text x="254" y="68" fill="#7dd3fc" font-family="monospace" font-size="11.5" font-weight="700">EMBEDDED MCP</text>
-                <text x="254" y="86" fill="#94a3b8" font-family="monospace" font-size="9.5">Unix Socket / Local HTTP</text>
-                <text x="254" y="108" fill="#cbd5e1" font-family="monospace" font-size="10">spec_read_block()</text>
-                <text x="254" y="125" fill="#cbd5e1" font-family="monospace" font-size="10">spec_set_cursor()</text>
-                <text x="254" y="142" fill="#cbd5e1" font-family="monospace" font-size="10">spec_suggest_*()</text>
-                <text x="254" y="159" fill="#cbd5e1" font-family="monospace" font-size="10">spec_propose_tasks()</text>
+                <text x="254" y="68" fill="#7dd3fc" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="11.5" font-weight="700">EMBEDDED MCP</text>
+                <text x="254" y="86" fill="#94a3b8" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="9.5">Unix Socket / Local HTTP</text>
+                <text x="254" y="108" fill="#cbd5e1" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="10">spec_read_block()</text>
+                <text x="254" y="125" fill="#cbd5e1" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="10">spec_set_cursor()</text>
+                <text x="254" y="142" fill="#cbd5e1" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="10">spec_suggest_*()</text>
+                <text x="254" y="159" fill="#cbd5e1" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="10">spec_propose_tasks()</text>
 
                 <!-- Headless Planning Agents -->
                 <rect x="462" y="18" width="150" height="92" rx="9" fill="#131b2b" stroke="#a78bfa" stroke-width="1.4"/>
-                <text x="476" y="40" fill="#c4b5fd" font-family="monospace" font-size="11" font-weight="700">PLANNING AGENTS</text>
-                <text x="476" y="59" fill="#7dd3fc" font-family="monospace" font-size="10">• agy (stream-json)</text>
-                <text x="476" y="76" fill="#c4b5fd" font-family="monospace" font-size="10">• claude (--resume)</text>
-                <text x="476" y="93" fill="#fdba74" font-family="monospace" font-size="10">• codex (app-server)</text>
+                <text x="476" y="40" fill="#c4b5fd" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="11" font-weight="700">PLANNING AGENTS</text>
+                <text x="476" y="59" fill="#7dd3fc" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="10">• agy (stream-json)</text>
+                <text x="476" y="76" fill="#c4b5fd" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="10">• claude (--resume)</text>
+                <text x="476" y="93" fill="#fdba74" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="10">• codex (app-server)</text>
 
                 <!-- Headless Builder Agents -->
                 <rect x="462" y="124" width="150" height="86" rx="9" fill="#131b2b" stroke="#fb923c" stroke-width="1.4"/>
-                <text x="476" y="146" fill="#fdba74" font-family="monospace" font-size="11" font-weight="700">BUILDER AGENTS</text>
-                <text x="476" y="165" fill="#cbd5e1" font-family="sans-serif" font-size="10.5">Execute tasks &amp; flag</text>
-                <text x="476" y="181" fill="#cbd5e1" font-family="sans-serif" font-size="10.5">spec drift via MCP</text>
-                <text x="476" y="198" fill="#86efac" font-family="monospace" font-size="9.5">spec_flag_drift()</text>
+                <text x="476" y="146" fill="#fdba74" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="11" font-weight="700">BUILDER AGENTS</text>
+                <text x="476" y="165" fill="#cbd5e1" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="10.5">Execute tasks &amp; flag</text>
+                <text x="476" y="181" fill="#cbd5e1" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="10.5">spec drift via MCP</text>
+                <text x="476" y="198" fill="#86efac" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="9.5">spec_flag_drift()</text>
 
                 <!-- Code Worktrees -->
                 <rect x="652" y="124" width="136" height="86" rx="9" fill="#0d1320" stroke="#fb923c" stroke-dasharray="4 3"/>
-                <text x="664" y="148" fill="#fdba74" font-family="monospace" font-size="10.5" font-weight="700">CODE WORKTREES</text>
-                <text x="664" y="168" fill="#cbd5e1" font-family="monospace" font-size="9.5">build/task-01</text>
-                <text x="664" y="184" fill="#cbd5e1" font-family="monospace" font-size="9.5">build/task-02</text>
-                <text x="664" y="199" fill="#94a3b8" font-family="sans-serif" font-size="9.5">Isolated per builder</text>
+                <text x="664" y="148" fill="#fdba74" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="10.5" font-weight="700">CODE WORKTREES</text>
+                <text x="664" y="168" fill="#cbd5e1" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="9.5">build/task-01</text>
+                <text x="664" y="184" fill="#cbd5e1" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="9.5">build/task-02</text>
+                <text x="664" y="199" fill="#94a3b8" font-family="'JetBrains Mono', 'JetBrainsMono Nerd Font', ui-monospace, monospace" font-size="9.5">Isolated per builder</text>
 
                 <!-- Connectors -->
                 <path d="M 190 112 L 238 112" stroke="#38bdf8" stroke-width="1.8" marker-start="url(#a1)" marker-end="url(#a1)"/>
