@@ -456,23 +456,50 @@ comment_by_id :: proc(app: ^App_State, id: i64) -> (vault.Comment, int, bool) {
 	return {}, -1, false
 }
 
-// While the editor has focus, the panel follows the cursor's section.
+// Byte distance from cursor to an anchor's range (0 when the cursor is inside it).
 @(private)
-follow_cursor_comment :: proc(app: ^App_State, secs: []vault.Section, anchors: []Anchor) {
+anchor_distance :: proc(a: Anchor, cursor: int) -> int {
+	if cursor < a.start do return a.start - cursor
+	last := a.end > a.start ? a.end - 1 : a.start
+	if cursor > last do return cursor - last
+	return 0
+}
+
+// While the editor has focus, select the comment under the cursor, or the closest one on the page.
+@(private)
+follow_cursor_comment :: proc(app: ^App_State, anchors: []Anchor) {
 	if app.focus != .Editor do return
-	if _, _, ok := comment_by_id(app, app.selected_comment); ok {
-		sec, has := cursor_section(app, secs)
-		cm, _, _ := comment_by_id(app, app.selected_comment)
-		if !has || cm.section == sec.key do return
-	}
-	sec, has := cursor_section(app, secs)
-	if !has do return
-	for a in ordered_comments(anchors) {
-		if app.comments_cache[a.comment].section == sec.key {
-			app.selected_comment = app.comments_cache[a.comment].id
-			return
+	ordered := ordered_comments(anchors)
+	if len(ordered) == 0 do return
+
+	cursor := app.buf.cursor
+	best := ordered[0]
+	best_dist := anchor_distance(best, cursor)
+	for a in ordered[1:] {
+		dist := anchor_distance(a, cursor)
+		if dist < best_dist {
+			best, best_dist = a, dist
+			continue
+		}
+		if dist > best_dist do continue
+
+		if dist == 0 {
+			if a.found != best.found {
+				if a.found do best = a
+				continue
+			}
+			a_span := a.end - a.start
+			best_span := best.end - best.start
+			if a_span != best_span {
+				if a_span < best_span do best = a
+				continue
+			}
+		}
+		if app.comments_cache[a.comment].id == app.selected_comment {
+			best = a
 		}
 	}
+	app.selected_comment = app.comments_cache[best.comment].id
 }
 
 @(private)
@@ -1448,7 +1475,11 @@ app_step :: proc "c" (state: rawptr, host: ^shared.Host_API) {
 	text := editor.buffer_text(&app.buf)
 	secs := vault.parse_sections(text, context.temp_allocator)
 	anchors := compute_anchors(app, secs[:])
-	follow_cursor_comment(app, secs[:], anchors[:])
+	follow_cursor_comment(app, anchors[:])
+	if app.replies_for != app.selected_comment {
+		app.replies_cache = vault.list_replies(app.db, app.selected_comment, virtual.arena_allocator(&app.cache_arena))
+		app.replies_for = app.selected_comment
+	}
 
 	if app.explorer_open do render_explorer(app, r, ph)
 	render_page(app, r, px, py, pw, ph, secs[:], anchors[:])
