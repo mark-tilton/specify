@@ -547,11 +547,54 @@ vis_card_width :: proc(pane_w: f32) -> f32 {
 // ============================================================================
 
 @(private)
+is_text_suggestion :: proc(kind: string) -> bool {
+	return kind == "suggestion" || kind == "grammar"
+}
+
+@(private)
+comment_option :: proc(options: string, opt_idx: int) -> (string, bool) {
+	if len(options) == 0 || opt_idx < 0 do return "", false
+	idx := 0
+	for line in strings.split_lines(options, context.temp_allocator) {
+		opt := strings.trim_space(line)
+		if len(opt) == 0 do continue
+		if idx == opt_idx do return opt, true
+		idx += 1
+	}
+	return "", false
+}
+
+@(private)
+accept_suggestion :: proc(app: ^App_State, cm: vault.Comment, opt_idx := 0) -> bool {
+	if !is_text_suggestion(cm.kind) do return false
+	replacement, has_opt := comment_option(cm.options, opt_idx)
+	if !has_opt {
+		set_toast(app, "no replacement option — press a to edit")
+		return false
+	}
+	text := editor.buffer_text(&app.buf)
+	secs := vault.parse_sections(text, context.temp_allocator)
+	ss, se := 0, len(text)
+	if si := vault.find_section(secs[:], cm.section); si >= 0 do ss, se = secs[si].start, secs[si].end
+	qs, qe, found := vault.find_quote(text, cm.quote, ss, se)
+	if !found || len(strings.trim_space(cm.quote)) == 0 {
+		set_toast(app, "quoted text not found in page")
+		return false
+	}
+	editor.buffer_replace_at(&app.buf, qs, qe, replacement)
+	save_page(app)
+	vault.add_reply(app.db, cm.id, "You", "human", fmt.tprintf("Accepted: %s", replacement))
+	vault.set_comment_status(app.db, cm.id, "approved")
+	vault.resolve_reports_for_comment(app.db, cm.id)
+	set_toast(app, cm.kind == "grammar" ? "fixed in the page" : "suggestion applied")
+	return true
+}
+
+@(private)
 insert_answer :: proc(app: ^App_State, cm: vault.Comment, raw_answer: string) {
 	answer := strings.trim_space(raw_answer)
 	if n, ok := strconv.parse_int(answer); ok && len(cm.options) > 0 {
-		opts := strings.split_lines(cm.options, context.temp_allocator)
-		if n >= 1 && n <= len(opts) do answer = strings.trim_space(opts[n - 1])
+		if opt, has_opt := comment_option(cm.options, n - 1); has_opt do answer = opt
 	}
 	if len(answer) == 0 do return
 
@@ -559,13 +602,14 @@ insert_answer :: proc(app: ^App_State, cm: vault.Comment, raw_answer: string) {
 	secs := vault.parse_sections(text, context.temp_allocator)
 	ss, se := 0, len(text)
 	if si := vault.find_section(secs[:], cm.section); si >= 0 do ss, se = secs[si].start, secs[si].end
-	if cm.kind == "grammar" {
-		if qs, qe, ok := vault.find_quote(text, cm.quote, ss, se); ok && len(cm.quote) > 0 {
+	if is_text_suggestion(cm.kind) {
+		if qs, qe, ok := vault.find_quote(text, cm.quote, ss, se); ok && len(strings.trim_space(cm.quote)) > 0 {
 			editor.buffer_replace_at(&app.buf, qs, qe, answer)
 			save_page(app)
 			vault.add_reply(app.db, cm.id, "You", "human", fmt.tprintf("Changed to: %s", answer))
 			vault.set_comment_status(app.db, cm.id, "answered")
-			set_toast(app, "fixed in the page")
+			vault.resolve_reports_for_comment(app.db, cm.id)
+			set_toast(app, cm.kind == "grammar" ? "fixed in the page" : "suggestion applied")
 			return
 		}
 	}
@@ -1016,9 +1060,23 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 			start_compose(app, .Reply)
 		case sdl.K_Y:
 			if cm, _, ok := comment_by_id(app, app.selected_comment); ok {
-				approve_work(app, cm)
-				step_selection(app, 1)
-				refresh_caches(app)
+				if cm.kind == "work" {
+					approve_work(app, cm)
+					step_selection(app, 1)
+					refresh_caches(app)
+				} else if accept_suggestion(app, cm, 0) {
+					step_selection(app, 1)
+					refresh_caches(app)
+				}
+			}
+		case sdl.K_1 ..= sdl.K_9:
+			if !ctrl {
+				if cm, _, ok := comment_by_id(app, app.selected_comment); ok && is_text_suggestion(cm.kind) {
+					if accept_suggestion(app, cm, int(key - sdl.K_1)) {
+						step_selection(app, 1)
+						refresh_caches(app)
+					}
+				}
 			}
 		case sdl.K_X:
 			if cm, _, ok := comment_by_id(app, app.selected_comment); ok {
@@ -1855,7 +1913,14 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 	hint := ""
 	switch app.focus {
 	case .Editor, .Explorer: hint = "Tab: focus  ]c [c: next/prev  <Space>t: close"
-	case .Panel:             hint = "j/k select  a answer  y approve work  r reply  x dismiss/deny  Esc"
+	case .Panel:
+		if sel_cm, _, ok := comment_by_id(app, app.selected_comment); ok && is_text_suggestion(sel_cm.kind) {
+			hint = "j/k  y/1-9 apply  a edit  r reply  x dismiss  Esc"
+		} else if ok && sel_cm.kind == "work" {
+			hint = "j/k  y approve work  r reply  x deny  Esc"
+		} else {
+			hint = "j/k  a answer  y accept/approve  r reply  x dismiss  Esc"
+		}
 	case .Compose:           hint = app.compose_mode == .Answer ? "Enter: add to page  Ctrl+Enter: reply  Esc" : "Enter: send reply  Esc: cancel"
 	}
 	compose_h := f32(0)
@@ -1885,10 +1950,19 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 		max_body := selected ? 40 : 3
 		shown := min(len(body_lines), max_body)
 		card_h := m.line_height * f32(1 + shown) + 12
-		opts: []string
+		opt_lines := make([dynamic]string, 0, 4, context.temp_allocator)
 		if selected && len(cm.options) > 0 {
-			opts = strings.split_lines(cm.options, context.temp_allocator)
-			card_h += f32(len(opts)) * m.line_height + 4
+			opt_num := 1
+			for raw_opt in strings.split_lines(cm.options, context.temp_allocator) {
+				o := strings.trim_space(raw_opt)
+				if len(o) == 0 do continue
+				line := is_text_suggestion(cm.kind) ? fmt.tprintf("%d. → %s", opt_num, o) : fmt.tprintf("%d. %s", opt_num, o)
+				for ln in wrap_input_lines(r, line, inner - 24, .Small) {
+					append(&opt_lines, ln)
+				}
+				opt_num += 1
+			}
+			if len(opt_lines) > 0 do card_h += f32(len(opt_lines)) * m.line_height + 4
 		}
 		if selected && len(cm.quote) > 0 do card_h += m.line_height + 2
 		replies: []vault.Reply
@@ -1912,11 +1986,12 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 			ui.draw_text(r, x + pad + 9, ly, body_lines[i], ui.COL_FUJI_WHITE, .Small)
 			ly += m.line_height
 		}
-		for o, i in opts {
-			ui.draw_text(r, x + pad + 15, ly + 2, truncate(fmt.tprintf("%d. %s", i + 1, o), 42), ui.COL_CARP_YELLOW, .Small)
+		opt_col := is_text_suggestion(cm.kind) ? ui.COL_SPRING_GREEN : ui.COL_CARP_YELLOW
+		for ln in opt_lines {
+			ui.draw_text(r, x + pad + 15, ly + 2, ln, opt_col, .Small)
 			ly += m.line_height
 		}
-		if len(opts) > 0 do ly += 4
+		if len(opt_lines) > 0 do ly += 4
 		for rp in replies {
 			who_col := rp.role == "human" ? ui.COL_SPRING_GREEN : ui.COL_SPRING_BLUE
 			ui.draw_text(r, x + pad + 15, ly + 2, rp.author, who_col, .Small)
@@ -2099,7 +2174,7 @@ render_help_float :: proc(r: ^ui.Renderer, host: ^shared.Host_API) {
 		{"```ask + a question", "an agent answers it in the panel"},
 		{"]c / [c", "next / previous comment"},
 		{"Tab  or  <Space>t / <Space>T", "comments panel: focus / toggle"},
-		{"panel: a / y / r / x", "answer into the page / approve work / reply / dismiss or deny"},
+		{"panel: y / 1-9 / a / r / x", "accept / pick option / answer / reply / dismiss"},
 		{"<Space>c", "report a problem"},
 		{"<Space><Space>", "jump to a page or heading"},
 		{"<Space>e / <Space>E  <Space>u", "explorer (toggle / focus), provider usage"},

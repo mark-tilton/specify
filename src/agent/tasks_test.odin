@@ -213,3 +213,24 @@ test_apply_revalidation_result :: proc(t: ^testing.T) {
 	cm_bad, _ := vault.get_comment(db, c_bad_reanchor, context.temp_allocator)
 	testing.expect_value(t, cm_bad.section, "Spec > Gamma Old")
 }
+
+@(test)
+test_review_schema_allows_suggestion :: proc(t: ^testing.T) {
+	parsed, perr := json.parse_string(SCHEMA_JSON[.Review], allocator = context.temp_allocator)
+	testing.expect(t, perr == .None)
+	root := parsed.(json.Object)
+	props := root["properties"].(json.Object)
+	comments := props["comments"].(json.Object)
+	items := comments["items"].(json.Object)
+	item_props := items["properties"].(json.Object)
+	kind := item_props["kind"].(json.Object)
+	kinds := kind["enum"].(json.Array)
+
+	has_suggestion := false
+	for v in kinds {
+		if s, ok := v.(json.String); ok && s == "suggestion" {
+			has_suggestion = true
+		}
+	}
+	testing.expect(t, has_suggestion)
+}

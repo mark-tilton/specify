@@ -29,7 +29,7 @@ SCHEMA_JSON := [Schema]string{
       "type": "object", "additionalProperties": false,
       "required": ["kind", "quote", "body", "options"],
       "properties": {
-        "kind": { "type": "string", "enum": ["grammar", "structure", "note", "question", "duplicate", "contradiction"] },
+        "kind": { "type": "string", "enum": ["grammar", "structure", "suggestion", "note", "question", "duplicate", "contradiction"] },
         "quote": { "type": "string" },
         "body": { "type": "string" },
         "options": { "type": "array", "items": { "type": "string" } }
@@ -272,6 +272,7 @@ review_section :: proc(slot: ^Agent_Slot, db: ^vault.DB, pg: vault.Page_File, se
 		"- `question`: the text leaves open a decision that would change the code, and two reasonable readings diverge. Offer natural `options`. Open questions hold back new work on the section.\n" +
 		"- `contradiction`: two statements in the pages can't both hold.\n" +
 		"- `grammar`: typos, capitalisation, punctuation that is inconsistent across a list, unfinished sentences, stray characters. Be thorough; each is cheap to fix or dismiss. Put the corrected text in `options`.\n" +
+		"- `suggestion`: a clearer or tighter wording for an unclear phrase or sentence, without changing the user's intent. Put the exact replacement text(s) for `quote` in `options` so the user can accept and apply one automatically.\n" +
 		"- `structure`: a clearer order, a section that belongs on another page, text worth dropping or splitting.\n" +
 		"- `duplicate`: another page already says this.\n" +
 		"- `note`: anything else worth knowing.\n" +
@@ -601,7 +602,7 @@ triage_report :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
 		"Find out whether a page already settles the expected behavior, reading the pages and the code:\n" +
 		"- `bug`: a page states the expected behavior and the code violates it. Give that `page` (slug), `quote` (exact text of the statement), a `summary` of the fix and `target_repo` (absolute path).\n" +
 		"- `spec_change`: a page states the expected behavior and the code already follows it faithfully, so changing the behavior requires changing the spec. " +
-		"Give that `page` (slug), `quote` (exact text of the statement), a concrete `suggestion` for how to update the spec, and `options` when natural.\n" +
+		"Give that `page` (slug), `quote` (exact text of the statement), a concrete `suggestion` explaining how to update the spec, and exact replacement text(s) for `quote` in `options` when natural.\n" +
 		"- `gap`: no page settles it, so an implementer chose. Give the `page` where the answer belongs, a `quote` (exact nearby text to anchor to, may be empty), " +
 		"and the `question` the user should decide, with `options` when natural.\n" +
 		"- `resolved`: already fixed, not reproducible, or not actionable.\n" +
