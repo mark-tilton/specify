@@ -56,6 +56,9 @@ Session_Snapshot :: struct {
 	scroll_y:           f32    `json:"scroll_y"`,
 
 	explorer_open:       bool   `json:"explorer_open"`,
+	thread_open:         bool   `json:"thread_open"`,
+	thread_focused:      bool   `json:"thread_focused"`,
+	thread_input:        string `json:"thread_input"`,
 	help_open:           bool   `json:"help_open"`,
 	usage_open:          bool   `json:"usage_open"`,
 	show_block_metadata: bool   `json:"show_block_metadata"`,
@@ -97,6 +100,15 @@ App_State :: struct {
 
 	// UI / Modal state (preserved via JSON reload buffer across hot reloads)
 	explorer_open:            bool,
+	thread_open:              bool,
+	thread_focused:           bool,
+	thread_scroll_y:          f32,
+	thread_total_h:           f32,
+	thread_auto_scroll:       bool,
+	thread_block_id:          [64]u8,
+	thread_block_id_len:      i32,
+	thread_input_buf:         [2048]u8,
+	thread_input_len:         i32,
 	help_open:                bool,
 	usage_open:               bool,
 	show_block_metadata:      bool,
@@ -126,11 +138,12 @@ App_State :: struct {
 	status_toast:             [256]u8,
 	status_toast_len:         i32,
 
-	// Cached explorer, agent registry & picker lists
+	// Cached explorer, agent registry, thread & picker lists
 	agents_cache:             [dynamic]vault.Agent_Record,
 	usage_cache:              [dynamic]vault.Provider_Usage_Summary,
 	pages_cache:              [dynamic]vault.Page_Summary,
 	tags_cache:               [dynamic]vault.Tag_Summary,
+	thread_messages_cache:    [dynamic]vault.Thread_Message,
 	picker_entries:           [dynamic]Picker_Entry,
 	explorer_page_rects:      [dynamic]struct {
 		slug: string,
@@ -169,6 +182,9 @@ save_reload_snapshot :: proc(app: ^App_State, host: ^shared.Host_API) {
 		vim_mode           = int(app.buf.mode),
 		scroll_y           = app.buf.scroll_y,
 		explorer_open       = app.explorer_open,
+		thread_open         = app.thread_open,
+		thread_focused      = app.thread_focused,
+		thread_input        = shared.get_fixed_str(app.thread_input_buf[:], app.thread_input_len),
 		help_open           = app.help_open,
 		usage_open          = app.usage_open,
 		show_block_metadata = app.show_block_metadata,
@@ -271,6 +287,43 @@ refresh_sidebar_caches :: proc(app: ^App_State) {
 }
 
 @(private)
+clear_thread_cache :: proc(app: ^App_State) {
+	for m in app.thread_messages_cache {
+		delete(m.block_id)
+		delete(m.author)
+		delete(m.role)
+		delete(m.body)
+	}
+	clear(&app.thread_messages_cache)
+}
+
+@(private)
+refresh_thread_cache :: proc(app: ^App_State, force := false) {
+	cur_id := editor.current_block_id(&app.buf)
+	cached_id := shared.get_fixed_str(app.thread_block_id[:], app.thread_block_id_len)
+	block_changed := cur_id != cached_id
+	if !force && !block_changed {
+		return
+	}
+
+	prev_count := len(app.thread_messages_cache)
+	clear_thread_cache(app)
+	shared.set_fixed_str(app.thread_block_id[:], &app.thread_block_id_len, cur_id)
+
+	if app.db != nil && len(cur_id) > 0 {
+		msgs := vault.list_thread_messages(app.db, cur_id)
+		for m in msgs {
+			append(&app.thread_messages_cache, m)
+		}
+		delete(msgs)
+	}
+
+	if block_changed || len(app.thread_messages_cache) > prev_count {
+		app.thread_auto_scroll = true
+	}
+}
+
+@(private)
 sync_external_db_changes :: proc(app: ^App_State, host: ^shared.Host_API) {
 	if app.db == nil do return
 	ver := vault.data_version(app.db)
@@ -278,6 +331,9 @@ sync_external_db_changes :: proc(app: ^App_State, host: ^shared.Host_API) {
 	if changed {
 		app.last_db_version = ver
 		refresh_sidebar_caches(app)
+		if app.thread_open {
+			refresh_thread_cache(app, force = true)
+		}
 		if app.picker_open {
 			q := shared.get_fixed_str(app.picker_buf[:], app.picker_len)
 			refresh_picker_entries(app, q)
@@ -414,6 +470,19 @@ execute_command :: proc(app: ^App_State, host: ^shared.Host_API, raw_cmd: string
 		app.explorer_open = !app.explorer_open
 		app.buf.layout_width = -1
 		refresh_sidebar_caches(app)
+		return
+	}
+	if cmd == "t" || cmd == "thread" {
+		app.thread_open = !app.thread_open
+		app.thread_focused = app.thread_open
+		app.buf.layout_width = -1
+		if app.thread_open {
+			if app.buf.mode == .Insert {
+				editor.buffer_enter_normal(&app.buf, app.db)
+			}
+			app.thread_auto_scroll = true
+			refresh_thread_cache(app, force = true)
+		}
 		return
 	}
 	if cmd == "meta" || cmd == "metadata" {
@@ -583,8 +652,9 @@ backspace_fixed_buf :: proc(buf: []u8, buf_len: ^i32) {
 @(private)
 editor_pane_bounds :: proc(app: ^App_State, host: ^shared.Host_API) -> (x, y, w, h: f32) {
 	x = app.explorer_open ? ui.EXPLORER_W : 0.0
+	right_w := app.thread_open ? ui.AUX_W : 0.0
 	y = 0.0
-	w = max(host.logical_w - x, 200.0)
+	w = max(host.logical_w - x - right_w, 200.0)
 	h = max(host.logical_h - ui.STATUS_BAR_H, 100.0)
 	return
 }
@@ -748,6 +818,7 @@ app_init :: proc "c" (host: ^shared.Host_API) -> rawptr {
 	app.usage_cache = make([dynamic]vault.Provider_Usage_Summary)
 	app.pages_cache = make([dynamic]vault.Page_Summary)
 	app.tags_cache = make([dynamic]vault.Tag_Summary)
+	app.thread_messages_cache = make([dynamic]vault.Thread_Message)
 	app.picker_entries = make([dynamic]Picker_Entry)
 	app.explorer_page_rects = make([dynamic]struct{ slug: string, y0: f32, y1: f32 })
 	app.leap_targets = make([dynamic]Leap_Target)
@@ -766,6 +837,9 @@ app_init :: proc "c" (host: ^shared.Host_API) -> rawptr {
 		app.buf.mode = editor.Vim_Mode(snap.vim_mode)
 		app.buf.scroll_y = snap.scroll_y
 		app.explorer_open = snap.explorer_open
+		app.thread_open = snap.thread_open
+		app.thread_focused = snap.thread_open && snap.thread_focused
+		shared.set_fixed_str(app.thread_input_buf[:], &app.thread_input_len, snap.thread_input)
 		app.help_open = snap.help_open
 		app.usage_open = snap.usage_open
 		app.show_block_metadata = snap.show_block_metadata
@@ -788,6 +862,10 @@ app_init :: proc "c" (host: ^shared.Host_API) -> rawptr {
 	}
 
 	refresh_sidebar_caches(app)
+	if app.thread_open {
+		app.thread_auto_scroll = true
+		refresh_thread_cache(app, force = true)
+	}
 	if app.picker_open {
 		q := shared.get_fixed_str(app.picker_buf[:], app.picker_len)
 		refresh_picker_entries(app, q)
@@ -844,6 +922,8 @@ app_shutdown :: proc "c" (state: rawptr, host: ^shared.Host_API, for_reload: boo
 		delete(t.tag)
 	}
 	delete(app.tags_cache)
+	clear_thread_cache(app)
+	delete(app.thread_messages_cache)
 	for e in app.picker_entries {
 		delete(e.page_slug)
 		delete(e.block_id)
@@ -895,8 +975,14 @@ app_event :: proc "c" (state: rawptr, host: ^shared.Host_API, event: ^sdl.Event)
 			return
 		}
 		_, _, _, pane_h := editor_pane_bounds(app, host)
-		app.buf.scroll_y -= event.wheel.y * 48.0
-		app.buf.scroll_y = clamp(app.buf.scroll_y, 0, max(app.buf.total_height - pane_h, 0))
+		if app.thread_open && event.wheel.mouse_x >= host.logical_w - ui.AUX_W {
+			app.thread_auto_scroll = false
+			app.thread_scroll_y -= event.wheel.y * 42.0
+			app.thread_scroll_y = clamp(app.thread_scroll_y, 0, max(app.thread_total_h - max(pane_h - 140.0, 60.0), 0))
+		} else {
+			app.buf.scroll_y -= event.wheel.y * 48.0
+			app.buf.scroll_y = clamp(app.buf.scroll_y, 0, max(app.buf.total_height - pane_h, 0))
+		}
 		host.needs_redraw = true
 
 	case .MOUSE_BUTTON_DOWN:
@@ -933,12 +1019,21 @@ app_event :: proc "c" (state: rawptr, host: ^shared.Host_API, event: ^sdl.Event)
 				}
 				for rect in app.explorer_page_rects {
 					if my >= rect.y0 && my <= rect.y1 {
+						app.thread_focused = false
 						open_page(app, rect.slug)
 						host.needs_redraw = true
 						return
 					}
 				}
+			} else if app.thread_open && mx >= host.logical_w - ui.AUX_W && my < host.logical_h - ui.STATUS_BAR_H {
+				if app.buf.mode == .Insert {
+					editor.buffer_enter_normal(&app.buf, app.db)
+				}
+				app.thread_focused = true
+				host.needs_redraw = true
+				return
 			} else if !app.cmd_open && !app.picker_open && !app.help_open && !app.usage_open && !app.answer_open {
+				app.thread_focused = false
 				px, py, _, _ := editor_pane_bounds(app, host)
 				editor.buffer_click_at(&app.buf, app.db, &app.renderer, mx - px, my - py)
 				host.needs_redraw = true
@@ -969,6 +1064,11 @@ app_event :: proc "c" (state: rawptr, host: ^shared.Host_API, event: ^sdl.Event)
 			app.picker_sel = 0
 			q := shared.get_fixed_str(app.picker_buf[:], app.picker_len)
 			refresh_picker_entries(app, q)
+			host.needs_redraw = true
+			return
+		}
+		if app.thread_open && app.thread_focused && !app.help_open && !app.usage_open {
+			append_to_fixed_buf(app.thread_input_buf[:], &app.thread_input_len, txt)
 			host.needs_redraw = true
 			return
 		}
@@ -1148,6 +1248,56 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 		return
 	}
 
+	if app.thread_open && app.thread_focused {
+		switch key {
+		case sdl.K_ESCAPE:
+			app.thread_focused = false
+			app.suppress_next_text_input = true
+			host.needs_redraw = true
+		case sdl.K_BACKSPACE:
+			backspace_fixed_buf(app.thread_input_buf[:], &app.thread_input_len)
+			host.needs_redraw = true
+		case sdl.K_UP:
+			app.thread_auto_scroll = false
+			app.thread_scroll_y = max(app.thread_scroll_y - 36.0, 0)
+			host.needs_redraw = true
+		case sdl.K_DOWN:
+			app.thread_auto_scroll = false
+			app.thread_scroll_y += 36.0
+			host.needs_redraw = true
+		case sdl.K_PAGEUP:
+			app.thread_auto_scroll = false
+			app.thread_scroll_y = max(app.thread_scroll_y - 180.0, 0)
+			host.needs_redraw = true
+		case sdl.K_PAGEDOWN:
+			app.thread_auto_scroll = false
+			app.thread_scroll_y += 180.0
+			host.needs_redraw = true
+		case sdl.K_RETURN, sdl.K_KP_ENTER:
+			if shift {
+				append_to_fixed_buf(app.thread_input_buf[:], &app.thread_input_len, "\n")
+			} else {
+				reply_txt := strings.trim_space(shared.get_fixed_str(app.thread_input_buf[:], app.thread_input_len))
+				cur_id := editor.current_block_id(&app.buf)
+				if len(reply_txt) > 0 && len(cur_id) > 0 {
+					if vault.submit_thread_reply(app.db, cur_id, reply_txt) > 0 {
+						app.thread_input_len = 0
+						app.thread_auto_scroll = true
+						refresh_thread_cache(app, force = true)
+						editor.buffer_reload_preserving_state(&app.buf, app.db)
+						refresh_sidebar_caches(app)
+						agent.pool_trigger(&app.agent_pool, cur_id)
+						set_toast(app, "thread reply posted -> agents notified")
+					}
+				} else if len(cur_id) == 0 {
+					set_toast(app, "select a block to reply in its thread")
+				}
+			}
+			host.needs_redraw = true
+		}
+		return
+	}
+
 	_, _, pane_w, pane_h := editor_pane_bounds(app, host)
 
 	if app.leap_active {
@@ -1260,6 +1410,25 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 				app.explorer_open = !app.explorer_open
 				refresh_sidebar_caches(app)
 				app.buf.layout_width = -1
+				host.needs_redraw = true
+				return
+			case sdl.K_T:
+				if shift {
+					app.thread_open = true
+					app.thread_focused = true
+				} else if !app.thread_open {
+					app.thread_open = true
+					app.thread_focused = true
+				} else {
+					app.thread_open = false
+					app.thread_focused = false
+				}
+				app.buf.layout_width = -1
+				if app.thread_open {
+					app.thread_auto_scroll = true
+					refresh_thread_cache(app, force = true)
+				}
+				app.suppress_next_text_input = true
 				host.needs_redraw = true
 				return
 			case sdl.K_M:
@@ -1608,6 +1777,10 @@ app_step :: proc "c" (state: rawptr, host: ^shared.Host_API) {
 	}
 
 	render_page_buffer(app, r, pane_x, pane_y, pane_w, pane_h)
+	if app.thread_open {
+		refresh_thread_cache(app)
+		render_thread_panel(app, r, host, pane_h)
+	}
 	render_status_bar(app, r, host)
 
 	if app.answer_open {
@@ -2057,6 +2230,19 @@ render_page_buffer :: proc(
 			ui.draw_rect(r, bar_x, y0, 2.0, bar_h, bar_col)
 		}
 
+		// Subtle thread count badge on the right edge of the block's first line when it has thread messages
+		if it.thread_count > 0 && y0 + m_small.line_height >= py && y0 <= py + ph {
+			badge_txt := it.thread_count == 1 ? "1 msg" : fmt.tprintf("%d msgs", it.thread_count)
+			bw := ui.measure_text(r, badge_txt, .Small) + 10.0
+			bh := m_small.line_height + 2.0
+			bx := px + pw - bw - 12.0
+			by := y0 + 1.0
+			badge_border := (is_focused && app.thread_open) ? ui.COL_SPRING_BLUE : ui.COL_SUMI5
+			badge_fg := is_focused ? ui.COL_SPRING_BLUE : ui.with_alpha(ui.COL_WAVE_AQUA, 0.85)
+			ui.draw_box(r, bx, by, bw, bh, ui.COL_SUMI1, badge_border, 1.0)
+			ui.draw_text(r, bx + 5.0, by + 1.0, badge_txt, badge_fg, .Small)
+		}
+
 		meta_y := py + bl.y_meta - scroll
 		if py + bl.y_end - scroll < py || meta_y > py + ph do continue
 
@@ -2077,6 +2263,10 @@ render_page_buffer :: proc(
 			}
 			for pg in it.pages {
 				mx += ui.draw_text(r, mx, meta_y, fmt.tprintf("[%s]", pg), ui.with_alpha(ui.COL_CRYSTAL_BLUE, alpha), .Small)
+				mx += 6.0
+			}
+			if it.thread_count > 0 {
+				mx += ui.draw_text(r, mx, meta_y, fmt.tprintf("thread:%d", it.thread_count), ui.with_alpha(ui.COL_SPRING_BLUE, alpha), .Small)
 				mx += 6.0
 			}
 			prop_y = meta_y + m_small.line_height + 4.0
@@ -2128,6 +2318,176 @@ render_page_buffer :: proc(
 }
 
 @(private)
+render_thread_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, pane_h: f32) {
+	panel_w := ui.AUX_W
+	px := host.logical_w - panel_w
+	py := f32(0.0)
+	ph := pane_h
+
+	m_small := r.atlas.metrics[.Small]
+	pad := f32(10.0)
+	inner_w := max(panel_w - pad * 2.0, 120.0)
+
+	// Panel background and left border
+	ui.draw_rect(r, px, py, panel_w, ph, ui.COL_SUMI0)
+	border_col := app.thread_focused ? ui.COL_SPRING_BLUE : ui.COL_SUMI4
+	ui.draw_rect(r, px, py, 1.0, ph, border_col)
+
+	ui.push_clip(r, px + 1.0, py, panel_w - 1.0, ph)
+	defer ui.pop_clip(r)
+
+	// Header
+	header_h := f32(30.0)
+	cur_id := editor.current_block_id(&app.buf)
+	short_id := len(cur_id) > 8 ? cur_id[:8] : cur_id
+	hdr_title := len(short_id) > 0 ? fmt.tprintf("THREAD · %s", short_id) : "THREAD"
+	hdr_col := app.thread_focused ? ui.COL_SPRING_BLUE : ui.COL_CRYSTAL_BLUE
+	ui.draw_text(r, px + pad, py + 7.0, hdr_title, hdr_col, .Small)
+
+	count_lbl := fmt.tprintf("%d msg%s", len(app.thread_messages_cache), len(app.thread_messages_cache) == 1 ? "" : "s")
+	cw := ui.measure_text(r, count_lbl, .Small)
+	ui.draw_text(r, px + panel_w - cw - pad, py + 7.0, count_lbl, ui.COL_FUJI_GRAY, .Small)
+	ui.draw_rect(r, px + 1.0, py + header_h, panel_w - 1.0, 1.0, ui.COL_SUMI4)
+
+	// Selected block preview strip
+	content_top := py + header_h + 1.0
+	if editor.has_cursor_block(&app.buf) {
+		blk_body := strings.trim_space(editor.block_text(&app.buf, app.buf.cursor_item))
+		if len(blk_body) > 0 {
+			prev_lines := wrap_input_lines(r, blk_body, inner_w - 4.0, .Small)
+			shown := min(len(prev_lines), 2)
+			prev_h := f32(shown) * m_small.line_height + 10.0
+			ui.draw_rect(r, px + 1.0, content_top, panel_w - 1.0, prev_h, ui.COL_SUMI1)
+			for i in 0 ..< shown {
+				ui.draw_text(r, px + pad, content_top + 5.0 + f32(i) * m_small.line_height, prev_lines[i], ui.COL_OLD_WHITE, .Small)
+			}
+			content_top += prev_h
+			ui.draw_rect(r, px + 1.0, content_top, panel_w - 1.0, 1.0, ui.COL_SUMI4)
+			content_top += 1.0
+		}
+	}
+
+	// Bottom wrapped chat input box geometry
+	input_txt := shared.get_fixed_str(app.thread_input_buf[:], app.thread_input_len)
+	input_inner_w := max(inner_w - 14.0, 80.0)
+	input_lines := wrap_input_lines(r, input_txt, input_inner_w, .Small)
+	vis_input_lines := clamp(max(len(input_lines), 1), 1, 5)
+	input_box_h := f32(vis_input_lines) * m_small.line_height + 14.0
+	footer_h := m_small.line_height + 6.0
+	composer_h := input_box_h + footer_h + 14.0
+	composer_y := max(py + ph - composer_h, content_top + 40.0)
+
+	// Messages scroll region
+	msg_y0 := content_top
+	msg_h := max(composer_y - msg_y0, 20.0)
+
+	if len(cur_id) == 0 {
+		ui.draw_text(r, px + pad, msg_y0 + 14.0, "No block selected.", ui.COL_FUJI_GRAY, .Small)
+		app.thread_total_h = 0
+		app.thread_scroll_y = 0
+	} else if len(app.thread_messages_cache) == 0 {
+		_ = draw_wrapped_small(
+			r,
+			px + pad,
+			msg_y0 + 14.0,
+			inner_w,
+			"No thread messages yet.\nType below and press Enter to ask a follow-up question or chat with agents about this block.",
+			ui.COL_FUJI_GRAY,
+			6,
+		)
+		app.thread_total_h = 0
+		app.thread_scroll_y = 0
+	} else {
+		// Precompute wrapped lines and total height for smooth auto-scroll
+		Msg_Layout :: struct {
+			lines:  [dynamic]string,
+			card_h: f32,
+		}
+		layouts := make([]Msg_Layout, len(app.thread_messages_cache), context.temp_allocator)
+		card_inner_w := max(inner_w - 16.0, 80.0)
+		total_h: f32 = 10.0
+		for msg, idx in app.thread_messages_cache {
+			lines := wrap_input_lines(r, msg.body, card_inner_w, .Small)
+			line_count := max(len(lines), 1)
+			card_h := m_small.line_height * f32(1 + line_count) + 14.0
+			layouts[idx] = Msg_Layout{lines = lines, card_h = card_h}
+			total_h += card_h + 8.0
+		}
+		app.thread_total_h = total_h
+		max_scroll := max(total_h - msg_h, 0.0)
+		if app.thread_auto_scroll {
+			app.thread_scroll_y = max_scroll
+			app.thread_auto_scroll = false
+		} else {
+			app.thread_scroll_y = clamp(app.thread_scroll_y, 0.0, max_scroll)
+		}
+
+		ui.push_clip(r, px + 1.0, msg_y0, panel_w - 1.0, msg_h)
+		now := vault.now_ms()
+		cy := msg_y0 + 10.0 - app.thread_scroll_y
+		for msg, idx in app.thread_messages_cache {
+			ml := layouts[idx]
+			if cy + ml.card_h >= msg_y0 && cy <= msg_y0 + msg_h {
+				is_human := msg.role == "human"
+				card_bg := is_human ? ui.COL_SUMI1 : ui.COL_SUMI3
+				accent := is_human ? ui.COL_SPRING_GREEN : ui.COL_SPRING_BLUE
+				author_lbl := len(msg.author) > 0 ? msg.author : (is_human ? "You" : "Agent")
+
+				ui.draw_rect(r, px + pad, cy, inner_w, ml.card_h, card_bg)
+				ui.draw_rect(r, px + pad, cy, 2.5, ml.card_h, accent)
+
+				ui.draw_text(r, px + pad + 9.0, cy + 5.0, author_lbl, accent, .Small)
+				ts_lbl := format_relative_time(msg.created_at, now)
+				ts_w := ui.measure_text(r, ts_lbl, .Small)
+				ui.draw_text(r, px + pad + inner_w - ts_w - 6.0, cy + 5.0, ts_lbl, ui.COL_FUJI_GRAY, .Small)
+
+				body_y := cy + 7.0 + m_small.line_height
+				for ln in ml.lines {
+					ui.draw_text(r, px + pad + 9.0, body_y, ln, ui.COL_FUJI_WHITE, .Small)
+					body_y += m_small.line_height
+				}
+			}
+			cy += ml.card_h + 8.0
+		}
+		ui.pop_clip(r)
+	}
+
+	// Composer divider + input box + footer hint
+	ui.draw_rect(r, px + 1.0, composer_y, panel_w - 1.0, 1.0, ui.COL_SUMI4)
+	box_x := px + pad
+	box_y := composer_y + 8.0
+	box_border := app.thread_focused ? ui.COL_SPRING_BLUE : ui.COL_SUMI5
+	ui.draw_box(r, box_x, box_y, inner_w, input_box_h, ui.COL_SUMI1, box_border, 1.0)
+
+	ui.push_clip(r, box_x + 4.0, box_y + 3.0, inner_w - 8.0, input_box_h - 6.0)
+	if len(input_txt) == 0 {
+		placeholder := app.thread_focused ? "Reply to thread..." : "Click or <Space>T to reply..."
+		ui.draw_text(r, box_x + 7.0, box_y + 7.0, placeholder, ui.with_alpha(ui.COL_FUJI_GRAY, 0.75), .Small)
+		if app.thread_focused {
+			ui.draw_rect(r, box_x + 7.0, box_y + 8.0, 2.0, m_small.line_height - 2.0, ui.COL_SPRING_BLUE)
+		}
+	} else {
+		start := len(input_lines) > 5 ? len(input_lines) - 5 : 0
+		ly := box_y + 7.0
+		last_w: f32 = 0
+		last_y := ly
+		for idx in start ..< len(input_lines) {
+			last_w = ui.draw_text(r, box_x + 7.0, ly, input_lines[idx], ui.COL_FUJI_WHITE, .Small)
+			last_y = ly
+			ly += m_small.line_height
+		}
+		if app.thread_focused {
+			caret_x := min(box_x + 7.0 + last_w + 1.0, box_x + inner_w - 5.0)
+			ui.draw_rect(r, caret_x, last_y + 1.0, 2.0, m_small.line_height - 2.0, ui.COL_SPRING_BLUE)
+		}
+	}
+	ui.pop_clip(r)
+
+	hint := app.thread_focused ? "Enter: send  Shift+Enter: nl  Esc: editor" : "<Space>t: close  <Space>T: focus"
+	ui.draw_text(r, box_x, box_y + input_box_h + 5.0, hint, ui.COL_FUJI_GRAY, .Small)
+}
+
+@(private)
 render_status_bar :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API) {
 	y := host.logical_h - ui.STATUS_BAR_H
 	w := host.logical_w
@@ -2138,7 +2498,10 @@ render_status_bar :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_A
 
 	mode_str := app.buf.mode == .Insert ? "INSERT" : "NORMAL"
 	mode_col := app.buf.mode == .Insert ? ui.COL_SPRING_GREEN : ui.COL_CRYSTAL_BLUE
-	if app.leap_active {
+	if app.thread_open && app.thread_focused {
+		mode_str = "THREAD"
+		mode_col = ui.COL_SPRING_BLUE
+	} else if app.leap_active {
 		mode_str = "LEAP"
 		mode_col = ui.COL_SURIMI_ORANGE
 	}
@@ -2400,7 +2763,7 @@ render_cmd_float :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_AP
 	txt := shared.get_fixed_str(app.cmd_buf[:], app.cmd_len)
 	tw := ui.draw_text(r, fx + 12, fy + 12, fmt.tprintf(":%s", txt), ui.COL_SURIMI_ORANGE, .Regular)
 	ui.draw_rect(r, fx + 12 + tw + 1, fy + 13, 2, r.atlas.metrics[.Regular].line_height - 2, ui.COL_SURIMI_ORANGE)
-	ui.draw_text(r, fx + 12, fy + fh - 22, ":usage :backend :agents <N> :dirty :stream :inbox :meta :e :q", ui.COL_FUJI_GRAY, .Small)
+	ui.draw_text(r, fx + 12, fy + fh - 22, ":thread :usage :backend :agents <N> :dirty :stream :inbox :meta :e :q", ui.COL_FUJI_GRAY, .Small)
 }
 
 @(private)
@@ -2456,6 +2819,7 @@ render_help_float :: proc(r: ^ui.Renderer, host: ^shared.Host_API) {
 		{"<Space><Space>",      "fuzzy page & block picker"},
 		{"<Space>i",            "toggle Inbox / Stream"},
 		{"<Space>e",            "toggle minimal Explorer (pages/tags/blocks)"},
+		{"<Space>t / <Space>T", "toggle / focus block Thread chat panel (:thread)"},
 		{"<Space>m",            "toggle inline block metadata (:meta)"},
 		{"<Space>u",            "toggle AI provider usage modal (:usage)"},
 		{"ga / gc / gr",        "accept / comment / dismiss inline proposal"},

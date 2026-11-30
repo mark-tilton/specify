@@ -249,6 +249,18 @@ AUDIT_SCHEMA :: `{
         },
         "required": ["to", "body"]
       }
+    },
+    "thread_replies": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "block_id": { "type": "string" },
+          "body": { "type": "string" }
+        },
+        "required": ["block_id", "body"]
+      }
     }
   },
   "required": ["classification", "tags", "links", "placements", "proposals"]
@@ -1449,6 +1461,8 @@ build_audit_prompt :: proc(db: ^vault.DB, agent_name: string, repo_root: string,
 		"- Check Other Vault Blocks for duplicates: if another block overlaps heavily, emit `propose_merge` with zero information loss in the user's voice.\n" +
 		"- If reason is `answer_questions`, weave the user's answer into a voice-matched `propose_edit` AND emit a `propose_action` if the clarified spec diverges from the code.\n" +
 		"- If reason is `comment_proposal`, carefully read the user's comment and the prior proposal, and emit a revised proposal that directly incorporates the user's feedback (or omit the proposal if the user asked not to make the change).\n" +
+		"- You may optionally emit `thread_replies` (`{block_id, body}`) to post follow-up questions, clarifications, or direct answers to the user in a block's chat thread WITHOUT needing to supply a `propose_edit` or other proposal.\n" +
+		"- If reason is `thread_reply`, read the block's thread history in `## Block Thread` and the user's latest message in `## Extra Context`, then reply directly in `thread_replies` with a concise, helpful answer or follow-up question (only emit `proposals` if an actual spec edit or code action is warranted).\n" +
 		"- You may optionally emit `messages` (`to`: peer agent name or `\"*\"` to broadcast, optional `block_id`, `body`) to share coordination notes, handoffs, or conflict warnings with peer agents in the background.\n\n",
 		agent_name, repo_root, repo_root, repo_root, repo_root,
 	)
@@ -1512,6 +1526,14 @@ build_audit_prompt :: proc(db: ^vault.DB, agent_name: string, repo_root: string,
 	}
 	fmt.sbprintf(&sb, "- body:\n%s\n", blk.body)
 	strings.write_byte(&sb, '\n')
+	thread_msgs := vault.list_thread_messages(db, blk.id, 30, allocator)
+	if len(thread_msgs) > 0 {
+		strings.write_string(&sb, "## Block Thread\n")
+		for tm in thread_msgs {
+			fmt.sbprintf(&sb, "- [%s] %s: %s\n", tm.role, tm.author, tm.body)
+		}
+		strings.write_byte(&sb, '\n')
+	}
 	append_peer_messages(&sb, db, agent_name, blk.id, 12, allocator)
 	if len(extra_context) > 0 {
 		fmt.sbprintf(&sb, "## Extra Context\n%s\n\n", extra_context)
@@ -1521,7 +1543,7 @@ build_audit_prompt :: proc(db: ^vault.DB, agent_name: string, repo_root: string,
 }
 
 @(private)
-apply_agent_response :: proc(db: ^vault.DB, agent_name: string, author_model: string, target_block_id: string, needs_peer_review: bool, obj: json.Object) -> (tags_n, place_n, props_n: int, has_action_prop: bool) {
+apply_agent_response :: proc(db: ^vault.DB, agent_name: string, author_model: string, target_block_id: string, needs_peer_review: bool, obj: json.Object) -> (tags_n, place_n, props_n, replies_n: int, has_action_prop: bool) {
 	if tags, ok := obj["tags"].(json.Array); ok {
 		for item in tags {
 			tobj, is_o := item.(json.Object)
@@ -1613,6 +1635,24 @@ apply_agent_response :: proc(db: ^vault.DB, agent_name: string, author_model: st
 			_ = vault.post_agent_message(db, agent_name, to_agent, bid, "coord", body)
 		}
 	}
+
+	if replies, ok := obj["thread_replies"].(json.Array); ok {
+		for item in replies {
+			robj, is_o := item.(json.Object)
+			if !is_o do continue
+			bid, _ := robj["block_id"].(json.String)
+			body, ok_body := robj["body"].(json.String)
+			if !ok_body || len(strings.trim_space(body)) == 0 do continue
+			if len(strings.trim_space(bid)) == 0 {
+				bid = target_block_id
+			}
+			if len(bid) > 0 {
+				if vault.add_thread_message(db, bid, agent_name, "agent", body) > 0 {
+					replies_n += 1
+				}
+			}
+		}
+	}
 	return
 }
 
@@ -1668,11 +1708,11 @@ audit_block :: proc(slot: ^Agent_Slot, db: ^vault.DB, reason: string, blk: vault
 
 	needs_review := pool_count(slot.pool) >= 2
 	author_model := fmt.tprintf("%s:%s", provider, run_model)
-	tags_n, place_n, props_n, has_action_prop := apply_agent_response(db, slot.name, author_model, blk.id, needs_review, obj)
+	tags_n, place_n, props_n, replies_n, has_action_prop := apply_agent_response(db, slot.name, author_model, blk.id, needs_review, obj)
 	vault.set_agent_state(db, audit_key(blk.id), blk.blake3)
 	vault.set_agent_state(db, curation_key(blk.id), blk.blake3)
 
-	done_msg := fmt.tprintf("%s: %dt %dp %dprop", short_id, tags_n, place_n, props_n)
+	done_msg := replies_n > 0 ? fmt.tprintf("%s: %dt %dp %dprop %dmsg", short_id, tags_n, place_n, props_n, replies_n) : fmt.tprintf("%s: %dt %dp %dprop", short_id, tags_n, place_n, props_n)
 	vault.register_agent(db, slot.name, model_label, "idle", done_msg, "", role = "spec")
 	push_ui_wakeup()
 	return true, has_action_prop
@@ -2645,6 +2685,22 @@ agent_thread_main :: proc(slot: ^Agent_Slot) {
 						if blk, bok := vault.read_block(db, act.block_id, context.temp_allocator); bok {
 							extra := fmt.tprintf("User commented on your prior proposal:\nComment: %s\nPrior proposal: %s", act.human_text, act.payload_json)
 							if done, hold := audit_block(slot, db, "comment_proposal", blk, extra); done {
+								keep_lock = hold
+								save_last_seq(db, act.seq)
+							}
+						} else {
+							save_last_seq(db, act.seq)
+						}
+						handled = true
+						break
+					}
+				} else if act.kind == "thread_reply" && len(act.block_id) > 0 {
+					if vault.try_lock_block(db, act.block_id, slot.name) {
+						keep_lock := false
+						defer if !keep_lock do vault.unlock_block(db, act.block_id, slot.name)
+						if blk, bok := vault.read_block(db, act.block_id, context.temp_allocator); bok {
+							extra := fmt.tprintf("User posted a message in this block's thread:\n%s\n\nReply directly in `thread_replies` for block %s (no edit proposal is required unless the spec or code needs a change).", act.human_text, act.block_id)
+							if done, hold := audit_block(slot, db, "thread_reply", blk, extra); done {
 								keep_lock = hold
 								save_last_seq(db, act.seq)
 							}

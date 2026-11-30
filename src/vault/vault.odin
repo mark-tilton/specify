@@ -302,6 +302,18 @@ CREATE TABLE IF NOT EXISTS provider_usage (
 	status        TEXT NOT NULL DEFAULT 'ok',
 	created_at    INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS block_thread_messages (
+	id          INTEGER PRIMARY KEY AUTOINCREMENT,
+	block_id    TEXT NOT NULL REFERENCES blocks(id) ON DELETE CASCADE,
+	author      TEXT NOT NULL,
+	author_role TEXT NOT NULL DEFAULT 'agent',
+	body        TEXT NOT NULL,
+	created_at  INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_block_thread_messages_block_created
+	ON block_thread_messages(block_id, created_at);
 `
 
 now_ms :: proc() -> i64 {
@@ -2412,6 +2424,7 @@ load_page :: proc(db: ^DB, slug: string, allocator := context.allocator) -> (pag
 				load_tags_for_block(db, item.block_id, &item.tags, allocator)
 				load_pages_for_block(db, item.block_id, &item.pages, allocator)
 				load_proposals_for_block(db, item.block_id, &item.proposals, allocator)
+				item.thread_count = count_thread_messages(db, item.block_id)
 				append(&page.items, item)
 				ord += 1
 			}
@@ -2463,6 +2476,7 @@ load_page :: proc(db: ^DB, slug: string, allocator := context.allocator) -> (pag
 				load_tags_for_block(db, item.block_id, &item.tags, allocator)
 				load_pages_for_block(db, item.block_id, &item.pages, allocator)
 				load_proposals_for_block(db, item.block_id, &item.proposals, allocator)
+				item.thread_count = count_thread_messages(db, item.block_id)
 				append(&page.items, item)
 				ord += 1
 			}
@@ -2517,6 +2531,7 @@ load_page :: proc(db: ^DB, slug: string, allocator := context.allocator) -> (pag
 				load_tags_for_block(db, item.block_id, &item.tags, allocator)
 				load_pages_for_block(db, item.block_id, &item.pages, allocator)
 				load_proposals_for_block(db, item.block_id, &item.proposals, allocator)
+				item.thread_count = count_thread_messages(db, item.block_id)
 			}
 			append(&page.items, item)
 		}
@@ -2916,6 +2931,105 @@ submit_proposal_comment :: proc(db: ^DB, proposal_id: string, block_id: string, 
 	}
 	payload_bytes, _ := json.marshal(payload_obj, allocator = context.temp_allocator)
 	record_human_action(db, "comment_proposal", block_id, comment, string(payload_bytes))
+}
+
+// Per-block chat thread messages (user <-> agents without requiring edit proposals)
+add_thread_message :: proc(db: ^DB, block_id: string, author: string, author_role: string, body: string) -> i64 {
+	if db == nil do return 0
+	bid := strings.trim_space(block_id)
+	trimmed := strings.trim_space(body)
+	if len(bid) == 0 || len(trimmed) == 0 do return 0
+
+	auth := strings.trim_space(author)
+	if len(auth) == 0 do auth = "agent"
+	role := strings.trim_space(author_role)
+	if len(role) == 0 do role = "agent"
+
+	stmt: ^Stmt
+	sql :: `
+		INSERT INTO block_thread_messages (block_id, author, author_role, body, created_at)
+		VALUES (?1, ?2, ?3, ?4, ?5);
+	`
+	if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) != SQLITE_OK {
+		return 0
+	}
+	defer sqlite3_finalize(stmt)
+
+	bind_str(stmt, 1, bid)
+	bind_str(stmt, 2, auth)
+	bind_str(stmt, 3, role)
+	bind_str(stmt, 4, trimmed)
+	sqlite3_bind_int64(stmt, 5, now_ms())
+
+	if sqlite3_step(stmt) != SQLITE_DONE {
+		return 0
+	}
+	return sqlite3_last_insert_rowid(db)
+}
+
+count_thread_messages :: proc(db: ^DB, block_id: string) -> i32 {
+	if db == nil || len(block_id) == 0 do return 0
+	stmt: ^Stmt
+	if sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM block_thread_messages WHERE block_id = ?1;", -1, &stmt, nil) != SQLITE_OK {
+		return 0
+	}
+	defer sqlite3_finalize(stmt)
+	bind_str(stmt, 1, block_id)
+	if sqlite3_step(stmt) == SQLITE_ROW {
+		return i32(sqlite3_column_int(stmt, 0))
+	}
+	return 0
+}
+
+list_thread_messages :: proc(db: ^DB, block_id: string, limit: i32 = 100, allocator := context.allocator) -> [dynamic]Thread_Message {
+	out := make([dynamic]Thread_Message, allocator)
+	if db == nil || len(block_id) == 0 do return out
+
+	stmt: ^Stmt
+	sql :: `
+		SELECT id, block_id, author, author_role, body, created_at
+		FROM block_thread_messages
+		WHERE block_id = ?1
+		ORDER BY created_at ASC, id ASC
+		LIMIT ?2;
+	`
+	if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+		defer sqlite3_finalize(stmt)
+		bind_str(stmt, 1, block_id)
+		sqlite3_bind_int(stmt, 2, c.int(max(limit, 1)))
+		for sqlite3_step(stmt) == SQLITE_ROW {
+			append(&out, Thread_Message{
+				id         = sqlite3_column_int64(stmt, 0),
+				block_id   = col_str(stmt, 1, allocator),
+				author     = col_str(stmt, 2, allocator),
+				role       = col_str(stmt, 3, allocator),
+				body       = col_str(stmt, 4, allocator),
+				created_at = sqlite3_column_int64(stmt, 5),
+			})
+		}
+	}
+	return out
+}
+
+submit_thread_reply :: proc(db: ^DB, block_id: string, body: string, author := "You") -> i64 {
+	if db == nil do return 0
+	bid := strings.trim_space(block_id)
+	trimmed := strings.trim_space(body)
+	if len(bid) == 0 || len(trimmed) == 0 do return 0
+
+	msg_id := add_thread_message(db, bid, author, "human", trimmed)
+	if msg_id <= 0 do return 0
+
+	payload_obj := struct {
+		message_id: i64    `json:"message_id"`,
+		author:     string `json:"author"`,
+	}{
+		message_id = msg_id,
+		author     = author,
+	}
+	payload_bytes, _ := json.marshal(payload_obj, allocator = context.temp_allocator)
+	record_human_action(db, "thread_reply", bid, trimmed, string(payload_bytes))
+	return msg_id
 }
 
 search_blocks :: proc(db: ^DB, query: string, limit: i32 = 24, allocator := context.allocator) -> [dynamic]Block_Search_Hit {

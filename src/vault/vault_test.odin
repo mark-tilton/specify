@@ -1146,3 +1146,84 @@ test_proposal_author_model_persistence_and_migration :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, found_pend, "load_page should populate author_model on pending proposals")
 }
+
+@(test)
+test_block_thread_messages_and_reply :: proc(t: ^testing.T) {
+	tmp_dir := "/tmp/specify_vault_test"
+	_ = os.make_directory_all(tmp_dir)
+	db_path := fmt.tprintf("%s/test_thread_%d.db", tmp_dir, now_ms())
+	defer {
+		_ = os.remove(db_path)
+		_ = os.remove(fmt.tprintf("%s-wal", db_path))
+		_ = os.remove(fmt.tprintf("%s-shm", db_path))
+	}
+
+	db, ok := open(db_path)
+	testing.expect(t, ok, "vault.open should succeed")
+	defer close(db)
+
+	blk_id := capture_crumb(db, "Agents can respond to blocks with follow-up questions and answers.", context.temp_allocator)
+	testing.expect(t, len(blk_id) > 0, "capture_crumb should create a block")
+	testing.expect(t, place_block_on_page(db, "specify", "Specify", blk_id, "prose", "UI & Layout", "Clara"), "place_block_on_page should succeed")
+
+	// Initially 0 messages
+	testing.expect_value(t, count_thread_messages(db, blk_id), i32(0))
+
+	// Agent posts a follow-up question without emitting an edit proposal
+	m1 := add_thread_message(db, blk_id, "Clara", "agent", "Should the thread panel stay open across page switches?")
+	testing.expect(t, m1 > 0, "add_thread_message should return row id")
+
+	// User submits a reply -> persists message AND records `thread_reply` in human_actions
+	m2 := submit_thread_reply(db, blk_id, "Yes, keep it open and follow the selected block.")
+	testing.expect(t, m2 > m1, "submit_thread_reply should insert human message")
+
+	// List messages in chronological order
+	msgs := list_thread_messages(db, blk_id, 50, context.temp_allocator)
+	testing.expect_value(t, len(msgs), 2)
+	if len(msgs) == 2 {
+		testing.expect_value(t, msgs[0].author, "Clara")
+		testing.expect_value(t, msgs[0].role, "agent")
+		testing.expect_value(t, msgs[1].author, "You")
+		testing.expect_value(t, msgs[1].role, "human")
+		testing.expect_value(t, msgs[1].body, "Yes, keep it open and follow the selected block.")
+	}
+
+	// Verify human_actions recorded `thread_reply`
+	actions := read_actions_since(db, 0, 50, context.temp_allocator)
+	found_action := false
+	for act in actions {
+		if act.kind == "thread_reply" && act.block_id == blk_id && act.human_text == "Yes, keep it open and follow the selected block." {
+			found_action = true
+		}
+	}
+	testing.expect(t, found_action, "submit_thread_reply should record thread_reply human action")
+
+	// Verify load_page populates thread_count on stream and normal pages
+	stream, s_ok := load_page(db, "stream")
+	testing.expect(t, s_ok, "stream should load")
+	defer free_page_data(&stream)
+	found_stream_count := false
+	for it in stream.items {
+		if it.block_id == blk_id {
+			found_stream_count = true
+			testing.expect_value(t, it.thread_count, i32(2))
+		}
+	}
+	testing.expect(t, found_stream_count, "stream should populate thread_count")
+
+	pg, p_ok := load_page(db, "specify")
+	testing.expect(t, p_ok, "specify page should load")
+	defer free_page_data(&pg)
+	found_page_count := false
+	for it in pg.items {
+		if it.block_id == blk_id {
+			found_page_count = true
+			testing.expect_value(t, it.thread_count, i32(2))
+		}
+	}
+	testing.expect(t, found_page_count, "page should populate thread_count")
+
+	// Deleting the block cascades to block_thread_messages
+	delete_block(db, blk_id)
+	testing.expect_value(t, count_thread_messages(db, blk_id), i32(0))
+}
