@@ -7,9 +7,11 @@ import "core:unicode"
 import "core:unicode/utf8"
 import ui "specify:ui"
 
-Diff_Line_Kind :: enum u8 {
+Inline_Diff_Kind :: enum u8 {
+	Normal,
 	Removed,
 	Added,
+	Badge,
 }
 
 Diff_Span :: struct {
@@ -19,23 +21,30 @@ Diff_Span :: struct {
 	new_end:   int,
 }
 
-Diff_Visual_Line :: struct {
-	kind:       Diff_Line_Kind,
-	prefix:     string,
-	text:       string,
-	emph_start: int, // byte offset within `text`
-	emph_end:   int, // exclusive byte offset within `text`
-	y:          f32, // relative to card top
+Inline_Diff_Seg :: struct {
+	kind: Inline_Diff_Kind,
+	text: string,
+	col:  int, // starting rune column on this visual line
+	cols: int, // rune count of `text`
 }
 
-Diff_Preview_Layout :: struct {
-	lines:     [dynamic]Diff_Visual_Line,
-	card_w:    f32,
-	card_h:    f32,
-	header_h:  f32,
-	line_h:    f32,
-	prefix_w:  f32,
-	opt_count: int,
+Inline_Diff_Line :: struct {
+	segs: [dynamic]Inline_Diff_Seg,
+	y:    f32, // relative to the start of the inline diff block
+}
+
+Inline_Diff_Layout :: struct {
+	lines:          [dynamic]Inline_Diff_Line,
+	line_h:         f32,
+	total_h:        f32,
+	opt_count:      int,
+	insertion_only: bool,
+}
+
+@(private)
+Inline_Run :: struct {
+	kind: Inline_Diff_Kind,
+	text: string,
 }
 
 @(private)
@@ -133,138 +142,199 @@ compute_diff_span :: proc(old, new: string) -> Diff_Span {
 }
 
 @(private)
-append_wrapped_diff_lines :: proc(
-	out: ^[dynamic]Diff_Visual_Line,
-	kind: Diff_Line_Kind,
-	first_prefix: string,
-	cont_prefix: string,
-	text: string,
-	emph_lo: int,
-	emph_hi: int,
+Run_Span :: struct {
+	kind:  Inline_Diff_Kind,
+	start: int,
+	end:   int,
+}
+
+@(private)
+flush_inline_hard_line :: proc(
+	out: ^[dynamic]Inline_Diff_Line,
+	line_runs: []Inline_Run,
 	max_cols: int,
 	line_h: f32,
 	cur_y: ^f32,
+	allocator := context.temp_allocator,
 ) {
+	if len(line_runs) == 0 {
+		append(out, Inline_Diff_Line{
+			segs = make([dynamic]Inline_Diff_Seg, 0, 0, allocator),
+			y    = cur_y^,
+		})
+		cur_y^ += line_h
+		return
+	}
+
+	b := strings.builder_make(allocator)
+	spans := make([dynamic]Run_Span, 0, len(line_runs), allocator)
+	for run in line_runs {
+		if len(run.text) == 0 do continue
+		s := strings.builder_len(b)
+		strings.write_string(&b, run.text)
+		e := strings.builder_len(b)
+		append(&spans, Run_Span{kind = run.kind, start = s, end = e})
+	}
+	full := strings.to_string(b)
+	if len(full) == 0 {
+		append(out, Inline_Diff_Line{
+			segs = make([dynamic]Inline_Diff_Seg, 0, 0, allocator),
+			y    = cur_y^,
+		})
+		cur_y^ += line_h
+		return
+	}
+
 	pos := 0
-	is_first := true
 	for {
-		hard_end := pos
-		for hard_end < len(text) && text[hard_end] != '\n' {
-			hard_end += 1
+		cur := pos
+		cols := 0
+		last_space := -1
+		for cur < len(full) && cols < max_cols {
+			if full[cur] == ' ' do last_space = cur
+			cur = next_rune_offset(full, cur)
+			cols += 1
+		}
+		line_end := cur
+		if cur < len(full) && last_space > pos {
+			line_end = last_space + 1
 		}
 
-		seg_pos := pos
-		for {
-			cur := seg_pos
-			cols := 0
-			last_space := -1
-			for cur < hard_end && cols < max_cols {
-				if text[cur] == ' ' do last_space = cur
-				cur = next_rune_offset(text, cur)
-				cols += 1
-			}
-			line_end := cur
-			if cur < hard_end && last_space > seg_pos {
-				line_end = last_space + 1
-			}
-
-			lo := clamp(emph_lo, seg_pos, line_end) - seg_pos
-			hi := clamp(emph_hi, seg_pos, line_end) - seg_pos
-			if hi < lo do hi = lo
-
-			append(out, Diff_Visual_Line{
-				kind       = kind,
-				prefix     = is_first ? first_prefix : cont_prefix,
-				text       = text[seg_pos:line_end],
-				emph_start = lo,
-				emph_end   = hi,
-				y          = cur_y^,
+		segs := make([dynamic]Inline_Diff_Seg, 0, len(spans), allocator)
+		col := 0
+		for sp in spans {
+			lo := max(sp.start, pos)
+			hi := min(sp.end, line_end)
+			if hi <= lo do continue
+			seg_text := full[lo:hi]
+			seg_cols := count_runes(seg_text)
+			append(&segs, Inline_Diff_Seg{
+				kind = sp.kind,
+				text = seg_text,
+				col  = col,
+				cols = seg_cols,
 			})
-			cur_y^ += line_h
-			is_first = false
-			seg_pos = line_end
-			if seg_pos >= hard_end do break
+			col += seg_cols
 		}
 
-		if hard_end >= len(text) do break
-		pos = hard_end + 1
+		append(out, Inline_Diff_Line{
+			segs = segs,
+			y    = cur_y^,
+		})
+		cur_y^ += line_h
+		pos = line_end
+		if pos >= len(full) do break
 	}
 }
 
-// Lays out an inline unified diff preview card for a suggestion/grammar comment.
-layout_diff_preview :: proc(
+@(private)
+wrap_inline_runs :: proc(
+	out: ^[dynamic]Inline_Diff_Line,
+	runs: []Inline_Run,
+	max_cols: int,
+	line_h: f32,
+	allocator := context.temp_allocator,
+) -> f32 {
+	cur_y := f32(0)
+	cur_line := make([dynamic]Inline_Run, 0, 8, allocator)
+	for run in runs {
+		if len(run.text) == 0 do continue
+		pos := 0
+		for pos <= len(run.text) {
+			nl := pos
+			for nl < len(run.text) && run.text[nl] != '\n' {
+				nl += 1
+			}
+			if nl > pos {
+				append(&cur_line, Inline_Run{kind = run.kind, text = run.text[pos:nl]})
+			}
+			if nl < len(run.text) {
+				flush_inline_hard_line(out, cur_line[:], max_cols, line_h, &cur_y, allocator)
+				clear(&cur_line)
+				pos = nl + 1
+			} else {
+				break
+			}
+		}
+	}
+	flush_inline_hard_line(out, cur_line[:], max_cols, line_h, &cur_y, allocator)
+	return cur_y
+}
+
+// Lays out a purely inline diff for a suggestion, grammar, or edit-request comment,
+// wrapped to the editor's text width with no card box or header.
+layout_inline_diff :: proc(
+	prefix: string,
 	original: string,
+	suffix: string,
 	options: []string,
 	max_w: f32,
 	m_text: ui.Font_Metrics,
-	m_small: ui.Font_Metrics,
 	allocator := context.temp_allocator,
-) -> Diff_Preview_Layout {
+) -> Inline_Diff_Layout {
 	shown_opts := min(len(options), 9)
-	card_w := max(max_w, 200.0)
-	header_h := m_small.line_height + 8.0
 	line_h := m_text.line_height
-	pad_x :: f32(10.0)
-	pad_y :: f32(6.0)
-
-	multi := shown_opts > 1
-	prefix_cols := multi ? 3 : 2
-	prefix_w := f32(prefix_cols) * m_text.cell_w
-	avail_w := max(card_w - pad_x * 2.0 - prefix_w - 4.0, m_text.cell_w * 12.0)
+	avail_w := max(max_w, m_text.cell_w * 12.0)
 	max_cols := max(int(math.floor(avail_w / max(m_text.cell_w, 1.0))), 12)
 
-	out := Diff_Preview_Layout{
-		lines     = make([dynamic]Diff_Visual_Line, 0, 4 + shown_opts, allocator),
-		card_w    = card_w,
-		header_h  = header_h,
-		line_h    = line_h,
-		prefix_w  = prefix_w,
-		opt_count = shown_opts,
+	out := Inline_Diff_Layout{
+		lines          = make([dynamic]Inline_Diff_Line, 0, 4 + shown_opts, allocator),
+		line_h         = line_h,
+		opt_count      = shown_opts,
+		insertion_only = len(original) == 0,
 	}
+	if shown_opts == 0 do return out
 
-	if shown_opts == 0 {
-		out.card_h = header_h + pad_y
+	runs := make([dynamic]Inline_Run, 0, 8 + shown_opts * 3, allocator)
+	if len(original) == 0 {
+		for i in 0 ..< shown_opts {
+			if shown_opts > 1 {
+				if i > 0 do append(&runs, Inline_Run{kind = .Normal, text = "\n"})
+				append(&runs, Inline_Run{kind = .Badge, text = fmt.aprintf("%d", i + 1, allocator = allocator)})
+				append(&runs, Inline_Run{kind = .Normal, text = " "})
+			}
+			append(&runs, Inline_Run{kind = .Added, text = options[i]})
+		}
+		out.total_h = wrap_inline_runs(&out.lines, runs[:], max_cols, line_h, allocator)
 		return out
 	}
 
-	cur_y := header_h + 2.0
-	primary_span := compute_diff_span(original, options[0])
-	rem_prefix := multi ? "-  " : "- "
-	cont_prefix := multi ? "   " : "  "
-	if len(original) > 0 {
-		append_wrapped_diff_lines(
-			&out.lines,
-			.Removed,
-			rem_prefix,
-			cont_prefix,
-			original,
-			primary_span.old_start,
-			primary_span.old_end,
-			max_cols,
-			line_h,
-			&cur_y,
-		)
-		cur_y += 2.0
-	}
+	// Find the common unchanged prefix and suffix across all options so multi-option
+	// suggestions share one removed span cleanly.
+	min_prefix := len(original)
+	min_suffix := len(original)
 	for i in 0 ..< shown_opts {
-		opt := options[i]
-		span := i == 0 ? primary_span : compute_diff_span(original, opt)
-		add_prefix := multi ? fmt.aprintf("%d+ ", i + 1, allocator = allocator) : "+ "
-		append_wrapped_diff_lines(
-			&out.lines,
-			.Added,
-			add_prefix,
-			cont_prefix,
-			opt,
-			span.new_start,
-			span.new_end,
-			max_cols,
-			line_h,
-			&cur_y,
-		)
-		if i + 1 < shown_opts do cur_y += 2.0
+		sp := compute_diff_span(original, options[i])
+		if sp.old_start < min_prefix do min_prefix = sp.old_start
+		suf := len(original) - sp.old_end
+		if suf < min_suffix do min_suffix = suf
+	}
+	old_start := min_prefix
+	old_end := len(original) - min_suffix
+
+	if len(prefix) > 0 do append(&runs, Inline_Run{kind = .Normal, text = prefix})
+	if old_start > 0 do append(&runs, Inline_Run{kind = .Normal, text = original[:old_start]})
+	if old_end > old_start {
+		append(&runs, Inline_Run{kind = .Removed, text = original[old_start:old_end]})
 	}
 
-	out.card_h = cur_y + pad_y
+	multi := shown_opts > 1
+	for i in 0 ..< shown_opts {
+		opt := options[i]
+		new_end := len(opt) - min_suffix
+		added := new_end > old_start ? opt[old_start:new_end] : ""
+		if multi {
+			if i > 0 do append(&runs, Inline_Run{kind = .Normal, text = " "})
+			append(&runs, Inline_Run{kind = .Badge, text = fmt.aprintf("%d", i + 1, allocator = allocator)})
+		}
+		if len(added) > 0 {
+			append(&runs, Inline_Run{kind = .Added, text = added})
+		}
+	}
+
+	if old_end < len(original) do append(&runs, Inline_Run{kind = .Normal, text = original[old_end:]})
+	if len(suffix) > 0 do append(&runs, Inline_Run{kind = .Normal, text = suffix})
+
+	out.total_h = wrap_inline_runs(&out.lines, runs[:], max_cols, line_h, allocator)
 	return out
 }

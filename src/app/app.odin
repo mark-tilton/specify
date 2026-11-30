@@ -102,8 +102,12 @@ Active_Diff_Preview :: struct {
 	kind:              string,
 	start:             int,
 	end:               int,
-	anchor_line_start: int,
-	layout:            editor.Diff_Preview_Layout,
+	anchor_first_line: int,
+	anchor_last_line:  int,
+	style:             ui.Font_Style,
+	base_color:        ui.Color,
+	is_heading:        bool,
+	layout:            editor.Inline_Diff_Layout,
 }
 
 Session_Snapshot :: struct {
@@ -755,15 +759,23 @@ active_diff_preview :: proc(app: ^App_State, r: ^ui.Renderer, pane_w: f32, text:
 		}
 	}
 
+	prefix := ""
 	original := ""
+	suffix := ""
 	anchor_start := 0
 	anchor_end := 0
-	anchor_line_start := 0
+	anchor_first_line := 0
+	anchor_last_line := 0
 	if found_anchor {
-		original = text[anchor.start:anchor.end]
 		anchor_start = anchor.start
 		anchor_end = anchor.end
-		anchor_line_start, _ = editor.hard_line_range_at(text, max(anchor.end - 1, anchor.start))
+		first_start, _ := editor.hard_line_range_at(text, anchor.start)
+		last_start, last_end := editor.hard_line_range_at(text, max(anchor.end - 1, anchor.start))
+		anchor_first_line = first_start
+		anchor_last_line = last_start
+		prefix = text[first_start:anchor.start]
+		original = text[anchor.start:anchor.end]
+		suffix = anchor.end < last_end ? text[anchor.end:last_end] : ""
 	} else if cm.kind == "edit" && len(strings.trim_space(cm.quote)) == 0 {
 		secs := vault.parse_sections(text, context.temp_allocator)
 		ss, se := 0, len(text)
@@ -772,18 +784,36 @@ active_diff_preview :: proc(app: ^App_State, r: ^ui.Renderer, pane_w: f32, text:
 		for pos > ss && text[pos - 1] == '\n' do pos -= 1
 		anchor_start = pos
 		anchor_end = pos
-		anchor_line_start, _ = editor.hard_line_range_at(text, max(pos - 1, ss))
+		anchor_first_line, _ = editor.hard_line_range_at(text, max(pos - 1, ss))
+		anchor_last_line = anchor_first_line
 	} else {
 		return {}, false
 	}
 
-	card_w := max(pane_w - ui.GUTTER_TOTAL_W - editor.PAD_RIGHT, 200.0)
-	layout := editor.layout_diff_preview(
+	style := ui.Font_Style.Regular
+	base_color := ui.COL_FUJI_WHITE
+	is_heading := false
+	if len(original) > 0 {
+		for vl in app.buf.lines {
+			if vl.hard_start >= anchor_first_line && vl.hard_start <= anchor_last_line && vl.replaced {
+				return {}, false
+			}
+			if vl.hard_start == anchor_first_line {
+				style = vl.style
+				base_color = line_color(vl)
+				is_heading = vl.kind == .Heading
+			}
+		}
+	}
+
+	avail_w := max(pane_w - ui.GUTTER_TOTAL_W - editor.PAD_RIGHT, 120.0)
+	layout := editor.layout_inline_diff(
+		prefix,
 		original,
+		suffix,
 		opts[:],
-		card_w,
-		r.atlas.metrics[.Regular],
-		r.atlas.metrics[.Small],
+		avail_w,
+		r.atlas.metrics[style],
 		context.temp_allocator,
 	)
 	return Active_Diff_Preview{
@@ -791,9 +821,32 @@ active_diff_preview :: proc(app: ^App_State, r: ^ui.Renderer, pane_w: f32, text:
 		kind              = cm.kind,
 		start             = anchor_start,
 		end               = anchor_end,
-		anchor_line_start = anchor_line_start,
+		anchor_first_line = anchor_first_line,
+		anchor_last_line  = anchor_last_line,
+		style             = style,
+		base_color        = base_color,
+		is_heading        = is_heading,
 		layout            = layout,
 	}, true
+}
+
+@(private)
+diff_extra_height :: proc(b: ^editor.Doc_Buffer, diff: Active_Diff_Preview, has_diff: bool) -> f32 {
+	if !has_diff do return 0
+	if diff.layout.insertion_only {
+		return diff.layout.total_h + 6.0
+	}
+	first_y := f32(-1)
+	last_bottom := f32(-1)
+	for vl in b.lines {
+		if vl.hard_start >= diff.anchor_first_line && vl.hard_start <= diff.anchor_last_line {
+			if first_y < 0 do first_y = vl.y
+			last_bottom = vl.y + vl.h
+		}
+	}
+	if first_y < 0 do return 0
+	orig_h := last_bottom - first_y
+	return max(diff.layout.total_h - orig_h, 0)
 }
 
 @(private)
@@ -934,9 +987,10 @@ select_anchor :: proc(app: ^App_State, host: ^shared.Host_API, a: Anchor) {
 	_, _, pw, ph := editor_pane_bounds(app, host)
 	text := editor.buffer_text(&app.buf)
 	anchors := [1]Anchor{a}
+	if editor.buffer_needs_layout(&app.buf, pw) do editor.buffer_relayout(&app.buf, &app.renderer, pw)
 	diff, has_diff := active_diff_preview(app, &app.renderer, pw, text, anchors[:])
-	diff_gap_h := has_diff ? diff.layout.card_h + 12.0 : f32(0)
-	sync_buffer_gaps(app, has_diff, diff.anchor_line_start, diff_gap_h)
+	diff_gap_h := diff_extra_height(&app.buf, diff, has_diff)
+	sync_buffer_gaps(app, has_diff, diff.anchor_last_line, diff_gap_h)
 	if editor.buffer_needs_layout(&app.buf, pw) do editor.buffer_relayout(&app.buf, &app.renderer, pw)
 	editor.buffer_ensure_range_visible(&app.buf, a.start, a.end, ph, extra_bottom = diff_gap_h)
 }
@@ -1926,8 +1980,10 @@ app_step :: proc "c" (state: rawptr, host: ^shared.Host_API) {
 		app.replies_for = app.selected_comment
 	}
 
+	if editor.buffer_needs_layout(&app.buf, pw) do editor.buffer_relayout(&app.buf, r, pw)
 	diff_preview, has_diff := active_diff_preview(app, r, pw, text, anchors[:])
-	sync_buffer_gaps(app, has_diff, diff_preview.anchor_line_start, has_diff ? diff_preview.layout.card_h + 12.0 : 0)
+	diff_gap_h := diff_extra_height(&app.buf, diff_preview, has_diff)
+	sync_buffer_gaps(app, has_diff, diff_preview.anchor_last_line, diff_gap_h)
 	if editor.buffer_needs_layout(&app.buf, pw) do editor.buffer_relayout(&app.buf, r, pw)
 
 	if app.explorer_open do render_explorer(app, r, ph)
@@ -2086,25 +2142,25 @@ render_page :: proc(
 			}
 		}
 
+		in_diff_replace := has_diff &&
+			!diff_preview.layout.insertion_only &&
+			vl.hard_start >= diff_preview.anchor_first_line &&
+			vl.hard_start <= diff_preview.anchor_last_line
+
 		// Comment signs and underlines.
 		sign_drawn := false
 		for a in anchors {
 			cm := app.comments_cache[a.comment]
 			sign, col := kind_style(cm.kind)
 			selected := cm.id == app.selected_comment
-			is_diff_target := has_diff && cm.id == diff_preview.comment_id
-			if a.found {
+			if a.found && !in_diff_replace {
 				lo := max(a.start, vl.byte_start)
 				hi := min(a.end, vl.byte_end)
 				if hi > lo || (a.start == a.end && a.start == vl.byte_start) {
 					x0 := px + vl.text_x + f32(editor.count_runes(text[vl.byte_start:lo])) * m.cell_w
 					x1 := px + vl.text_x + f32(editor.count_runes(text[vl.byte_start:hi])) * m.cell_w
-					if is_diff_target {
-						ui.draw_rect(r, x0, sy, x1 - x0, vl.h, ui.with_alpha(ui.COL_PEACH_RED, 0.20))
-					} else {
-						ui.draw_rect(r, x0, sy, x1 - x0, vl.h, ui.with_alpha(col, selected ? 0.22 : 0.10))
-						ui.draw_rect(r, x0, sy + vl.h - 2, x1 - x0, selected ? 2 : 1, col)
-					}
+					ui.draw_rect(r, x0, sy, x1 - x0, vl.h, ui.with_alpha(col, selected ? 0.22 : 0.10))
+					ui.draw_rect(r, x0, sy + vl.h - 2, x1 - x0, selected ? 2 : 1, col)
 				}
 			}
 			if !sign_drawn && vl.first_in_hard && a.start >= vl.hard_start && a.start <= vl.byte_end && (a.found || a.start == vl.hard_start) {
@@ -2112,6 +2168,9 @@ render_page :: proc(
 				sign_drawn = true
 			}
 		}
+
+		// When an inline diff replaces this line's text, render_inline_diff draws it in place.
+		if in_diff_replace do continue
 
 		slice := text[vl.byte_start:vl.byte_end]
 		tx := px + vl.text_x
@@ -2125,17 +2184,6 @@ render_page :: proc(
 			ui.draw_text(r, tx + w, sy, slice[n:], col, vl.style)
 		} else {
 			ui.draw_text(r, tx, sy, slice, col, vl.style)
-		}
-
-		// Strikethrough the original quote in-place while its inline diff preview is focused.
-		if has_diff {
-			lo := max(diff_preview.start, vl.byte_start)
-			hi := min(diff_preview.end, vl.byte_end)
-			if hi > lo {
-				x0 := px + vl.text_x + f32(editor.count_runes(text[vl.byte_start:lo])) * m.cell_w
-				x1 := px + vl.text_x + f32(editor.count_runes(text[vl.byte_start:hi])) * m.cell_w
-				ui.draw_rect(r, x0, sy + math.floor(vl.h * 0.54), x1 - x0, 1, ui.with_alpha(ui.COL_PEACH_RED, 0.78))
-			}
 		}
 
 		if is_cur && app.focus == .Editor && !app.leap_active {
@@ -2166,65 +2214,72 @@ render_page :: proc(
 	}
 
 	render_vis_cards(app, r, px, py, pw, ph)
-	if has_diff do render_diff_preview(app, r, px, py, ph, diff_preview)
+	if has_diff do render_inline_diff(app, r, px, py, ph, diff_preview)
 }
 
 @(private)
-render_diff_preview :: proc(app: ^App_State, r: ^ui.Renderer, px, py, ph: f32, diff: Active_Diff_Preview) {
+render_inline_diff :: proc(app: ^App_State, r: ^ui.Renderer, px, py, ph: f32, diff: Active_Diff_Preview) {
 	b := &app.buf
-	y := f32(-1)
-	for vl in b.lines {
-		if vl.hard_start == diff.anchor_line_start {
-			y = vl.y + vl.h
-		}
-	}
-	if y < 0 do return
-
 	layout := diff.layout
-	cy := py + y - b.scroll_y + 4.0
-	if cy > py + ph || cy + layout.card_h < py do return
-	cx := px + ui.GUTTER_TOTAL_W
-
-	ui.draw_box(r, cx, cy, layout.card_w, layout.card_h, ui.COL_SUMI1, ui.COL_SUMI5, 1.0)
-	ui.push_clip(r, cx + 1, cy + 1, max(layout.card_w - 2, 0), max(layout.card_h - 2, 0))
-	defer ui.pop_clip(r)
-
-	// Header strip
-	ui.draw_rect(r, cx + 1, cy + 1, max(layout.card_w - 2, 0), layout.header_h - 1, ui.COL_SUMI0)
-	ui.draw_rect(r, cx + 1, cy + layout.header_h, max(layout.card_w - 2, 0), 1, ui.COL_SUMI4)
-	ui.draw_rect(r, cx + 1, cy + 1, 2, layout.header_h - 1, ui.COL_SPRING_BLUE)
-	header_lbl := diff.kind == "edit" ? "diff · edit request" : fmt.tprintf("diff · %s", diff.kind)
-	ui.draw_text(r, cx + 10, cy + 4, header_lbl, diff.kind == "edit" ? ui.COL_SPRING_GREEN : ui.COL_SPRING_BLUE, .Small)
-	hint := ""
-	if diff.kind == "edit" {
-		hint = "y approve · n reject"
-	} else if layout.opt_count > 1 {
-		hint = fmt.tprintf("y / 1-%d accept · n/x dismiss", layout.opt_count)
-	} else {
-		hint = "y accept · n/x dismiss"
-	}
-	hw := ui.measure_text(r, hint, .Small)
-	if layout.card_w - hw - 10 > ui.measure_text(r, header_lbl, .Small) + 24 {
-		ui.draw_text(r, cx + layout.card_w - hw - 10, cy + 4, hint, ui.COL_FUJI_GRAY, .Small)
-	}
-
-	m_reg := r.atlas.metrics[.Regular]
-	pad_x :: f32(10.0)
-	for dl in layout.lines {
-		ry := cy + dl.y
-		is_rem := dl.kind == .Removed
-		base_col := is_rem ? ui.COL_PEACH_RED : ui.COL_SPRING_GREEN
-		ui.draw_rect(r, cx + 3, ry, max(layout.card_w - 4, 0), layout.line_h, ui.with_alpha(base_col, is_rem ? 0.11 : 0.13))
-		ui.draw_rect(r, cx + 1, ry, 2, layout.line_h, base_col)
-		ui.draw_text(r, cx + pad_x, ry, dl.prefix, base_col, .Regular)
-
-		tx := cx + pad_x + layout.prefix_w
-		if dl.emph_end > dl.emph_start {
-			ex0 := tx + f32(editor.count_runes(dl.text[:dl.emph_start])) * m_reg.cell_w
-			ex1 := tx + f32(editor.count_runes(dl.text[:dl.emph_end])) * m_reg.cell_w
-			ui.draw_rect(r, ex0, ry, ex1 - ex0, layout.line_h, ui.with_alpha(base_col, is_rem ? 0.28 : 0.30))
+	base_y := f32(-1)
+	if layout.insertion_only {
+		for vl in b.lines {
+			if vl.hard_start == diff.anchor_last_line {
+				base_y = vl.y + vl.h + 4.0
+			}
 		}
-		ui.draw_text(r, tx, ry, dl.text, is_rem ? ui.COL_OLD_WHITE : ui.COL_FUJI_WHITE, .Regular)
+	} else {
+		for vl in b.lines {
+			if vl.hard_start == diff.anchor_first_line {
+				base_y = vl.y
+				break
+			}
+		}
+	}
+	if base_y < 0 do return
+
+	top_y := py + base_y - b.scroll_y
+	if top_y > py + ph || top_y + layout.total_h < py do return
+
+	tx := px + ui.GUTTER_TOTAL_W
+	m := r.atlas.metrics[diff.style]
+	if layout.insertion_only {
+		ui.draw_text(r, px + 5, top_y, "+", ui.COL_SPRING_GREEN, .Bold)
+	}
+
+	for dl, li in layout.lines {
+		ry := top_y + dl.y
+		if ry + layout.line_h < py || ry > py + ph do continue
+		for seg, si in dl.segs {
+			sx := tx + f32(seg.col) * m.cell_w
+			sw := f32(seg.cols) * m.cell_w
+			switch seg.kind {
+			case .Normal:
+				if diff.is_heading && li == 0 && si == 0 {
+					n := 0
+					for n < len(seg.text) && seg.text[n] == '#' do n += 1
+					for n < len(seg.text) && seg.text[n] == ' ' do n += 1
+					if n > 0 {
+						w := ui.draw_text(r, sx, ry, seg.text[:n], ui.COL_SUMI6, diff.style)
+						ui.draw_text(r, sx + w, ry, seg.text[n:], diff.base_color, diff.style)
+					} else {
+						ui.draw_text(r, sx, ry, seg.text, diff.base_color, diff.style)
+					}
+				} else {
+					ui.draw_text(r, sx, ry, seg.text, diff.base_color, diff.style)
+				}
+			case .Removed:
+				ui.draw_rect(r, sx, ry, sw, layout.line_h, ui.with_alpha(ui.COL_PEACH_RED, 0.22))
+				ui.draw_text(r, sx, ry, seg.text, ui.with_alpha(ui.COL_OLD_WHITE, 0.82), diff.style)
+				ui.draw_rect(r, sx, ry + math.floor(layout.line_h * 0.54), sw, 1, ui.with_alpha(ui.COL_PEACH_RED, 0.85))
+			case .Added:
+				ui.draw_rect(r, sx, ry, sw, layout.line_h, ui.with_alpha(ui.COL_SPRING_GREEN, 0.24))
+				ui.draw_text(r, sx, ry, seg.text, ui.COL_FUJI_WHITE, diff.style)
+			case .Badge:
+				ui.draw_rect(r, sx, ry + 1, sw, layout.line_h - 2, ui.COL_SPRING_GREEN)
+				ui.draw_text(r, sx, ry, seg.text, ui.COL_SUMI0, .Bold)
+			}
+		}
 	}
 }
 

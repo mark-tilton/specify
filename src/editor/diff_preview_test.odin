@@ -36,72 +36,93 @@ test_compute_diff_span_punctuation_and_utf8 :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_layout_diff_preview_single_and_multi_option :: proc(t: ^testing.T) {
+test_layout_inline_diff_single_and_multi_option :: proc(t: ^testing.T) {
 	m_reg := ui.Font_Metrics{line_height = 20, cell_w = 10}
-	m_sm := ui.Font_Metrics{line_height = 16, cell_w = 8}
 
-	// Single option
+	// Single option: inline normal + removed + added + normal on one line (no card/header).
 	opts1 := [?]string{"Agents are able to submit suggestions."}
-	l1 := layout_diff_preview("Agents are allowed to submit suggestions.", opts1[:], 600, m_reg, m_sm)
+	l1 := layout_inline_diff("", "Agents are allowed to submit suggestions.", "", opts1[:], 600, m_reg)
 	testing.expect_value(t, l1.opt_count, 1)
-	testing.expect_value(t, len(l1.lines), 2)
-	testing.expect_value(t, l1.lines[0].kind, Diff_Line_Kind.Removed)
-	testing.expect_value(t, l1.lines[0].prefix, "- ")
-	testing.expect_value(t, l1.lines[0].text[l1.lines[0].emph_start:l1.lines[0].emph_end], "allowed")
-	testing.expect_value(t, l1.lines[1].kind, Diff_Line_Kind.Added)
-	testing.expect_value(t, l1.lines[1].prefix, "+ ")
-	testing.expect_value(t, l1.lines[1].text[l1.lines[1].emph_start:l1.lines[1].emph_end], "able")
-	testing.expect(t, l1.card_h > l1.header_h + m_reg.line_height * 2)
+	testing.expect_value(t, l1.insertion_only, false)
+	testing.expect_value(t, len(l1.lines), 1)
+	testing.expect_value(t, l1.total_h, m_reg.line_height)
+	segs1 := l1.lines[0].segs
+	testing.expect_value(t, len(segs1), 4)
+	testing.expect_value(t, segs1[0].kind, Inline_Diff_Kind.Normal)
+	testing.expect_value(t, segs1[0].text, "Agents are ")
+	testing.expect_value(t, segs1[1].kind, Inline_Diff_Kind.Removed)
+	testing.expect_value(t, segs1[1].text, "allowed")
+	testing.expect_value(t, segs1[2].kind, Inline_Diff_Kind.Added)
+	testing.expect_value(t, segs1[2].text, "able")
+	testing.expect_value(t, segs1[3].kind, Inline_Diff_Kind.Normal)
+	testing.expect_value(t, segs1[3].text, " to submit suggestions.")
 
-	// Multiple options
+	// Multiple options with surrounding prefix/suffix share one removed span and numbered badges.
 	opts2 := [?]string{"able to submit", "can submit"}
-	l2 := layout_diff_preview("allowed to submit", opts2[:], 600, m_reg, m_sm)
+	l2 := layout_inline_diff("Agents are ", "allowed to submit", " ideas.", opts2[:], 800, m_reg)
 	testing.expect_value(t, l2.opt_count, 2)
-	testing.expect_value(t, len(l2.lines), 3)
-	testing.expect_value(t, l2.lines[0].prefix, "-  ")
-	testing.expect_value(t, l2.lines[1].prefix, "1+ ")
-	testing.expect_value(t, l2.lines[2].prefix, "2+ ")
+	testing.expect_value(t, len(l2.lines), 1)
+	segs2 := l2.lines[0].segs
+	testing.expect_value(t, len(segs2), 9)
+	testing.expect_value(t, segs2[0].kind, Inline_Diff_Kind.Normal)
+	testing.expect_value(t, segs2[0].text, "Agents are ")
+	testing.expect_value(t, segs2[1].kind, Inline_Diff_Kind.Removed)
+	testing.expect_value(t, segs2[1].text, "allowed to")
+	testing.expect_value(t, segs2[2].kind, Inline_Diff_Kind.Badge)
+	testing.expect_value(t, segs2[2].text, "1")
+	testing.expect_value(t, segs2[3].kind, Inline_Diff_Kind.Added)
+	testing.expect_value(t, segs2[3].text, "able to")
+	testing.expect_value(t, segs2[4].kind, Inline_Diff_Kind.Normal)
+	testing.expect_value(t, segs2[4].text, " ")
+	testing.expect_value(t, segs2[5].kind, Inline_Diff_Kind.Badge)
+	testing.expect_value(t, segs2[5].text, "2")
+	testing.expect_value(t, segs2[6].kind, Inline_Diff_Kind.Added)
+	testing.expect_value(t, segs2[6].text, "can")
+	testing.expect_value(t, segs2[7].kind, Inline_Diff_Kind.Normal)
+	testing.expect_value(t, segs2[7].text, " submit")
+	testing.expect_value(t, segs2[8].kind, Inline_Diff_Kind.Normal)
+	testing.expect_value(t, segs2[8].text, " ideas.")
 }
 
 @(test)
-test_layout_diff_preview_wraps_long_and_multiline :: proc(t: ^testing.T) {
+test_layout_inline_diff_wraps_long_and_multiline :: proc(t: ^testing.T) {
 	m_reg := ui.Font_Metrics{line_height = 20, cell_w = 10}
-	m_sm := ui.Font_Metrics{line_height = 16, cell_w = 8}
 
 	opts := [?]string{"line one\nline two with enough words to wrap across multiple rows"}
-	l := layout_diff_preview("short quote", opts[:], 260, m_reg, m_sm)
+	l := layout_inline_diff("", "short quote", "", opts[:], 260, m_reg)
 	testing.expect(t, len(l.lines) >= 4)
-	testing.expect_value(t, l.lines[0].kind, Diff_Line_Kind.Removed)
-	testing.expect_value(t, l.lines[1].kind, Diff_Line_Kind.Added)
-	testing.expect_value(t, l.lines[1].prefix, "+ ")
-	testing.expect_value(t, l.lines[2].prefix, "  ")
+	testing.expect_value(t, l.total_h, f32(len(l.lines)) * m_reg.line_height)
+	testing.expect_value(t, l.lines[0].segs[0].kind, Inline_Diff_Kind.Removed)
+	testing.expect_value(t, l.lines[0].segs[1].kind, Inline_Diff_Kind.Added)
+	testing.expect_value(t, l.lines[1].segs[0].kind, Inline_Diff_Kind.Added)
 }
 
 @(test)
 test_ensure_range_visible_accounts_for_extra_bottom :: proc(t: ^testing.T) {
 	b := make_buf("line0\nline1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\n")
 	defer free_buf(b)
-	// Add a gap below line 6 (like a diff preview card) and relayout.
+	// Add a gap below line 6 (like a wrapped inline diff) and relayout.
 	ls, _ := hard_line_range_at(buffer_text(b), 36)
 	append(&b.gaps, Gap{line_start = ls, height = 100})
 	buffer_relayout(b, fake_renderer(), 600)
 
 	b.scroll_y = 0
 	buffer_ensure_range_visible(b, ls, ls + 5, 220, extra_bottom = 100)
-	// Should have scrolled down so the 100px preview below line 6 fits in the 220px viewport.
+	// Should have scrolled down so the 100px inline diff below line 6 fits in the 220px viewport.
 	testing.expect(t, b.scroll_y > 0)
 }
 
 @(test)
-test_layout_diff_preview_insertion_only :: proc(t: ^testing.T) {
+test_layout_inline_diff_insertion_only :: proc(t: ^testing.T) {
 	m_reg := ui.Font_Metrics{line_height = 20, cell_w = 10}
-	m_sm := ui.Font_Metrics{line_height = 16, cell_w = 8}
 
 	opts := [?]string{"New paragraph added from answer."}
-	l := layout_diff_preview("", opts[:], 600, m_reg, m_sm)
+	l := layout_inline_diff("", "", "", opts[:], 600, m_reg)
 	testing.expect_value(t, l.opt_count, 1)
+	testing.expect_value(t, l.insertion_only, true)
 	testing.expect_value(t, len(l.lines), 1)
-	testing.expect_value(t, l.lines[0].kind, Diff_Line_Kind.Added)
-	testing.expect_value(t, l.lines[0].prefix, "+ ")
-	testing.expect_value(t, l.lines[0].text, "New paragraph added from answer.")
+	testing.expect_value(t, len(l.lines[0].segs), 1)
+	testing.expect_value(t, l.lines[0].segs[0].kind, Inline_Diff_Kind.Added)
+	testing.expect_value(t, l.lines[0].segs[0].text, "New paragraph added from answer.")
+	testing.expect_value(t, l.total_h, m_reg.line_height)
 }
