@@ -716,3 +716,48 @@ test_work_jobs_persistence_and_locks :: proc(t: ^testing.T) {
 	unlock_block(db, b1, "Marco")
 	unlock_block(db, b2, "Marco")
 }
+
+@(test)
+test_save_inbox_order_prevents_reordering_on_edit_and_agent_lock :: proc(t: ^testing.T) {
+	tmp_dir := "/tmp/specify_vault_test"
+	_ = os.make_directory_all(tmp_dir)
+	db_path := fmt.tprintf("%s/test_save_inbox_order_%d.db", tmp_dir, now_ms())
+	defer {
+		_ = os.remove(db_path)
+		_ = os.remove(fmt.tprintf("%s-wal", db_path))
+		_ = os.remove(fmt.tprintf("%s-shm", db_path))
+	}
+
+	db, ok := open(db_path)
+	testing.expect(t, ok, "vault.open should succeed")
+	defer close(db)
+
+	b1 := capture_crumb(db, "First inbox block")
+	defer delete(b1)
+	b2 := capture_crumb(db, "Second inbox block")
+	defer delete(b2)
+	b3 := capture_crumb(db, "Third inbox block")
+	defer delete(b3)
+
+	// Persist explicit displayed order: [b1, b2, b3]
+	order := [?]string{b1, b2, b3}
+	save_inbox_order(db, order[:])
+
+	// Edit the lowest block (updates b.updated_at), lock it, and assign a non-idle agent to it
+	h3, upd_ok := update_block_body(db, b3, "Third inbox block edited")
+	defer delete(h3)
+	testing.expect(t, upd_ok, "update_block_body should succeed")
+	testing.expect(t, try_lock_block(db, b3, "Clara"), "lock on b3 should succeed")
+	register_agent(db, "Clara", "gemini-4-neon-medium", "auditing", "auditing edited block", b3)
+
+	// Reload inbox: b3 must remain at index 2 rather than jumping to the top
+	p, load_ok := load_page(db, "inbox")
+	defer free_page_data(&p)
+	testing.expect(t, load_ok, "load_page(inbox) should succeed")
+	testing.expect_value(t, len(p.items), 3)
+	if len(p.items) == 3 {
+		testing.expect_value(t, p.items[0].block_id, b1)
+		testing.expect_value(t, p.items[1].block_id, b2)
+		testing.expect_value(t, p.items[2].block_id, b3)
+	}
+}

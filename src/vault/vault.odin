@@ -1761,6 +1761,27 @@ capture_crumb_at :: proc(db: ^DB, body: string, after_block_id := "", allocator 
 	return block_id
 }
 
+save_inbox_order :: proc(db: ^DB, block_ids: []string) {
+	if db == nil || len(block_ids) == 0 do return
+
+	_ = exec_sql(db, "BEGIN IMMEDIATE;")
+	_ = exec_sql(db, "DELETE FROM inbox_order;")
+	stmt: ^Stmt
+	if sqlite3_prepare_v2(db, "INSERT OR IGNORE INTO inbox_order (block_id, ord) VALUES (?1, ?2);", -1, &stmt, nil) == SQLITE_OK {
+		ord: i32 = 0
+		for id in block_ids {
+			if len(id) == 0 do continue
+			bind_str(stmt, 1, id)
+			sqlite3_bind_int(stmt, 2, c.int(ord))
+			_ = sqlite3_step(stmt)
+			_ = sqlite3_reset(stmt)
+			ord += 1
+		}
+		sqlite3_finalize(stmt)
+	}
+	_ = exec_sql(db, "COMMIT;")
+}
+
 delete_block :: proc(db: ^DB, block_id: string) {
 	_ = exec_sql(db, "BEGIN IMMEDIATE;")
 	stmt: ^Stmt

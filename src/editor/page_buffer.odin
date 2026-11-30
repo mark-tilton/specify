@@ -148,6 +148,33 @@ buffer_reload_preserving_state :: proc(b: ^Page_Buffer, db: ^vault.DB) {
 	new_page, ok := vault.load_page(db, slug)
 	if !ok do return
 
+	// Keep inbox blocks in their current visual order during reloads so edited or
+	// agent-claimed blocks never jump above the cursor; newly arriving blocks append at the end.
+	if slug == "inbox" && len(b.page.items) > 0 && len(new_page.items) > 0 {
+		reordered := make([dynamic]vault.Page_Item, 0, len(new_page.items), new_page.items.allocator)
+		placed := make([]bool, len(new_page.items), context.temp_allocator)
+		for old_it in b.page.items {
+			if old_it.item_kind != "block" || len(old_it.block_id) == 0 do continue
+			for new_it, j in new_page.items {
+				if !placed[j] && new_it.item_kind == "block" && new_it.block_id == old_it.block_id {
+					append(&reordered, new_it)
+					placed[j] = true
+					break
+				}
+			}
+		}
+		for new_it, j in new_page.items {
+			if !placed[j] {
+				append(&reordered, new_it)
+			}
+		}
+		for &it, idx in reordered {
+			it.ord = i32(idx)
+		}
+		delete(new_page.items)
+		new_page.items = reordered
+	}
+
 	vault.free_page_data(&b.page)
 	for &eb in b.bodies {
 		delete(eb.buf)
@@ -979,7 +1006,12 @@ buffer_insert_block_below :: proc(b: ^Page_Buffer, db: ^vault.DB) {
 	if slug == "inbox" || slug == "stream" {
 		// In Stream/Inbox, create a brand-new unplaced block ready to type;
 		// agy runs once you finish typing and press Esc (so we don't fire on an empty string).
-		new_id := vault.capture_crumb(db, "", context.temp_allocator)
+		new_id: string
+		if slug == "inbox" {
+			new_id = vault.capture_crumb_at(db, "", current_block_id(b), context.temp_allocator)
+		} else {
+			new_id = vault.capture_crumb(db, "", context.temp_allocator)
+		}
 		_ = buffer_load_page(b, db, slug)
 		buffer_restore_cursor(b, new_id, 0)
 		b.mode = .Insert
@@ -1098,6 +1130,17 @@ buffer_enter_normal :: proc(b: ^Page_Buffer, db: ^vault.DB) {
 		s := block_text(b, b.cursor_item)
 		if b.cursor_byte >= len(s) && len(s) > 0 {
 			b.cursor_byte = prev_rune_offset(s, len(s))
+		}
+	}
+	if db != nil && b.page.slug == "inbox" && b.action_dirty && len(b.page.items) > 0 {
+		ids := make([dynamic]string, 0, len(b.page.items), context.temp_allocator)
+		for it in b.page.items {
+			if it.item_kind == "block" && len(it.block_id) > 0 {
+				append(&ids, it.block_id)
+			}
+		}
+		if len(ids) > 0 {
+			vault.save_inbox_order(db, ids[:])
 		}
 	}
 	buffer_flush_action(b, db)

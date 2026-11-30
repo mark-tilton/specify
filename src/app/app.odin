@@ -991,7 +991,9 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 					after_id := editor.has_cursor_block(&app.buf) ? editor.current_block_id(&app.buf) : ""
 					new_id := vault.capture_crumb_at(app.db, body, after_id, context.temp_allocator)
 					refresh_sidebar_caches(app)
-					editor.buffer_reload_preserving_state(&app.buf, app.db)
+					cur_scroll := app.buf.scroll_y
+					_ = editor.buffer_load_page(&app.buf, app.db, "inbox")
+					app.buf.scroll_y = cur_scroll
 					editor.buffer_restore_cursor(&app.buf, new_id, 0)
 					_, _, pane_w, pane_h := editor_pane_bounds(app, host)
 					editor.buffer_relayout(&app.buf, &app.renderer, pane_w, app.show_block_metadata)
