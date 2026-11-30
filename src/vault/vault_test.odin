@@ -168,6 +168,17 @@ test_store :: proc(t: ^testing.T) {
 	set_report(db, rid, "gap", "asked a question", "p")
 	testing.expect_value(t, len(list_active_reports(db, context.temp_allocator)), 1)
 
+	rid2 := add_report(db, "tab should indent instead of focus")
+	r2, got2 := claim_report(db, context.temp_allocator)
+	testing.expect(t, got2)
+	testing.expect_value(t, r2.id, rid2)
+	sc := add_comment(db, "p", "S", "quote", "suggestion", "Update the spec to make Tab indent.", author = "Nadia")
+	testing.expect_value(t, count_blocking_comments(db, "p", "S"), 0)
+	set_report(db, rid2, "spec_change", "code follows spec; suggested a spec update", "p", sc)
+	testing.expect_value(t, len(list_active_reports(db, context.temp_allocator)), 2)
+	resolve_reports_for_comment(db, sc)
+	testing.expect_value(t, len(list_active_reports(db, context.temp_allocator)), 1)
+
 	key := vis_key("p", "flow", "sec", context.temp_allocator)
 	testing.expect(t, claim_vis(db, key, "p", "flow"))
 	testing.expect(t, !claim_vis(db, key, "p", "flow"))

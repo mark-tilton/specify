@@ -1501,13 +1501,13 @@ app_step :: proc "c" (state: rawptr, host: ^shared.Host_API) {
 @(private)
 kind_style :: proc(kind: string) -> (sign: string, col: ui.Color) {
 	switch kind {
-	case "grammar", "structure": return "~", ui.COL_SPRING_BLUE
-	case "question":             return "?", ui.COL_CARP_YELLOW
-	case "decision":             return "◆", ui.COL_CARP_YELLOW
-	case "duplicate":            return "=", ui.COL_ONI_VIOLET
-	case "work":                 return "+", ui.COL_SURIMI_ORANGE
-	case "answer":               return "»", ui.COL_WAVE_AQUA
-	case "contradiction":        return "!", ui.COL_PEACH_RED
+	case "grammar", "structure", "suggestion": return "~", ui.COL_SPRING_BLUE
+	case "question":                           return "?", ui.COL_CARP_YELLOW
+	case "decision":                           return "◆", ui.COL_CARP_YELLOW
+	case "duplicate":                          return "=", ui.COL_ONI_VIOLET
+	case "work":                               return "+", ui.COL_SURIMI_ORANGE
+	case "answer":                             return "»", ui.COL_WAVE_AQUA
+	case "contradiction":                      return "!", ui.COL_PEACH_RED
 	}
 	return "·", ui.COL_SPRING_BLUE
 }
@@ -1780,11 +1780,13 @@ render_explorer :: proc(app: ^App_State, r: ^ui.Renderer, h: f32) {
 		y += m_sm.line_height + 4
 		for rep in app.reports_cache {
 			col := ui.COL_OLD_WHITE
+			label := rep.status
 			switch rep.status {
-			case "bug": col = ui.COL_SURIMI_ORANGE
-			case "gap": col = ui.COL_SPRING_BLUE
+			case "bug":         col = ui.COL_SURIMI_ORANGE
+			case "gap":         col = ui.COL_SPRING_BLUE
+			case "spec_change": col = ui.COL_CARP_YELLOW; label = "spec"
 			}
-			ui.draw_text(r, 12, y, truncate(fmt.tprintf("%s · %s", rep.status, rep.body), 30), col, .Small)
+			ui.draw_text(r, 12, y, truncate(fmt.tprintf("%s · %s", label, rep.body), 30), col, .Small)
 			y += m_sm.line_height + 2
 			if y > h - 120 do break
 		}

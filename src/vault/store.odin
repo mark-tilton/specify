@@ -137,7 +137,7 @@ Comment :: struct {
 	page:           string,
 	section:        string,
 	quote:          string,
-	kind:           string, // question | ambiguity | contradiction | duplicate | structure | decision | note
+	kind:           string, // grammar | structure | note | suggestion | question | decision | duplicate | work | answer | contradiction
 	body:           string,
 	options:        string, // newline-separated choices for a question
 	status:         string, // open | answered | approved | dismissed | resolved
@@ -183,7 +183,7 @@ Job :: struct {
 Report :: struct {
 	id:         i64,
 	body:       string,
-	status:     string, // new | triaging | bug | gap | resolved | dismissed
+	status:     string, // new | triaging | bug | gap | spec_change | resolved | dismissed
 	note:       string,
 	page:       string,
 	created_at: i64,
@@ -714,19 +714,19 @@ set_report :: proc(db: ^DB, id: i64, status, note, page: string, comment_id: i64
 	_ = exec_args(db, "UPDATE reports SET status = ?2, note = ?3, page = ?4, comment_id = ?5, updated_at = ?6 WHERE id = ?1;", id, status, note, page, comment_id, now_ms())
 }
 
-// A gap report is done once the question it raised is closed.
+// A gap or spec-change report is done once the comment it raised is closed.
 resolve_reports_for_comment :: proc(db: ^DB, comment_id: i64) {
-	_ = exec_args(db, "UPDATE reports SET status = 'resolved', updated_at = ?2 WHERE comment_id = ?1 AND status = 'gap';", comment_id, now_ms())
+	_ = exec_args(db, "UPDATE reports SET status = 'resolved', updated_at = ?2 WHERE comment_id = ?1 AND status IN ('gap', 'spec_change');", comment_id, now_ms())
 }
 
 set_report_status :: proc(db: ^DB, id: i64, status: string) {
 	_ = exec_args(db, "UPDATE reports SET status = ?2, updated_at = ?3 WHERE id = ?1;", id, status, now_ms())
 }
 
-// Reports still worth showing: untriaged, in triage, or waiting on a fix or an answer.
+// Reports still worth showing: untriaged, in triage, or waiting on a fix, an answer, or a spec change.
 list_active_reports :: proc(db: ^DB, allocator := context.allocator) -> [dynamic]Report {
 	out := make([dynamic]Report, 0, 8, allocator)
-	stmt := prepare(db, "SELECT id, body, status, note, page, created_at FROM reports WHERE status IN ('new', 'triaging', 'bug', 'gap') ORDER BY id DESC;")
+	stmt := prepare(db, "SELECT id, body, status, note, page, created_at FROM reports WHERE status IN ('new', 'triaging', 'bug', 'gap', 'spec_change') ORDER BY id DESC;")
 	if stmt == nil do return out
 	defer sqlite3_finalize(stmt)
 	for sqlite3_step(stmt) == SQLITE_ROW {
