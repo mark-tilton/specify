@@ -194,3 +194,38 @@ test_store :: proc(t: ^testing.T) {
 	testing.expect(t, kok)
 	testing.expect_value(t, val, "v")
 }
+
+@(test)
+test_bug_job_waits_for_questions :: proc(t: ^testing.T) {
+	root := temp_root(t)
+	defer os.remove_all(root)
+	db, ok := open(state_db_path(root, context.temp_allocator))
+	testing.expect(t, ok)
+	defer close(db)
+
+	q := add_comment(db, "p", "S", "quote", "question", "How should this behave?", author = "Clara")
+	rid := add_report(db, "it crashes")
+	bug_jid := enqueue_job(db, "p", "S", "sec text", "", "fix crash", "/repo", report_id = rid)
+
+	// Open question holds back automatic start of the bug report job.
+	_, claimed := claim_job(db, "Iris", context.temp_allocator)
+	testing.expect(t, !claimed)
+
+	// User-approved work (report_id = 0) can still be claimed immediately.
+	prop_jid := enqueue_job(db, "p", "S", "sec text", "", "approved work", "/repo", status = "proposed")
+	approve_job(db, prop_jid, "sec text")
+	approved_job, approved_ok := claim_job(db, "Owen", context.temp_allocator)
+	testing.expect(t, approved_ok)
+	testing.expect_value(t, approved_job.id, prop_jid)
+	finish_job(db, prop_jid, "landed", "done")
+
+	// Still blocked while question is open.
+	_, claimed2 := claim_job(db, "Iris", context.temp_allocator)
+	testing.expect(t, !claimed2)
+
+	// Answering the question allows the bug report job to start automatically.
+	set_comment_status(db, q, "answered")
+	bug_job, bug_ok := claim_job(db, "Iris", context.temp_allocator)
+	testing.expect(t, bug_ok)
+	testing.expect_value(t, bug_job.id, bug_jid)
+}

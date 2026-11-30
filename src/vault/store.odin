@@ -628,11 +628,16 @@ enqueue_job :: proc(db: ^DB, page, section, section_text, base_text, summary, ta
 }
 
 // Atomically claims the oldest queued job for an agent.
+// Bug-report jobs wait until all open questions/contradictions on their section are settled.
 claim_job :: proc(db: ^DB, agent: string, allocator := context.allocator) -> (job: Job, ok: bool) {
 	stmt := prepare(db,
 		`UPDATE jobs SET status = 'running', agent = ?1, updated_at = ?2
 		 WHERE id = (SELECT id FROM jobs j WHERE status = 'queued'
 		   AND NOT EXISTS (SELECT 1 FROM jobs r WHERE r.status = 'running' AND r.page = j.page AND r.section = j.section)
+		   AND (j.report_id = 0 OR NOT EXISTS (
+		     SELECT 1 FROM comments c
+		     WHERE c.status = 'open' AND c.page = j.page AND c.section = j.section AND c.kind IN ('question', 'contradiction')
+		   ))
 		   ORDER BY id LIMIT 1)
 		 RETURNING ` + JOB_COLS + ";")
 	if stmt == nil do return {}, false

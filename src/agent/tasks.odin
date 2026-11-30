@@ -37,9 +37,8 @@ SCHEMA_JSON := [Schema]string{
     "resolve": { "type": "array", "items": { "type": "integer" } },
     "work": { "type": "array", "items": {
       "type": "object", "additionalProperties": false,
-      "required": ["kind", "quote", "summary"],
+      "required": ["quote", "summary"],
       "properties": {
-        "kind": { "type": "string", "enum": ["new", "change"] },
         "quote": { "type": "string" },
         "summary": { "type": "string" }
       } } },
@@ -271,13 +270,12 @@ review_section :: proc(slot: ^Agent_Slot, db: ^vault.DB, pg: vault.Page_File, se
 		"The page is the user's own writing and their decision about how things should be. Your job is to bring the code in line with it and to help them polish it. " +
 		"Read the relevant code and other pages before judging; verify facts instead of assuming them.\n\n" +
 		"Where the code doesn't do what the text says, the text wins: that is `work`, never a question about whether they meant it. " +
-		"Use `new` when the code lacks the thing entirely; it starts automatically. " +
-		"Use `change` when the code already does it differently, including after the user edits a section that was implemented; the user approves or denies it. " +
+		"Every `work` item creates a work request that the user approves or denies. " +
 		"Quote the text each item implements and give a one-line `summary` of the code change. " +
 		"Sections that only record context, motivation or preferences need no work. Set `target_repo` to the absolute path of the git repo the work belongs in.\n\n" +
 		"```vis and ```ask blocks are requests to agents (diagrams and questions) that other agents handle; they aren't spec.\n\n" +
 		"Comments are how you talk to the user:\n" +
-		"- `question`: the text leaves open a decision that would change the code, and two reasonable readings diverge. Offer natural `options`. Open questions hold back new work on the section.\n" +
+		"- `question`: the text leaves open a decision that would change the code, and two reasonable readings diverge. Offer natural `options`. Open questions hold back automatic bug-fix work on the section.\n" +
 		"- `contradiction`: two statements in the pages can't both hold.\n" +
 		"- `grammar`: typos, capitalisation, punctuation that is inconsistent across a list, unfinished sentences, stray characters. Be thorough; each is cheap to fix or dismiss. Put the corrected text in `options`.\n" +
 		"- `suggestion`: a clearer or tighter wording for an unclear phrase or sentence, without changing the user's intent. Put the exact replacement text(s) for `quote` in `options` so the user can accept and apply one automatically.\n" +
@@ -332,31 +330,28 @@ review_section :: proc(slot: ^Agent_Slot, db: ^vault.DB, pg: vault.Page_File, se
 		}
 	}
 	vault.mark_reviewed(db, pg.slug, sec.key, sec_text)
+	apply_review_work(db, pg.slug, sec.key, sec_text, st.worked_text, slot.name, obj)
+}
 
+@(private)
+apply_review_work :: proc(db: ^vault.DB, slug, sec_key, sec_text, worked_text, author: string, obj: json.Object) {
 	items, _ := obj["work"].(json.Array)
 	if len(items) == 0 do return
 	repo, repo_ok := resolve_repo(json_str(obj, "target_repo"))
 	if !repo_ok {
-		vault.add_comment(db, pg.slug, sec.key, "", "question",
+		vault.add_comment(db, slug, sec_key, "", "question",
 			"This section needs code changes, but I couldn't tell which repository they belong in. Where does it live?",
-			author = slot.name)
+			author = author)
 		return
 	}
-	new_work := make([dynamic]string, 0, len(items), context.temp_allocator)
 	for v in items {
 		w, is_obj := v.(json.Object)
 		if !is_obj do continue
 		summary := json_str(w, "summary")
 		if len(summary) == 0 do continue
-		if json_str(w, "kind") == "change" {
-			job := vault.enqueue_job(db, pg.slug, sec.key, sec_text, st.worked_text, summary, repo, status = "proposed")
-			vault.add_comment(db, pg.slug, sec.key, json_str(w, "quote"), "work", summary, author = slot.name, job_id = job)
-		} else {
-			append(&new_work, summary)
-		}
+		job := vault.enqueue_job(db, slug, sec_key, sec_text, worked_text, summary, repo, status = "proposed")
+		vault.add_comment(db, slug, sec_key, json_str(w, "quote"), "work", summary, author = author, job_id = job)
 	}
-	if len(new_work) == 0 || vault.count_blocking_comments(db, pg.slug, sec.key) > 0 || vault.has_active_job(db, pg.slug, sec.key) do return
-	vault.enqueue_job(db, pg.slug, sec.key, sec_text, st.worked_text, strings.join(new_work[:], "\n", context.temp_allocator), repo)
 }
 
 @(private)
