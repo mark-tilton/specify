@@ -633,12 +633,21 @@ enqueue_work_job :: proc(
 	payload_json: string,
 ) -> i64 {
 	if len(block_id) == 0 do return 0
+
+	// Prevent spawning duplicate concurrent work jobs for the same primary block
+	stmt: ^Stmt
+	if sqlite3_prepare_v2(db, "SELECT id FROM work_jobs WHERE block_id = ?1 LIMIT 1;", -1, &stmt, nil) == SQLITE_OK {
+		bind_str(stmt, 1, block_id)
+		already := sqlite3_step(stmt) == SQLITE_ROW
+		sqlite3_finalize(stmt)
+		if already do return 0
+	}
+
 	p := len(strings.trim_space(phase)) > 0 ? phase : "execute"
 	ak := len(strings.trim_space(action_kind)) > 0 ? action_kind : "approve_action"
 	pl := len(payload_json) > 0 ? payload_json : "{}"
 	now := now_ms()
 
-	stmt: ^Stmt
 	if sqlite3_prepare_v2(
 		db,
 		`INSERT INTO work_jobs
@@ -1259,8 +1268,9 @@ ensure_page :: proc(db: ^DB, slug: string, title: string, by_agent := "human", a
 // --- Autonomous Agent Organization APIs (meta_tags, meta_links, pages, page_items ONLY) ---
 
 add_tag :: proc(db: ^DB, block_id: string, tag: string, by_agent := "human") {
-	clean := strings.trim_left(strings.trim_space(tag), "#")
+	clean := strings.trim_space(strings.trim_left(strings.trim_space(tag), "#"))
 	if len(clean) == 0 || len(block_id) == 0 do return
+	normalized := strings.to_lower(clean, context.temp_allocator)
 	stmt: ^Stmt
 	if sqlite3_prepare_v2(
 		db,
@@ -1270,7 +1280,7 @@ add_tag :: proc(db: ^DB, block_id: string, tag: string, by_agent := "human") {
 		nil,
 	) == SQLITE_OK {
 		bind_str(stmt, 1, block_id)
-		bind_str(stmt, 2, clean)
+		bind_str(stmt, 2, normalized)
 		bind_str(stmt, 3, by_agent)
 		_ = sqlite3_step(stmt)
 		sqlite3_finalize(stmt)
@@ -2520,17 +2530,24 @@ list_pages :: proc(db: ^DB, allocator := context.allocator) -> [dynamic]Page_Sum
 	return out
 }
 
-list_tags :: proc(db: ^DB, allocator := context.allocator) -> [dynamic]Tag_Summary {
+list_tags :: proc(db: ^DB, allocator := context.allocator, limit: int = 0) -> [dynamic]Tag_Summary {
 	out := make([dynamic]Tag_Summary, allocator)
 	stmt: ^Stmt
+	sql: cstring = "SELECT tag, COUNT(*) AS c FROM meta_tags GROUP BY tag ORDER BY c DESC, tag ASC;"
+	if limit > 0 {
+		sql = "SELECT tag, COUNT(*) AS c FROM meta_tags GROUP BY tag ORDER BY c DESC, tag ASC LIMIT ?1;"
+	}
 	if sqlite3_prepare_v2(
 		db,
-		"SELECT tag, COUNT(*) AS c FROM meta_tags GROUP BY tag ORDER BY c DESC, tag ASC;",
+		sql,
 		-1,
 		&stmt,
 		nil,
 	) == SQLITE_OK {
 		defer sqlite3_finalize(stmt)
+		if limit > 0 {
+			sqlite3_bind_int(stmt, 1, c.int(limit))
+		}
 		for sqlite3_step(stmt) == SQLITE_ROW {
 			append(&out, Tag_Summary{
 				tag   = col_str(stmt, 0, allocator),

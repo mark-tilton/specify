@@ -850,3 +850,53 @@ test_page_organization_sections_refiling_and_removal :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+@(test)
+test_add_tag_normalization_and_list_tags_limit :: proc(t: ^testing.T) {
+	tmp_dir := "/tmp/specify_vault_test"
+	_ = os.make_directory_all(tmp_dir)
+	db_path := fmt.tprintf("%s/tags_%d.db", tmp_dir, now_ms())
+	defer {
+		_ = os.remove(db_path)
+		_ = os.remove(fmt.tprintf("%s-wal", db_path))
+		_ = os.remove(fmt.tprintf("%s-shm", db_path))
+	}
+
+	db, ok := open(db_path)
+	testing.expect(t, ok, "vault.open should succeed")
+	defer close(db)
+
+	b1 := capture_crumb(db, "First tagged block", context.temp_allocator)
+	b2 := capture_crumb(db, "Second tagged block", context.temp_allocator)
+	b3 := capture_crumb(db, "Third tagged block", context.temp_allocator)
+
+	// Case-variant and #-prefixed tags should normalize to lowercase and deduplicate per block.
+	add_tag(db, b1, "#UI", "agent")
+	add_tag(db, b1, "ui", "agent")
+	add_tag(db, b1, "  #Ui  ", "agent")
+	add_tag(db, b2, "UI", "agent")
+	add_tag(db, b3, "ui", "agent")
+
+	add_tag(db, b1, "Agents", "agent")
+	add_tag(db, b2, "agents", "agent")
+
+	add_tag(db, b1, "Editor", "agent")
+
+	all_tags := list_tags(db, context.temp_allocator)
+	testing.expect_value(t, len(all_tags), 3)
+	if len(all_tags) == 3 {
+		testing.expect_value(t, all_tags[0].tag, "ui")
+		testing.expect_value(t, all_tags[0].count, i32(3))
+		testing.expect_value(t, all_tags[1].tag, "agents")
+		testing.expect_value(t, all_tags[1].count, i32(2))
+		testing.expect_value(t, all_tags[2].tag, "editor")
+		testing.expect_value(t, all_tags[2].count, i32(1))
+	}
+
+	top2 := list_tags(db, context.temp_allocator, 2)
+	testing.expect_value(t, len(top2), 2)
+	if len(top2) == 2 {
+		testing.expect_value(t, top2[0].tag, "ui")
+		testing.expect_value(t, top2[1].tag, "agents")
+	}
+}

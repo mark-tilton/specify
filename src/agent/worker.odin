@@ -716,7 +716,7 @@ build_audit_prompt :: proc(db: ^vault.DB, agent_name: string, repo_root: string,
 		"  * If it's a **statement**: verify it against the actual Odin source files (`src/app/app.odin`, `src/editor/page_buffer.odin`, `src/ui/glyph_atlas.odin`, `src/ui/renderer.odin`, `src/ui/theme.odin`, `src/vault/vault.odin`, `src/agent/worker.odin`, `src/host/main.odin`). Whenever the code does NOT match the statement, emit a `propose_action` citing the exact file(s) and changes needed to make the code match—OR a `propose_edit` if the block itself is stale and should be updated to match the code, OR `propose_delete` if the block is a stale one-off note with no durable spec value.\n" +
 		"- For every `propose_action`: `summary` MUST be a concise, plain-language high-level description of what you intend to do (shown directly to the user on the work request card—do NOT include low-level file paths, symbol names, or code details in `summary`), while `detail` holds the internal technical plan (exact files and code changes) for the executing work agent.\n" +
 		"- AVOID ACCRETIVE EDITS: NEVER propose edits that leave behind useless status/changelog statements like \"The blocks are now named.\" or \"Fixed: ...\". Every kept or edited block must be a concise, timeless, declarative spec statement describing desired behavior; if a block was just a one-off complaint that is already resolved, emit `propose_delete` instead.\n" +
-		"- Also autonomously add 1-3 concise lowercase `tags`, relevant `links`, and project-centric page `placements`:\n" +
+		"- Also autonomously add 1-2 broad, canonical lowercase `tags` (REUSE tags from `## Existing Tags` below whenever possible; avoid creating one-off or overly specific tags unless none of the existing tags fit), relevant `links`, and project-centric page `placements`:\n" +
 		"  * Group project specs under their **project Page** (e.g. `specify` / \"Specify\" for Specify features such as Font Selection, UI & Layout, Editor & Keybinds, Agents & Workflow, Inbox & Navigation, Vault & Storage; `odin-skyrim` / \"Odin Skyrim\" for Odin Skyrim) rather than fragmenting blocks across generic topic pages (`editor`, `ui`, `agents`, etc.).\n" +
 		"  * Always set a clear, reusable section `heading` in `placements`—reuse an existing heading listed under `## Existing Pages` when it fits, or create a clean concise heading (e.g. `Font Selection`, `UI & Layout`, `Editor & Keybinds`, `Agents & Workflow`, `Inbox & Navigation`) when introducing a new section.\n" +
 		"  * Inspect `current_placements` under `## Target Block`. If the block is misplaced on a fragmented topic page or under the wrong/missing section heading, emit `remove_placements` (`{page_slug, block_id}`) to remove it from the wrong page and `placements` to file it under the right project Page and section `heading` (calling `placements` with a new `heading` on the same page relocates it into that heading's section automatically).\n" +
@@ -750,6 +750,15 @@ build_audit_prompt :: proc(db: ^vault.DB, agent_name: string, repo_root: string,
 		}
 	}
 	strings.write_byte(&sb, '\n')
+
+	existing_tags := vault.list_tags(db, allocator)
+	if len(existing_tags) > 0 {
+		strings.write_string(&sb, "## Existing Tags\n")
+		for ts in existing_tags {
+			fmt.sbprintf(&sb, "- #%s (%d)\n", ts.tag, ts.count)
+		}
+		strings.write_byte(&sb, '\n')
+	}
 
 	all_blocks := vault.list_all_blocks(db, 35, allocator)
 	strings.write_string(&sb, "## Other Vault Blocks\n")
@@ -1427,6 +1436,7 @@ land_work_worktree :: proc(pool: ^Pool, wa: ^Work_Agent, wt_path: string, branch
 	}
 
 	// f) Rebuild shaders if shaders/ changed in the merged diff, then rebuild app for live hot-reload
+	build_sh := fmt.tprintf("%s/build.sh", pool.repo_root)
 	if len(pre_head) > 0 {
 		s_out, _, s_code, _, s_ok := run_cmd_cancelable(
 			pool.repo_root,
@@ -1438,7 +1448,7 @@ land_work_worktree :: proc(pool: ^Pool, wa: ^Work_Agent, wt_path: string, branch
 			bs_out, bs_err, bs_code, _, bs_ok := run_cmd_cancelable(
 				pool.repo_root,
 				&no_stop,
-				[]string{"./build.sh", "shaders"},
+				[]string{"bash", build_sh, "shaders"},
 				context.temp_allocator,
 			)
 			if !bs_ok || bs_code != 0 {
@@ -1453,7 +1463,7 @@ land_work_worktree :: proc(pool: ^Pool, wa: ^Work_Agent, wt_path: string, branch
 	ba_out, ba_err, ba_code, _, ba_ok := run_cmd_cancelable(
 		pool.repo_root,
 		&no_stop,
-		[]string{"./build.sh", "app"},
+		[]string{"bash", build_sh, "app"},
 		context.temp_allocator,
 	)
 	if !ba_ok || ba_code != 0 {
@@ -1737,7 +1747,9 @@ agent_thread_main :: proc(slot: ^Agent_Slot) {
 					assigned_csv := strings.join(assigned_list[:], ",", context.temp_allocator)
 					job_id := vault.enqueue_work_job(db, "execute", slot.name, act.block_id, blk_hash, assigned_csv, act.seq, act.kind, act.human_text, act.payload_json)
 					save_last_seq(db, act.seq)
-					spawn_work_agent_action(slot.pool, slot.name, act, job_id, assigned_csv)
+					if job_id > 0 {
+						spawn_work_agent_action(slot.pool, slot.name, act, job_id, assigned_csv)
+					}
 					short_id := len(act.block_id) > 8 ? act.block_id[:8] : act.block_id
 					vault.register_agent(db, slot.name, AGENT_MODEL, "idle", fmt.tprintf("spawned work (%s)", short_id), "", role = "spec")
 					push_ui_wakeup()
