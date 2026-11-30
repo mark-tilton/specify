@@ -358,3 +358,81 @@ test_visual_mode_transitions_and_swap :: proc(t: ^testing.T) {
 	testing.expect_value(t, b.mode, Vim_Mode.Normal)
 	testing.expect_value(t, b.cursor, 1)
 }
+
+@(test)
+test_vis_replacement_and_insert_restore :: proc(t: ^testing.T) {
+	page := "intro\n```vis\nA flowchart showing the agent flow\n```\noutro"
+	fences := vault.parse_fences(page, .Vis, context.temp_allocator)
+	testing.expect_value(t, len(fences), 1)
+	f := fences[0]
+
+	// Ready vis with source replaces the block in Normal mode, even when cursor is on it.
+	testing.expect(t, vis_block_should_replace("ready", "A -> B", .Normal, page, f.start, f))
+	testing.expect(t, vis_block_should_replace("ready", "A -> B", .Visual, page, f.start + 8, f))
+	// Pending/failed/empty vis does not replace the block.
+	testing.expect(t, !vis_block_should_replace("pending", "", .Normal, page, 0, f))
+	testing.expect(t, !vis_block_should_replace("failed", "A -> B", .Normal, page, 0, f))
+	testing.expect(t, !vis_block_should_replace("none", "", .Normal, page, 0, f))
+
+	// Entering Insert mode while cursor is anywhere on the vis fence restores the code block.
+	testing.expect(t, !vis_block_should_replace("ready", "A -> B", .Insert, page, f.start, f))
+	testing.expect(t, !vis_block_should_replace("ready", "A -> B", .Insert, page, f.start + 10, f))
+	testing.expect(t, !vis_block_should_replace("ready", "A -> B", .Insert, page, f.closing_line, f))
+	// Entering Insert mode outside the fence keeps the visualization replaced.
+	testing.expect(t, vis_block_should_replace("ready", "A -> B", .Insert, page, 0, f))
+	testing.expect(t, vis_block_should_replace("ready", "A -> B", .Insert, page, f.end, f))
+
+	// EOF fence with no trailing newline: cursor at len(text) (e.g. `A` on closing ```) still counts as on the fence.
+	eof_page := "```vis\nflow\n```"
+	eof_fences := vault.parse_fences(eof_page, .Vis, context.temp_allocator)
+	testing.expect_value(t, len(eof_fences), 1)
+	testing.expect(t, cursor_in_fence(eof_page, len(eof_page), eof_fences[0]))
+	testing.expect(t, !vis_block_should_replace("ready", "A -> B", .Insert, eof_page, len(eof_page), eof_fences[0]))
+}
+
+@(test)
+test_replaced_block_reserves_line_numbers :: proc(t: ^testing.T) {
+	// Long prompt line would wrap into multiple visual lines when shown as text.
+	long_prompt := "A very long visualization prompt that definitely wraps across multiple visual lines when rendered in a narrow editor pane"
+	page := strings.concatenate({"before\n```vis\n", long_prompt, "\n```\nafter"}, context.temp_allocator)
+	fences := vault.parse_fences(page, .Vis, context.temp_allocator)
+	testing.expect_value(t, len(fences), 1)
+	f := fences[0]
+
+	b := make_buf(page, width = 360)
+	defer free_buf(b)
+	r := fake_renderer()
+
+	// Unreplaced: long prompt wraps so there are more visual lines than hard lines (5).
+	unreplaced_count := len(b.lines)
+	testing.expect(t, unreplaced_count > 5)
+
+	// Replaced by a 180px tall visualization: keeps exactly 1 visual line per hard line in the fence
+	// (reserving lines 2, 3, 4 in the gutter) and places line 5 ("after") below the 180px card.
+	append(&b.replaced_blocks, Replaced_Block{
+		start_line = f.start,
+		end_line   = f.closing_line,
+		height     = 180,
+	})
+	buffer_relayout(b, r, 360)
+	testing.expect_value(t, len(b.lines), 5)
+	testing.expect(t, !b.lines[0].replaced)
+	testing.expect(t, b.lines[1].replaced && b.lines[1].first_in_hard)
+	testing.expect(t, b.lines[2].replaced && b.lines[2].first_in_hard)
+	testing.expect(t, b.lines[3].replaced && b.lines[3].first_in_hard)
+	testing.expect(t, !b.lines[4].replaced && b.lines[4].first_in_hard)
+	testing.expect_value(t, b.lines[4].y, b.lines[1].y + 180)
+
+	// When the code block is taller than the card height, all reserved line numbers still fit without overlap.
+	b.replaced_blocks[0].height = 40 // smaller than 3 lines * 20px = 60px
+	buffer_relayout(b, r, 360)
+	testing.expect_value(t, b.lines[4].y, b.lines[3].y + b.lines[3].h + 6)
+
+	// Clearing replaced_blocks (entering Insert mode on the visualization) restores wrapped code block layout.
+	clear(&b.replaced_blocks)
+	buffer_relayout(b, r, 360)
+	testing.expect_value(t, len(b.lines), unreplaced_count)
+	for vl in b.lines {
+		testing.expect(t, !vl.replaced)
+	}
+}

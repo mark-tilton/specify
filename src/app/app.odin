@@ -146,6 +146,7 @@ App_State :: struct {
 	vis_arena:                virtual.Arena,
 	vis_views:                [dynamic]Vis_View,
 	vis_gaps:                 [dynamic]editor.Gap,
+	vis_replaced:             [dynamic]editor.Replaced_Block,
 	vis_text_version:         u64,
 	vis_db_version:           i64,
 	vis_width:                f32,
@@ -552,16 +553,6 @@ follow_cursor_comment :: proc(app: ^App_State, anchors: []Anchor) {
 }
 
 @(private)
-cursor_in_fence :: proc(cursor: int, f: vault.Agent_Fence) -> bool {
-	return cursor >= f.start && cursor < f.end
-}
-
-@(private)
-vis_is_done :: proc(v: Vis_View) -> bool {
-	return len(strings.trim_space(v.source)) > 0 && (v.status == "ready" || v.status == "stale" || v.status == "pending")
-}
-
-@(private)
 vis_media_dims :: proc(app: ^App_State, kind: editor.Vis_Kind, source: string) -> (w: i32, h: i32) {
 	if kind != .Screenshot && kind != .Video do return 0, 0
 	ms := editor.parse_media_spec(source)
@@ -590,7 +581,7 @@ refresh_vis :: proc(app: ^App_State, pane_w: f32) {
 	cur_edit_fence := -1
 	if app.buf.mode == .Insert {
 		for v in app.vis_views {
-			if cursor_in_fence(app.buf.cursor, v.fence) {
+			if editor.cursor_in_fence(text, app.buf.cursor, v.fence) {
 				cur_edit_fence = v.fence.start
 				break
 			}
@@ -626,8 +617,8 @@ refresh_vis :: proc(app: ^App_State, pane_w: f32) {
 	secs := vault.parse_sections(text, context.temp_allocator)
 	app.vis_views = make([dynamic]Vis_View, 0, len(fences), a)
 	app.vis_gaps = make([dynamic]editor.Gap, 0, len(fences), a)
+	app.vis_replaced = make([dynamic]editor.Replaced_Block, 0, len(fences), a)
 	m_small := app.renderer.atlas.metrics[.Small]
-	m_reg := app.renderer.atlas.metrics[.Regular]
 	card_w := vis_card_width(pane_w)
 	app.vis_edit_fence_start = -1
 	for f in fences {
@@ -646,15 +637,17 @@ refresh_vis :: proc(app: ^App_State, pane_w: f32) {
 		v.media_w, v.media_h = vis_media_dims(app, v.kind, v.source)
 		v.card_h, _, _ = editor.vis_card_layout(v.source, card_w, m_small, v.media_w, v.media_h)
 
-		editing_this := app.buf.mode == .Insert && cursor_in_fence(app.buf.cursor, f)
+		editing_this := app.buf.mode == .Insert && editor.cursor_in_fence(text, app.buf.cursor, f)
 		if editing_this do app.vis_edit_fence_start = f.start
-		v.replaced = vis_is_done(v) && !editing_this
+		v.replaced = editor.vis_block_should_replace(v.status, v.source, app.buf.mode, text, app.buf.cursor, f)
 		append(&app.vis_views, v)
 
 		if v.replaced {
-			hard_count := strings.count(text[f.start:min(f.closing_line, len(text))], "\n") + 1
-			est_fence_h := f32(hard_count) * m_reg.line_height
-			append(&app.vis_gaps, editor.Gap{line_start = f.closing_line, height = max(v.card_h + 10.0 - est_fence_h, 6.0)})
+			append(&app.vis_replaced, editor.Replaced_Block{
+				start_line = f.start,
+				end_line   = f.closing_line,
+				height     = v.card_h + 10.0,
+			})
 		} else if !editing_this {
 			append(&app.vis_gaps, editor.Gap{line_start = f.closing_line, height = v.card_h + 12.0})
 		}
@@ -677,6 +670,8 @@ sync_buffer_gaps :: proc(app: ^App_State, has_diff: bool, diff_line: int, diff_h
 	if has_diff && diff_h > 0 {
 		append(&app.buf.gaps, editor.Gap{line_start = diff_line, height = diff_h})
 	}
+	clear(&app.buf.replaced_blocks)
+	for rb in app.vis_replaced do append(&app.buf.replaced_blocks, rb)
 	app.buf.layout_width = -1
 }
 
@@ -1119,12 +1114,31 @@ app_event :: proc "c" (state: rawptr, host: ^shared.Host_API, event: ^sdl.Event)
 }
 
 @(private)
+ensure_cursor_visible :: proc(app: ^App_State, pw, ph: f32) {
+	refresh_vis(app, pw)
+	if editor.buffer_needs_layout(&app.buf, pw) do editor.buffer_relayout(&app.buf, &app.renderer, pw)
+	text := editor.buffer_text(&app.buf)
+	for v in app.vis_views {
+		if v.replaced && editor.cursor_in_fence(text, app.buf.cursor, v.fence) {
+			s_idx, _ := editor.visual_pos(&app.buf, v.fence.start)
+			e_idx, _ := editor.visual_pos(&app.buf, v.fence.closing_line)
+			extra := f32(0)
+			if s_idx >= 0 && e_idx >= s_idx {
+				used_h := (app.buf.lines[e_idx].y + app.buf.lines[e_idx].h) - app.buf.lines[s_idx].y
+				extra = max(v.card_h + 10.0 - used_h, 0)
+			}
+			editor.buffer_ensure_range_visible(&app.buf, v.fence.start, v.fence.end, ph, extra_bottom = extra)
+			return
+		}
+	}
+	editor.buffer_ensure_cursor_visible(&app.buf, ph)
+}
+
+@(private)
 after_edit :: proc(app: ^App_State, host: ^shared.Host_API) {
 	save_page(app)
 	_, _, pw, ph := editor_pane_bounds(app, host)
-	refresh_vis(app, pw)
-	if editor.buffer_needs_layout(&app.buf, pw) do editor.buffer_relayout(&app.buf, &app.renderer, pw)
-	editor.buffer_ensure_cursor_visible(&app.buf, ph)
+	ensure_cursor_visible(app, pw, ph)
 }
 
 @(private)
@@ -1337,7 +1351,7 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 
 	_, _, pw, ph := editor_pane_bounds(app, host)
 	if editor.buffer_needs_layout(b, pw) do editor.buffer_relayout(b, &app.renderer, pw)
-	defer editor.buffer_ensure_cursor_visible(b, ph)
+	defer ensure_cursor_visible(app, pw, ph)
 
 	if app.leap_active {
 		switch key {
@@ -1832,6 +1846,7 @@ leap_collect_targets :: proc(app: ^App_State, host: ^shared.Host_API) {
 	labels := LEAP_LABELS
 	c0, c1 := ascii_lower(app.leap_search[0]), ascii_lower(app.leap_search[1])
 	for vl, vi in app.buf.lines {
+		if vl.replaced do continue
 		if vl.y + vl.h < app.buf.scroll_y || vl.y > app.buf.scroll_y + ph do continue
 		col := 0
 		for pos := vl.byte_start; pos < vl.byte_end; {
@@ -1991,13 +2006,7 @@ render_page :: proc(
 		m := r.atlas.metrics[vl.style]
 		is_cur := vi == cur_vis
 
-		in_replaced_vis := false
-		for v in app.vis_views {
-			if v.replaced && vl.hard_start >= v.fence.start && vl.hard_start < v.fence.end {
-				in_replaced_vis = true
-				break
-			}
-		}
+		in_replaced_vis := vl.replaced
 
 		in_cur_sec := has_cur_sec && vl.hard_start >= cur_sec.start && vl.hard_start < max(cur_sec.end, cur_sec.start + 1)
 		if is_cur && !in_replaced_vis {
@@ -2181,12 +2190,13 @@ render_diff_preview :: proc(app: ^App_State, r: ^ui.Renderer, px, py, ph: f32, d
 @(private)
 render_vis_cards :: proc(app: ^App_State, r: ^ui.Renderer, px, py, pw, ph: f32) {
 	b := &app.buf
+	text := editor.buffer_text(b)
 	m_small := r.atlas.metrics[.Small]
 	card_w := vis_card_width(pw)
 	clear(&app.vis_card_hits)
 	clear(&app.video_controls)
 	for v in app.vis_views {
-		editing_this := b.mode == .Insert && cursor_in_fence(b.cursor, v.fence)
+		editing_this := b.mode == .Insert && editor.cursor_in_fence(text, b.cursor, v.fence)
 		if editing_this do continue
 
 		y := f32(-1)
@@ -2209,7 +2219,7 @@ render_vis_cards :: proc(app: ^App_State, r: ^ui.Renderer, px, py, pw, ph: f32) 
 		if cy > py + ph || cy + v.card_h < py do continue
 		cx := px + ui.GUTTER_TOTAL_W
 
-		cur_on_vis := app.focus == .Editor && cursor_in_fence(b.cursor, v.fence)
+		cur_on_vis := app.focus == .Editor && editor.cursor_in_fence(text, b.cursor, v.fence)
 		border_col := cur_on_vis ? ui.COL_CRYSTAL_BLUE : ui.COL_SUMI5
 		accent_col := cur_on_vis ? ui.COL_CRYSTAL_BLUE : ui.COL_WAVE_AQUA
 		ui.draw_box(r, cx, cy, card_w, v.card_h, ui.COL_SUMI1, border_col, cur_on_vis ? 1.5 : 1.0)

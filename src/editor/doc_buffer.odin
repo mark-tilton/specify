@@ -26,13 +26,22 @@ Visual_Line :: struct {
 	level:         int,
 	fence:         vault.Fence_Kind,
 	first_in_hard: bool,
-	hard_start:    int, // byte offset of the hard line this visual line belongs to
+	hard_start:    int,  // byte offset of the hard line this visual line belongs to
+	replaced:      bool, // true when this line's text is replaced by an inline visualization
 }
 
-// Vertical space reserved below a hard line (used for rendered vis diagrams).
+// Vertical space reserved below a hard line (used for pending vis cards and diff previews).
 Gap :: struct {
 	line_start: int,
 	height:     f32,
+}
+
+// A range of hard lines whose rendered text is replaced by an inline visualization card
+// while keeping those hard lines' line numbers reserved in the gutter.
+Replaced_Block :: struct {
+	start_line: int, // byte offset of the opening fence line
+	end_line:   int, // byte offset of the closing fence line
+	height:     f32, // minimum vertical space occupied by the visualization card
 }
 
 Undo_State :: struct {
@@ -59,11 +68,12 @@ Doc_Buffer :: struct {
 	yank:           [dynamic]u8,
 	yank_linewise:  bool,
 
-	layout_width:   f32,
-	layout_version: u64,
-	total_height:   f32,
-	lines:          [dynamic]Visual_Line,
-	gaps:           [dynamic]Gap,
+	layout_width:    f32,
+	layout_version:  u64,
+	total_height:    f32,
+	lines:           [dynamic]Visual_Line,
+	gaps:            [dynamic]Gap,
+	replaced_blocks: [dynamic]Replaced_Block,
 }
 
 PAD_TOP :: f32(16.0)
@@ -78,6 +88,7 @@ buffer_destroy :: proc(b: ^Doc_Buffer) {
 	delete(b.yank)
 	delete(b.lines)
 	delete(b.gaps)
+	delete(b.replaced_blocks)
 	b^ = {}
 }
 
@@ -163,6 +174,22 @@ hard_line_range_at :: proc(s: string, pos: int) -> (start: int, end: int) {
 	return
 }
 
+// Returns true when cursor lies on any hard line belonging to fence f (inclusive of the closing fence line,
+// including at EOF with no trailing newline).
+cursor_in_fence :: proc(text: string, cursor: int, f: vault.Agent_Fence) -> bool {
+	ls, _ := hard_line_range_at(text, cursor)
+	return ls >= f.start && ls <= f.closing_line
+}
+
+// Returns true when a visualization should replace its spawning code block.
+// Restores the code block when the editor is in Insert mode with the cursor on the visualization.
+vis_block_should_replace :: proc(status: string, source: string, mode: Vim_Mode, text: string, cursor: int, f: vault.Agent_Fence) -> bool {
+	done := len(strings.trim_space(source)) > 0 && (status == "ready" || status == "stale" || status == "pending")
+	if !done do return false
+	if mode == .Insert && cursor_in_fence(text, cursor, f) do return false
+	return true
+}
+
 // --- layout ---
 
 heading_style :: proc(level: int) -> ui.Font_Style {
@@ -182,32 +209,32 @@ buffer_relayout :: proc(b: ^Doc_Buffer, r: ^ui.Renderer, pane_w: f32) {
 
 	y := PAD_TOP
 	text_x := ui.GUTTER_TOTAL_W
+	active_rb_idx := -1
+	active_rb_start_y := f32(0)
 	for li in hard {
 		style := ui.Font_Style.Regular
 		if li.kind == .Heading do style = heading_style(li.level)
 		m := r.atlas.metrics[style]
 		if li.kind == .Heading && li.start > 0 do y += m.line_height * 0.45
 
-		avail_w := max(pane_w - text_x - PAD_RIGHT, m.cell_w * 12.0)
-		max_cols := max(int(math.floor(avail_w / max(m.cell_w, 1.0))), 12)
-
-		pos := li.start
-		first := true
-		for {
-			// Scan up to max_cols runes, then prefer breaking after the last space.
-			cur := pos
-			cols := 0
-			last_space := -1
-			for cur < li.end && cols < max_cols {
-				if text[cur] == ' ' do last_space = cur
-				cur = next_rune_offset(text, cur)
-				cols += 1
+		rb_idx := -1
+		for rb, i in b.replaced_blocks {
+			if li.start >= rb.start_line && li.start <= rb.end_line {
+				rb_idx = i
+				break
 			}
-			line_end := cur
-			if cur < li.end && last_space > pos do line_end = last_space + 1
+		}
+
+		if rb_idx >= 0 {
+			if active_rb_idx != rb_idx {
+				active_rb_idx = rb_idx
+				active_rb_start_y = y
+			}
+			// Keep one visual line per hard line so every line number of the code block
+			// stays reserved in the gutter without emitting blank continuation lines.
 			append(&b.lines, Visual_Line{
-				byte_start    = pos,
-				byte_end      = line_end,
+				byte_start    = li.start,
+				byte_end      = li.end,
 				y             = y,
 				h             = m.line_height,
 				text_x        = text_x,
@@ -215,13 +242,53 @@ buffer_relayout :: proc(b: ^Doc_Buffer, r: ^ui.Renderer, pane_w: f32) {
 				kind          = li.kind,
 				level         = li.level,
 				fence         = li.fence,
-				first_in_hard = first,
+				first_in_hard = true,
 				hard_start    = li.start,
+				replaced      = true,
 			})
 			y += m.line_height
-			first = false
-			pos = line_end
-			if pos >= li.end do break
+			if li.start == b.replaced_blocks[rb_idx].end_line {
+				used_h := y - active_rb_start_y
+				y += max(b.replaced_blocks[rb_idx].height - used_h, 6.0)
+				active_rb_idx = -1
+			}
+		} else {
+			active_rb_idx = -1
+			avail_w := max(pane_w - text_x - PAD_RIGHT, m.cell_w * 12.0)
+			max_cols := max(int(math.floor(avail_w / max(m.cell_w, 1.0))), 12)
+
+			pos := li.start
+			first := true
+			for {
+				// Scan up to max_cols runes, then prefer breaking after the last space.
+				cur := pos
+				cols := 0
+				last_space := -1
+				for cur < li.end && cols < max_cols {
+					if text[cur] == ' ' do last_space = cur
+					cur = next_rune_offset(text, cur)
+					cols += 1
+				}
+				line_end := cur
+				if cur < li.end && last_space > pos do line_end = last_space + 1
+				append(&b.lines, Visual_Line{
+					byte_start    = pos,
+					byte_end      = line_end,
+					y             = y,
+					h             = m.line_height,
+					text_x        = text_x,
+					style         = style,
+					kind          = li.kind,
+					level         = li.level,
+					fence         = li.fence,
+					first_in_hard = first,
+					hard_start    = li.start,
+				})
+				y += m.line_height
+				first = false
+				pos = line_end
+				if pos >= li.end do break
+			}
 		}
 		if li.kind == .Heading do y += m.line_height * 0.2
 		for g in b.gaps {
