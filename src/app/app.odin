@@ -34,6 +34,7 @@ Pending_Key :: enum u8 {
 
 Focus :: enum u8 {
 	Editor,
+	Explorer,
 	Panel,
 	Compose,
 }
@@ -126,6 +127,7 @@ App_State :: struct {
 	panel_scroll:             f32,
 
 	explorer_open:            bool,
+	explorer_sel:             int,
 	panel_open:               bool,
 	help_open:                bool,
 	usage_open:               bool,
@@ -353,6 +355,26 @@ refresh_caches :: proc(app: ^App_State) {
 	app.last_db_version = vault.data_version(app.db)
 	app.last_refresh_ms = vault.now_ms()
 	app.vis_db_version = -1
+	if len(app.pages_cache) > 0 {
+		app.explorer_sel = clamp(app.explorer_sel, 0, len(app.pages_cache) - 1)
+	} else {
+		app.explorer_sel = 0
+	}
+}
+
+@(private)
+sync_explorer_sel :: proc(app: ^App_State) {
+	for p, i in app.pages_cache {
+		if p.slug == app.buf.slug {
+			app.explorer_sel = i
+			return
+		}
+	}
+	if len(app.pages_cache) > 0 {
+		app.explorer_sel = clamp(app.explorer_sel, 0, len(app.pages_cache) - 1)
+	} else {
+		app.explorer_sel = 0
+	}
 }
 
 // Refreshes caches when agents wrote to state.db, or every few seconds for page files.
@@ -728,10 +750,16 @@ app_event :: proc "c" (state: rawptr, host: ^shared.Host_API, event: ^sdl.Event)
 			}
 			for row in app.page_rows {
 				if my >= row.y0 && my <= row.y1 && row.idx < len(app.pages_cache) {
-					open_page(app, app.pages_cache[row.idx].slug)
+					app.explorer_sel = row.idx
+					slug := strings.clone(app.pages_cache[row.idx].slug, context.temp_allocator)
+					open_page(app, slug)
+					app.focus = .Editor
 					return
 				}
 			}
+			if app.buf.mode == .Insert do set_mode(app, .Normal)
+			if app.focus != .Explorer do sync_explorer_sel(app)
+			app.focus = .Explorer
 			return
 		}
 		if app.panel_open && mx >= host.logical_w - ui.AUX_W {
@@ -904,6 +932,43 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 			} else {
 				submit_compose(app, as_reply = ctrl || app.compose_mode == .Reply)
 			}
+		}
+		return
+	}
+
+	if app.focus == .Explorer {
+		n_pages := len(app.pages_cache)
+		switch key {
+		case sdl.K_ESCAPE:
+			app.focus = .Editor
+		case sdl.K_J, sdl.K_DOWN:
+			if n_pages > 0 do app.explorer_sel = min(app.explorer_sel + 1, n_pages - 1)
+		case sdl.K_K, sdl.K_UP:
+			if n_pages > 0 do app.explorer_sel = max(app.explorer_sel - 1, 0)
+		case sdl.K_G:
+			if n_pages > 0 {
+				if shift do app.explorer_sel = n_pages - 1
+				else do app.explorer_sel = 0
+			}
+		case sdl.K_RETURN, sdl.K_KP_ENTER, sdl.K_O:
+			if n_pages > 0 {
+				sel := clamp(app.explorer_sel, 0, n_pages - 1)
+				slug := strings.clone(app.pages_cache[sel].slug, context.temp_allocator)
+				open_page(app, slug)
+			}
+			app.focus = .Editor
+		case sdl.K_L, sdl.K_RIGHT:
+			app.focus = .Editor
+		case sdl.K_TAB:
+			app.panel_open = true
+			app.focus = .Panel
+		case sdl.K_SPACE:
+			app.focus = .Editor
+			app.pending_key = .Leader
+		case sdl.K_SEMICOLON:
+			app.cmd_open = true
+			app.cmd_len = 0
+			app.suppress_next_text_input = true
 		}
 		return
 	}
@@ -1122,7 +1187,14 @@ handle_pending :: proc(app: ^App_State, host: ^shared.Host_API, pk: Pending_Key,
 			app.picker_sel = 0
 			app.suppress_next_text_input = true
 		case sdl.K_E:
-			app.explorer_open = !app.explorer_open
+			if shift || !app.explorer_open {
+				app.explorer_open = true
+				app.focus = .Explorer
+				sync_explorer_sel(app)
+			} else {
+				app.explorer_open = false
+				app.focus = .Editor
+			}
 		case sdl.K_T:
 			if shift || !app.panel_open {
 				app.panel_open = true
@@ -1209,7 +1281,14 @@ execute_command :: proc(app: ^App_State, host: ^shared.Host_API, raw: string) {
 	case "w", "write":
 		save_page(app)
 	case "e", "explorer":
-		app.explorer_open = !app.explorer_open
+		if !app.explorer_open {
+			app.explorer_open = true
+			app.focus = .Explorer
+			sync_explorer_sel(app)
+		} else {
+			app.explorer_open = false
+			if app.focus == .Explorer do app.focus = .Editor
+		}
 	case "new":
 		if len(arg) == 0 {
 			set_toast(app, "usage: :new <page title>")
@@ -1593,8 +1672,9 @@ render_vis_cards :: proc(app: ^App_State, r: ^ui.Renderer, px, py, pw, ph: f32) 
 @(private)
 render_explorer :: proc(app: ^App_State, r: ^ui.Renderer, h: f32) {
 	w := ui.EXPLORER_W
+	focused := app.focus == .Explorer
 	ui.draw_rect(r, 0, 0, w, h, ui.COL_SUMI0)
-	ui.draw_rect(r, w - 1, 0, 1, h, ui.COL_SUMI4)
+	ui.draw_rect(r, w - 1, 0, 1, h, focused ? ui.COL_SPRING_BLUE : ui.COL_SUMI4)
 	ui.push_clip(r, 0, 0, w - 1, h)
 	defer ui.pop_clip(r)
 	m_sm := r.atlas.metrics[.Small]
@@ -1638,13 +1718,21 @@ render_explorer :: proc(app: ^App_State, r: ^ui.Renderer, h: f32) {
 
 	ui.draw_rect(r, 12, y, w - 24, 1, ui.COL_SUMI4)
 	y += 10
-	ui.draw_text(r, 12, y, "PAGES", ui.COL_FUJI_GRAY, .Small)
+	ui.draw_text(r, 12, y, "PAGES", focused ? ui.COL_SPRING_BLUE : ui.COL_FUJI_GRAY, .Small)
 	y += m_sm.line_height + 6
+	sel := len(app.pages_cache) > 0 ? clamp(app.explorer_sel, 0, len(app.pages_cache) - 1) : -1
 	for p, i in app.pages_cache {
 		active := p.slug == app.buf.slug
+		selected := focused && i == sel
 		row_h := m_reg.line_height + 2
-		if active do ui.draw_rect(r, 0, y, w - 1, row_h, ui.COL_SUMI4)
-		ui.draw_text(r, 10, y + 1, truncate(fmt.tprintf("%s%s", active ? "▸ " : "· ", p.title), 22), active ? ui.COL_CRYSTAL_BLUE : ui.COL_OLD_WHITE, active ? .Bold : .Regular)
+		if selected {
+			ui.draw_rect(r, 0, y, w - 1, row_h, ui.COL_SUMI5)
+			ui.draw_rect(r, 0, y, 2, row_h, ui.COL_SPRING_BLUE)
+		} else if active {
+			ui.draw_rect(r, 0, y, w - 1, row_h, ui.COL_SUMI4)
+		}
+		text_col := active ? ui.COL_CRYSTAL_BLUE : (selected ? ui.COL_FUJI_WHITE : ui.COL_OLD_WHITE)
+		ui.draw_text(r, 10, y + 1, truncate(fmt.tprintf("%s%s", active ? "▸ " : "· ", p.title), 22), text_col, active ? .Bold : .Regular)
 		if c := open_count_for(app, p.slug); c > 0 {
 			cs := fmt.tprintf("%d", c)
 			ui.draw_text(r, w - ui.measure_text(r, cs, .Small) - 12, y + 3, cs, ui.COL_SPRING_BLUE, .Small)
@@ -1693,6 +1781,13 @@ render_explorer :: proc(app: ^App_State, r: ^ui.Renderer, h: f32) {
 			if y > h - 20 do break
 		}
 	}
+
+	if focused {
+		footer_y := h - m_sm.line_height - 8
+		ui.draw_rect(r, 0, footer_y - 4, w - 1, h - (footer_y - 4), ui.COL_SUMI0)
+		ui.draw_rect(r, 0, footer_y - 5, w - 1, 1, ui.COL_SUMI4)
+		ui.draw_text(r, 10, footer_y, "j/k  Enter: open  Esc", ui.COL_FUJI_GRAY, .Small)
+	}
 }
 
 @(private)
@@ -1713,7 +1808,7 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 	m := r.atlas.metrics[.Small]
 	pad := f32(10)
 	inner := w - pad * 2
-	focused := app.focus != .Editor
+	focused := app.focus == .Panel || app.focus == .Compose
 	ui.draw_rect(r, x, 0, w, h, ui.COL_SUMI0)
 	ui.draw_rect(r, x, 0, 1, h, focused ? ui.COL_SPRING_BLUE : ui.COL_SUMI4)
 	ui.push_clip(r, x + 1, 0, w - 1, h)
@@ -1726,9 +1821,9 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 
 	hint := ""
 	switch app.focus {
-	case .Editor:  hint = "Tab: focus  ]c [c: next/prev  <Space>t: close"
-	case .Panel:   hint = "j/k select  a answer  y approve work  r reply  x dismiss/deny  Esc"
-	case .Compose: hint = app.compose_mode == .Answer ? "Enter: add to page  Ctrl+Enter: reply  Esc" : "Enter: send reply  Esc: cancel"
+	case .Editor, .Explorer: hint = "Tab: focus  ]c [c: next/prev  <Space>t: close"
+	case .Panel:             hint = "j/k select  a answer  y approve work  r reply  x dismiss/deny  Esc"
+	case .Compose:           hint = app.compose_mode == .Answer ? "Enter: add to page  Ctrl+Enter: reply  Esc" : "Enter: send reply  Esc: cancel"
 	}
 	compose_h := f32(0)
 	if app.focus == .Compose {
@@ -1844,6 +1939,7 @@ render_status_bar :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_A
 	switch {
 	case app.focus == .Compose:  mode_s, mode_c = "COMPOSE", ui.COL_SPRING_GREEN
 	case app.focus == .Panel:    mode_s, mode_c = "COMMENTS", ui.COL_SPRING_BLUE
+	case app.focus == .Explorer: mode_s, mode_c = "EXPLORER", ui.COL_SPRING_BLUE
 	case app.leap_active:        mode_s, mode_c = "LEAP", ui.COL_SURIMI_ORANGE
 	case app.buf.mode == .Insert: mode_s, mode_c = "INSERT", ui.COL_SPRING_GREEN
 	}
@@ -1973,7 +2069,7 @@ render_help_float :: proc(r: ^ui.Renderer, host: ^shared.Host_API) {
 		{"panel: a / y / r / x", "answer into the page / approve work / reply / dismiss or deny"},
 		{"<Space>c", "report a problem"},
 		{"<Space><Space>", "jump to a page or heading"},
-		{"<Space>e  <Space>u", "explorer, provider usage"},
+		{"<Space>e / <Space>E  <Space>u", "explorer (toggle / focus), provider usage"},
 		{";", "commands (:new, :agents N, :backend, :reaudit, …)"},
 		{"Ctrl + / - / 0", "font size"},
 		{"Ctrl+q", "quit"},
