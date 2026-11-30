@@ -632,7 +632,7 @@ claim_job :: proc(db: ^DB, agent: string, allocator := context.allocator) -> (jo
 	stmt := prepare(db,
 		`UPDATE jobs SET status = 'running', agent = ?1, updated_at = ?2
 		 WHERE id = (SELECT id FROM jobs j WHERE status = 'queued'
-		   AND NOT EXISTS (SELECT 1 FROM jobs r WHERE r.status = 'running' AND r.page = j.page AND r.section = j.section)
+		   AND NOT EXISTS (SELECT 1 FROM jobs r WHERE r.status = 'running' AND r.page = j.page)
 		   ORDER BY id LIMIT 1)
 		 RETURNING ` + JOB_COLS + ";")
 	if stmt == nil do return {}, false
@@ -669,6 +669,17 @@ has_active_job :: proc(db: ^DB, page, section: string) -> bool {
 	bind_str(stmt, 1, page)
 	bind_str(stmt, 2, section)
 	return sqlite3_step(stmt) == SQLITE_ROW
+}
+
+// Work an agent must not duplicate: everything pending or running, plus what landed in the last day.
+list_recent_work :: proc(db: ^DB, allocator := context.allocator) -> [dynamic]Job {
+	out := make([dynamic]Job, 0, 8, allocator)
+	stmt := prepare(db, "SELECT " + JOB_COLS + " FROM jobs WHERE status IN ('proposed', 'queued', 'running') OR (status = 'landed' AND updated_at > ?1) ORDER BY id DESC LIMIT 40;")
+	if stmt == nil do return out
+	defer sqlite3_finalize(stmt)
+	sqlite3_bind_int64(stmt, 1, now_ms() - 24 * 3600 * 1000)
+	for sqlite3_step(stmt) == SQLITE_ROW do append(&out, read_job(stmt, allocator))
+	return out
 }
 
 list_jobs :: proc(db: ^DB, limit := 20, allocator := context.allocator) -> [dynamic]Job {

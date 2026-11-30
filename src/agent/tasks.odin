@@ -284,7 +284,8 @@ review_section :: proc(slot: ^Agent_Slot, db: ^vault.DB, pg: vault.Page_File, se
 		"- `structure`: a clearer order, a section that belongs on another page, text worth dropping or splitting.\n" +
 		"- `duplicate`: another page already says this.\n" +
 		"- `note`: anything else worth knowing.\n" +
-		"`quote` must be an exact substring of the section. Never repeat an open comment or open work request. " +
+		"`quote` must be an exact substring of the section. Never repeat an open comment or open work request, " +
+		"and leave out any work that an item under \"Other work\" already covers, even when it came from another section or page. " +
 		"List in `resolve` the ids of open comments and work requests that the current text or code now settles.\n\n")
 	fmt.sbprintf(&sb, "## Page `%s` — section \"%s\"\n\n%s\n\n", page_ref(p, pg.slug), sec.key, sec_text)
 	if len(st.reviewed_text) > 0 && st.reviewed_text != sec_text {
@@ -302,6 +303,8 @@ review_section :: proc(slot: ^Agent_Slot, db: ^vault.DB, pg: vault.Page_File, se
 			}
 		}
 	}
+
+	write_other_work(&sb, db, 0)
 
 	dismissed := vault.list_dismissed_comments(db, pg.slug, sec.key, allocator = context.temp_allocator)
 	if len(dismissed) > 0 {
@@ -680,6 +683,22 @@ triage_report :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
 
 // --- vis ---
 
+// Lists pending, running and recently landed jobs so agents don't duplicate them.
+@(private)
+write_other_work :: proc(sb: ^strings.Builder, db: ^vault.DB, exclude: i64) {
+	jobs := vault.list_recent_work(db, context.temp_allocator)
+	header := false
+	for j in jobs {
+		if j.id == exclude do continue
+		if !header {
+			strings.write_string(sb, "## Other work (pending, running or landed in the last day)\n\n")
+			header = true
+		}
+		fmt.sbprintf(sb, "- #%d %s, %s § %s: %s\n", j.id, j.status, j.page, j.section, strings.trim_space(j.summary))
+	}
+	if header do strings.write_string(sb, "\n")
+}
+
 // Answers ```ask fences as comments anchored on the question, so the answer
 // stays out of the user's text until they choose to add it.
 answer_next_ask :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
@@ -1006,6 +1025,10 @@ run_job :: proc(slot: ^Work_Slot, db: ^vault.DB, job: vault.Job) {
 		strings.write_string(&sb, "## Why now\n\nThe user reported that the code violates this section.\n\n")
 	}
 	fmt.sbprintf(&sb, "## Planned change\n\n%s\n\n", job.summary)
+	strings.write_string(&sb,
+		"First confirm the change is still needed: another job may already have made it or be making it now. " +
+		"If the code already does it, change nothing and say so in your summary; if a running job covers part of it, do only the rest.\n\n")
+	write_other_work(&sb, db, job.id)
 	fmt.sbprintf(&sb,
 		"## When done\n\nWrite JSON to `%s`: {\"summary\": \"what you changed, one or two sentences\", " +
 		"\"decisions\": [{\"quote\": \"exact section text it relates to, or empty\", \"body\": \"the choice you made\"}]}. " +

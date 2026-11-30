@@ -194,3 +194,26 @@ test_store :: proc(t: ^testing.T) {
 	testing.expect(t, kok)
 	testing.expect_value(t, val, "v")
 }
+
+@(test)
+test_jobs_run_one_per_page :: proc(t: ^testing.T) {
+	root := temp_root(t)
+	defer os.remove_all(root)
+	db, ok := open(state_db_path(root, context.temp_allocator))
+	testing.expect(t, ok)
+	defer close(db)
+
+	a := enqueue_job(db, "p", "A", "", "", "first", "/r")
+	_ = enqueue_job(db, "p", "B", "", "", "twin", "/r")
+	c := enqueue_job(db, "q", "A", "", "", "other page", "/r")
+	j1, ok1 := claim_job(db, "x", context.temp_allocator)
+	testing.expect(t, ok1 && j1.id == a)
+	j2, ok2 := claim_job(db, "y", context.temp_allocator)
+	testing.expect(t, ok2 && j2.id == c)
+	_, ok3 := claim_job(db, "z", context.temp_allocator)
+	testing.expect(t, !ok3)
+	finish_job(db, a, "landed", "")
+	testing.expect_value(t, len(list_recent_work(db, context.temp_allocator)), 3)
+	j4, ok4 := claim_job(db, "z", context.temp_allocator)
+	testing.expect(t, ok4 && j4.summary == "twin")
+}
