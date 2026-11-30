@@ -220,7 +220,7 @@ test_review_schema_allows_suggestion :: proc(t: ^testing.T) {
 	testing.expect(t, perr == .None)
 	root := parsed.(json.Object)
 	props := root["properties"].(json.Object)
-	comments := props["comments"].(json.Object)
+	comments := props["threads"].(json.Object)
 	items := comments["items"].(json.Object)
 	item_props := items["properties"].(json.Object)
 	kind := item_props["kind"].(json.Object)
@@ -271,60 +271,57 @@ test_vis_schema_and_media_capture :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_review_work_proposes_all_items :: proc(t: ^testing.T) {
-	// Schema no longer distinguishes new vs change work items.
-	parsed_schema, serr := json.parse_string(SCHEMA_JSON[.Review], allocator = context.temp_allocator)
-	testing.expect(t, serr == .None)
-	s_root := parsed_schema.(json.Object)
-	s_props := s_root["properties"].(json.Object)
-	s_work := s_props["work"].(json.Object)
-	s_items := s_work["items"].(json.Object)
-	s_item_props := s_items["properties"].(json.Object)
-	_, has_kind := s_item_props["kind"]
-	testing.expect(t, !has_kind)
-
+test_apply_threads :: proc(t: ^testing.T) {
 	root := test_temp_root(t)
 	defer os.remove_all(root)
 	repo := fmt.tprintf("%s/repo", root)
 	_ = os.make_directory_all(fmt.tprintf("%s/.git", repo))
+	testing.expect(t, vault.write_page(root, "spec", "# Spec\n\n## Work\nAdd feature X.\nChange Y to Z.\n"))
 
 	db, ok := vault.open(vault.state_db_path(root, context.temp_allocator))
 	testing.expect(t, ok)
 	defer vault.close(db)
 
-	raw := fmt.tprintf(`{{
-		"work": [
-			{{"quote": "Add feature X.", "summary": "Implement feature X"}},
-			{{"quote": "Change Y to Z.", "summary": "Switch Y to Z"}}
-		],
-		"target_repo": "%s"
-	}}`, repo)
-	parsed, perr := json.parse_string(raw, allocator = context.temp_allocator)
-	testing.expect(t, perr == .None)
-
-	apply_review_work(db, "spec", "Spec > Work", "## Work\nAdd feature X.\nChange Y to Z.\n", "", "Clara", parsed.(json.Object))
-
-	jobs := vault.list_jobs(db, 10, context.temp_allocator)
-	testing.expect_value(t, len(jobs), 2)
-	for j in jobs {
-		testing.expect_value(t, j.status, "proposed")
+	parse :: proc(raw: string) -> json.Array {
+		v, _ := json.parse_string(raw, allocator = context.temp_allocator)
+		return v.(json.Array)
 	}
-	testing.expect(t, !vault.has_active_job(db, "spec", "Spec > Work"))
+	got := apply_threads(db, root, "spec", "Spec > Work", "", repo, "Clara", parse(`[
+		{"thread": 0, "kind": "work", "quote": "Add feature X.", "body": "Implement feature X", "options": []},
+		{"thread": 0, "kind": "question", "quote": "Change Y", "body": "Y how?", "options": []},
+		{"thread": 0, "kind": "grammar", "quote": "feature X", "body": "Capitalise", "options": ["Feature X"]}
+	]`))
+	testing.expect_value(t, len(got), 1)
+	testing.expect_value(t, got[0].kind, "grammar")
+	testing.expect_value(t, got[0].conflict, vault.Thread_Conflict.Overlap)
 
 	cms := vault.list_section_comments(db, "spec", "Spec > Work", context.temp_allocator)
 	testing.expect_value(t, len(cms), 2)
-	for cm in cms {
-		testing.expect_value(t, cm.kind, "work")
-		testing.expect(t, cm.job_id > 0)
-	}
+	work, question := cms[0], cms[1]
+	testing.expect_value(t, work.kind, "work")
+	testing.expect_value(t, work.job_status, "proposed")
+
+	// Merging into the question turns it into work; revising the work keeps its one job.
+	got = apply_threads(db, root, "spec", "Spec > Work", "", repo, "Theo", parse(fmt.tprintf(`[
+		{{"thread": %d, "kind": "work", "quote": "Change Y to Z.", "body": "Switch Y to Z", "options": []}},
+		{{"thread": %d, "kind": "work", "quote": "Add feature X.", "body": "Implement feature X with tests", "options": []}}
+	]`, question.id, work.id)))
+	testing.expect_value(t, len(got), 0)
+	jobs := vault.list_jobs(db, 10, context.temp_allocator)
+	testing.expect_value(t, len(jobs), 2)
+	for j in jobs do testing.expect_value(t, j.status, "proposed")
+	q2, _ := vault.get_comment(db, question.id, context.temp_allocator)
+	testing.expect_value(t, q2.kind, "work")
+	w2, _ := vault.get_comment(db, work.id, context.temp_allocator)
+	testing.expect_value(t, w2.job_id, work.job_id)
+	testing.expect_value(t, w2.body, "Implement feature X with tests")
 }
 
 @(test)
 test_edit_request_schema_and_apply :: proc(t: ^testing.T) {
 	parsed, perr := json.parse_string(SCHEMA_JSON[.Edit_Request], allocator = context.temp_allocator)
 	testing.expect(t, perr == .None)
-	root_obj := parsed.(json.Object)
-	props := root_obj["properties"].(json.Object)
+	props := parsed.(json.Object)["properties"].(json.Object)
 	_, has_quote := props["quote"]
 	_, has_repl := props["replacement"]
 	_, has_sum := props["summary"]
@@ -332,56 +329,40 @@ test_edit_request_schema_and_apply :: proc(t: ^testing.T) {
 
 	root := test_temp_root(t)
 	defer os.remove_all(root)
+	testing.expect(t, vault.write_page(root, "spec", "# Spec\n\n## Pages\nAn old sentence here. Another line.\n"))
 	db, ok := vault.open(vault.state_db_path(root, context.temp_allocator))
 	testing.expect(t, ok)
 	defer vault.close(db)
+	p := Pool{root = root}
 
 	qid := vault.add_comment(db, "spec", "Spec > Pages", "old sentence", "question", "Should we confirm?", "Yes\nNo", "Clara")
+	gid := vault.add_comment(db, "spec", "Spec > Pages", "Another line", "grammar", "Full stop", "Another line.", "Clara")
 	cm, _ := vault.get_comment(db, qid, context.temp_allocator)
 
-	// Regular human reply is not treated as an answer for edit-request drafting.
 	_ = vault.add_reply(db, qid, "You", "human", "what does this mean?")
 	replies1 := vault.list_replies(db, qid, context.temp_allocator)
 	testing.expect(t, !is_comment_answer(replies1[:]))
-
-	// Answer reply triggers edit-request generation.
 	_ = vault.add_reply(db, qid, "You", "answer", "Yes, confirm with y/n.")
 	replies2 := vault.list_replies(db, qid, context.temp_allocator)
 	testing.expect(t, is_comment_answer(replies2[:]))
 
-	// Non-question comments (e.g. decision, contradiction) also route answers through edit-request drafting.
-	did := vault.add_comment(db, "spec", "Spec > Pages", "old sentence", "decision", "Chose default behavior.", "", "Clara")
-	dcm, _ := vault.get_comment(db, did, context.temp_allocator)
-	_ = vault.add_reply(db, did, "You", "answer", "Use the alternative behavior instead.")
-	dreplies := vault.list_replies(db, did, context.temp_allocator)
-	testing.expect(t, is_comment_answer(dreplies[:]))
-	dec_res, derr := json.parse_string(`{"quote": "old sentence", "replacement": "alternative sentence", "summary": "Switch to alternative behavior"}`, allocator = context.temp_allocator)
-	testing.expect(t, derr == .None)
-	testing.expect(t, apply_edit_request_result(db, dcm, "Nadia", dec_res.(json.Object)))
-	dcm_edit, _ := vault.get_comment(db, did, context.temp_allocator)
-	testing.expect_value(t, dcm_edit.kind, "edit")
-	testing.expect_value(t, dcm_edit.options, "alternative sentence")
-
 	// Empty replacement clears awaiting_agent without converting.
-	empty_res, eerr := json.parse_string(`{"quote": "old sentence", "replacement": "   ", "summary": "noop"}`, allocator = context.temp_allocator)
-	testing.expect(t, eerr == .None)
-	testing.expect(t, !apply_edit_request_result(db, cm, "Nadia", empty_res.(json.Object)))
-	cm_after_empty, _ := vault.get_comment(db, qid, context.temp_allocator)
-	testing.expect_value(t, cm_after_empty.kind, "question")
-	testing.expect(t, !cm_after_empty.awaiting_agent)
+	empty_res, _ := json.parse_string(`{"quote": "old sentence", "replacement": "   ", "summary": "noop"}`, allocator = context.temp_allocator)
+	testing.expect(t, !apply_edit_request_result(&p, db, cm, "Nadia", empty_res.(json.Object)))
+	after_empty, _ := vault.get_comment(db, qid, context.temp_allocator)
+	testing.expect_value(t, after_empty.kind, "question")
+	testing.expect(t, !after_empty.awaiting_agent)
 
-	// Valid result converts the question into an edit request.
-	valid_res, verr := json.parse_string(`{"quote": "old sentence", "replacement": "new sentence with y/n", "summary": "Add y/n confirmation"}`, allocator = context.temp_allocator)
-	testing.expect(t, verr == .None)
-	testing.expect(t, apply_edit_request_result(db, cm, "Nadia", valid_res.(json.Object)))
-	cm_edit, _ := vault.get_comment(db, qid, context.temp_allocator)
-	testing.expect_value(t, cm_edit.kind, "edit")
-	testing.expect_value(t, cm_edit.quote, "old sentence")
-	testing.expect_value(t, cm_edit.options, "new sentence with y/n")
-	testing.expect_value(t, cm_edit.body, "Add y/n confirmation")
-	testing.expect_value(t, cm_edit.author, "Nadia")
-	testing.expect_value(t, cm_edit.status, "open")
-	testing.expect(t, !cm_edit.awaiting_agent)
+	// An edit that rewrites text another thread is about folds that thread in.
+	res, _ := json.parse_string(`{"quote": "An old sentence here. Another line.", "replacement": "A confirmed sentence. Another line.", "summary": "Add y/n confirmation"}`, allocator = context.temp_allocator)
+	testing.expect(t, apply_edit_request_result(&p, db, cm, "Nadia", res.(json.Object)))
+	edit, _ := vault.get_comment(db, qid, context.temp_allocator)
+	testing.expect_value(t, edit.kind, "edit")
+	testing.expect_value(t, edit.options, "A confirmed sentence. Another line.")
+	testing.expect_value(t, edit.status, "open")
+	testing.expect(t, !edit.awaiting_agent)
+	folded, _ := vault.get_comment(db, gid, context.temp_allocator)
+	testing.expect_value(t, folded.status, "merged")
 }
 
 @(test)
