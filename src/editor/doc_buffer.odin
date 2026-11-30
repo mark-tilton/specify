@@ -372,13 +372,61 @@ remember_col :: proc(b: ^Doc_Buffer) {
 	b.desired_col = col
 }
 
+// If visual line vis_idx belongs to a replaced block, returns the inclusive visual-line
+// range [start_idx, end_idx] covered by that block.
+@(private)
+replaced_block_visual_span :: proc(b: ^Doc_Buffer, vis_idx: int) -> (start_idx, end_idx: int, ok: bool) {
+	if vis_idx < 0 || vis_idx >= len(b.lines) do return vis_idx, vis_idx, false
+	vl := b.lines[vis_idx]
+	if !vl.replaced do return vis_idx, vis_idx, false
+	for rb in b.replaced_blocks {
+		if vl.hard_start >= rb.start_line && vl.hard_start <= rb.end_line {
+			s := vis_idx
+			for s > 0 && b.lines[s - 1].replaced && b.lines[s - 1].hard_start >= rb.start_line {
+				s -= 1
+			}
+			e := vis_idx
+			for e + 1 < len(b.lines) && b.lines[e + 1].replaced && b.lines[e + 1].hard_start <= rb.end_line {
+				e += 1
+			}
+			return s, e, true
+		}
+	}
+	return vis_idx, vis_idx, false
+}
+
 buffer_move_vertical :: proc(b: ^Doc_Buffer, delta: int) {
 	vis_idx, cur_col := cursor_visual_pos(b)
-	if vis_idx < 0 do return
+	if vis_idx < 0 || delta == 0 do return
 	if b.desired_col < 0 do b.desired_col = cur_col
-	target := clamp(vis_idx + delta, 0, len(b.lines) - 1)
+
+	step := delta > 0 ? 1 : -1
+	steps := abs(delta)
+	target := vis_idx
+	for _ in 0 ..< steps {
+		s_idx, e_idx, in_rb := replaced_block_visual_span(b, target)
+		next: int
+		if step > 0 {
+			next = (in_rb ? e_idx : target) + 1
+			if next >= len(b.lines) do break
+		} else {
+			next = (in_rb ? s_idx : target) - 1
+			if next < 0 do break
+		}
+		if ns, _, next_in_rb := replaced_block_visual_span(b, next); next_in_rb {
+			target = ns
+		} else {
+			target = next
+		}
+	}
+
 	if target == vis_idx do return
 	vl := b.lines[target]
+	if vl.replaced {
+		b.cursor = vl.byte_start
+		clamp_normal(b)
+		return
+	}
 	s := buffer_text(b)
 	slice := s[vl.byte_start:vl.byte_end]
 	max_col := count_runes(slice)

@@ -436,3 +436,99 @@ test_replaced_block_reserves_line_numbers :: proc(t: ^testing.T) {
 		testing.expect(t, !vl.replaced)
 	}
 }
+
+@(test)
+test_vertical_move_treats_replaced_vis_as_single_stop :: proc(t: ^testing.T) {
+	page := "above line\n```vis\nA flowchart\nwith two lines\n```\nbelow line"
+	fences := vault.parse_fences(page, .Vis, context.temp_allocator)
+	testing.expect_value(t, len(fences), 1)
+	f := fences[0]
+
+	b := make_buf(page, width = 600)
+	defer free_buf(b)
+	r := fake_renderer()
+	append(&b.replaced_blocks, Replaced_Block{
+		start_line = f.start,
+		end_line   = f.closing_line,
+		height     = 160,
+	})
+	buffer_relayout(b, r, 600)
+	testing.expect_value(t, len(b.lines), 6)
+
+	// Start on column 4 of "above line" ('e').
+	buffer_jump_to(b, 4)
+	testing.expect_value(t, b.cursor, 4)
+
+	// One move down enters the replaced visualization block at its opening fence line.
+	buffer_move_vertical(b, 1)
+	testing.expect_value(t, b.cursor, f.start)
+
+	// One more move down exits the replaced visualization block directly to "below line",
+	// preserving desired_col (4 -> 'w').
+	below_start := b.lines[5].byte_start
+	buffer_move_vertical(b, 1)
+	testing.expect_value(t, b.cursor, below_start + 4)
+
+	// One move up from "below line" enters the replaced visualization block (at its opening line).
+	buffer_move_vertical(b, -1)
+	testing.expect_value(t, b.cursor, f.start)
+
+	// One more move up exits to "above line", preserving desired_col (4).
+	buffer_move_vertical(b, -1)
+	testing.expect_value(t, b.cursor, 4)
+
+	// Multi-step vertical move counts the replaced visualization block as a single stop.
+	buffer_move_vertical(b, 2)
+	testing.expect_value(t, b.cursor, below_start + 4)
+	buffer_move_vertical(b, -2)
+	testing.expect_value(t, b.cursor, 4)
+
+	// Starting from a middle hidden line of the replaced block (e.g. after leaving Insert mode)
+	// still exits the block in one move in either direction.
+	b.cursor = b.lines[2].byte_start
+	b.desired_col = 2
+	buffer_move_vertical(b, 1)
+	testing.expect_value(t, b.cursor, below_start + 2)
+
+	b.cursor = b.lines[3].byte_start
+	b.desired_col = 3
+	buffer_move_vertical(b, -1)
+	testing.expect_value(t, b.cursor, 3)
+}
+
+@(test)
+test_vertical_move_adjacent_and_edge_replaced_vis_blocks :: proc(t: ^testing.T) {
+	page := "```vis\nfirst\n```\n```vis\nsecond\n```"
+	fences := vault.parse_fences(page, .Vis, context.temp_allocator)
+	testing.expect_value(t, len(fences), 2)
+
+	b := make_buf(page, width = 600)
+	defer free_buf(b)
+	r := fake_renderer()
+	for f in fences {
+		append(&b.replaced_blocks, Replaced_Block{
+			start_line = f.start,
+			end_line   = f.closing_line,
+			height     = 120,
+		})
+	}
+	buffer_relayout(b, r, 600)
+	testing.expect_value(t, len(b.lines), 6)
+
+	// At top edge: moving up stays on the first visualization instead of stepping within it.
+	b.cursor = b.lines[1].byte_start
+	buffer_move_vertical(b, -1)
+	testing.expect_value(t, b.cursor, b.lines[1].byte_start)
+
+	// One move down jumps cleanly to the second adjacent visualization block.
+	buffer_move_vertical(b, 1)
+	testing.expect_value(t, b.cursor, fences[1].start)
+
+	// At bottom edge: moving down stays on the second visualization instead of stepping into hidden lines.
+	buffer_move_vertical(b, 1)
+	testing.expect_value(t, b.cursor, fences[1].start)
+
+	// One move up returns to the first visualization block.
+	buffer_move_vertical(b, -1)
+	testing.expect_value(t, b.cursor, fences[0].start)
+}
