@@ -339,15 +339,28 @@ test_edit_request_schema_and_apply :: proc(t: ^testing.T) {
 	qid := vault.add_comment(db, "spec", "Spec > Pages", "old sentence", "question", "Should we confirm?", "Yes\nNo", "Clara")
 	cm, _ := vault.get_comment(db, qid, context.temp_allocator)
 
-	// Regular human reply is not treated as a question answer.
+	// Regular human reply is not treated as an answer for edit-request drafting.
 	_ = vault.add_reply(db, qid, "You", "human", "what does this mean?")
 	replies1 := vault.list_replies(db, qid, context.temp_allocator)
-	testing.expect(t, !is_question_answer(cm, replies1[:]))
+	testing.expect(t, !is_comment_answer(replies1[:]))
 
 	// Answer reply triggers edit-request generation.
 	_ = vault.add_reply(db, qid, "You", "answer", "Yes, confirm with y/n.")
 	replies2 := vault.list_replies(db, qid, context.temp_allocator)
-	testing.expect(t, is_question_answer(cm, replies2[:]))
+	testing.expect(t, is_comment_answer(replies2[:]))
+
+	// Non-question comments (e.g. decision, contradiction) also route answers through edit-request drafting.
+	did := vault.add_comment(db, "spec", "Spec > Pages", "old sentence", "decision", "Chose default behavior.", "", "Clara")
+	dcm, _ := vault.get_comment(db, did, context.temp_allocator)
+	_ = vault.add_reply(db, did, "You", "answer", "Use the alternative behavior instead.")
+	dreplies := vault.list_replies(db, did, context.temp_allocator)
+	testing.expect(t, is_comment_answer(dreplies[:]))
+	dec_res, derr := json.parse_string(`{"quote": "old sentence", "replacement": "alternative sentence", "summary": "Switch to alternative behavior"}`, allocator = context.temp_allocator)
+	testing.expect(t, derr == .None)
+	testing.expect(t, apply_edit_request_result(db, dcm, "Nadia", dec_res.(json.Object)))
+	dcm_edit, _ := vault.get_comment(db, did, context.temp_allocator)
+	testing.expect_value(t, dcm_edit.kind, "edit")
+	testing.expect_value(t, dcm_edit.options, "alternative sentence")
 
 	// Empty replacement clears awaiting_agent without converting.
 	empty_res, eerr := json.parse_string(`{"quote": "old sentence", "replacement": "   ", "summary": "noop"}`, allocator = context.temp_allocator)

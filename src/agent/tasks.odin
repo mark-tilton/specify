@@ -557,11 +557,11 @@ revalidate_comments :: proc(slot: ^Agent_Slot, db: ^vault.DB, pages: []vault.Pag
 	return true
 }
 
-// --- replies & question answers ---
+// --- replies & comment answers ---
 
 @(private)
-is_question_answer :: proc(cm: vault.Comment, replies: []vault.Reply) -> bool {
-	return cm.kind == "question" && len(replies) > 0 && replies[len(replies) - 1].role == "answer"
+is_comment_answer :: proc(replies: []vault.Reply) -> bool {
+	return len(replies) > 0 && replies[len(replies) - 1].role == "answer"
 }
 
 @(private)
@@ -591,11 +591,11 @@ reply_to_comment :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
 		if i := vault.find_section(secs[:], cm.section); i >= 0 do sec_text = text[secs[i].start:secs[i].end]
 		replies := vault.list_replies(db, cm.id, context.temp_allocator)
 
-		if is_question_answer(cm, replies[:]) {
+		if is_comment_answer(replies[:]) {
 			set_busy(slot, db, .Review, "drafting edit", fmt.tprintf("drafting edit on %s", cm.page), cm.page, cm.section)
 
 			sb := strings.builder_make(context.temp_allocator)
-			fmt.sbprintf(&sb, "You are %s. The user answered a question on one of their spec pages.\n\n", slot.name)
+			fmt.sbprintf(&sb, "You are %s. The user answered a comment (%s) on one of their spec pages.\n\n", slot.name, cm.kind)
 			write_context_intro(&sb, p)
 			strings.write_string(&sb,
 				"Turn the user's answer into a concrete edit request for this section that they can approve or reject with y/n.\n" +
@@ -604,12 +604,16 @@ reply_to_comment :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
 				"- Only leave `quote` empty if the answer should be appended as a new paragraph at the end of the section.\n" +
 				"- Put a brief one-sentence description of the edit in `summary`.\n\n")
 			fmt.sbprintf(&sb, "## Page `%s` — section \"%s\"\n\n%s\n\n", page_ref(p, cm.page), cm.section, sec_text)
-			fmt.sbprintf(&sb, "## Question on \"%s\"\n\n%s\n", cm.quote, cm.body)
+			fmt.sbprintf(&sb, "## Comment (%s) on \"%s\"\n\n%s\n", cm.kind, cm.quote, cm.body)
 			if len(cm.options) > 0 {
-				strings.write_string(&sb, "\nOptions:\n")
-				for line in strings.split_lines(cm.options, context.temp_allocator) {
-					opt := strings.trim_space(line)
-					if len(opt) > 0 do fmt.sbprintf(&sb, "- %s\n", opt)
+				if cm.kind == "edit" {
+					fmt.sbprintf(&sb, "\nCurrent proposed replacement:\n%s\n", cm.options)
+				} else {
+					strings.write_string(&sb, "\nOptions:\n")
+					for line in strings.split_lines(cm.options, context.temp_allocator) {
+						opt := strings.trim_space(line)
+						if len(opt) > 0 do fmt.sbprintf(&sb, "- %s\n", opt)
+					}
 				}
 			}
 			strings.write_string(&sb, "\n## Thread\n\n")

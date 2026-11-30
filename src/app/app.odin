@@ -833,60 +833,14 @@ accept_suggestion :: proc(app: ^App_State, cm: vault.Comment, opt_idx := 0) -> b
 }
 
 @(private)
-submit_question_answer :: proc(app: ^App_State, cm: vault.Comment, raw_answer: string) {
-	answer := strings.trim_space(raw_answer)
-	if n, ok := strconv.parse_int(answer); ok && len(cm.options) > 0 {
-		if opt, has_opt := comment_option(cm.options, n - 1); has_opt do answer = opt
-	}
-	if len(answer) == 0 do return
-	vault.add_reply(app.db, cm.id, "You", "answer", answer)
-	set_toast(app, "answer sent — an agent will draft an edit request")
-}
-
-@(private)
-insert_answer :: proc(app: ^App_State, cm: vault.Comment, raw_answer: string) {
+submit_answer :: proc(app: ^App_State, cm: vault.Comment, raw_answer: string) {
 	answer := strings.trim_space(raw_answer)
 	if n, ok := strconv.parse_int(answer); ok && len(cm.options) > 0 {
 		if opt, has_opt := comment_option_for(cm, n - 1); has_opt do answer = opt
 	}
 	if len(answer) == 0 do return
-
-	text := editor.buffer_text(&app.buf)
-	secs := vault.parse_sections(text, context.temp_allocator)
-	ss, se := 0, len(text)
-	if si := vault.find_section(secs[:], cm.section); si >= 0 do ss, se = secs[si].start, secs[si].end
-	if is_text_suggestion(cm.kind) {
-		if qs, qe, ok := vault.find_quote(text, cm.quote, ss, se); ok && len(strings.trim_space(cm.quote)) > 0 {
-			editor.buffer_replace_at(&app.buf, qs, qe, answer)
-			save_page(app)
-			vault.add_reply(app.db, cm.id, "You", "human", fmt.tprintf("Changed to: %s", answer))
-			vault.set_comment_status(app.db, cm.id, "answered")
-			vault.resolve_reports_for_comment(app.db, cm.id)
-			switch cm.kind {
-			case "grammar": set_toast(app, "fixed in the page")
-			case "edit":    set_toast(app, "edit request applied")
-			case:           set_toast(app, "suggestion applied")
-			}
-			return
-		}
-	}
-	pos := se
-	if _, qe, ok := vault.find_quote(text, cm.quote, ss, se); ok {
-		pos = qe
-		if i := strings.index(text[qe:se], "\n\n"); i >= 0 {
-			pos = qe + i
-		} else {
-			pos = se
-		}
-	}
-	for pos > ss && text[pos - 1] == '\n' do pos -= 1
-	editor.buffer_insert_at(&app.buf, pos, fmt.tprintf("\n\n%s", answer))
-	save_page(app)
-
-	vault.add_reply(app.db, cm.id, "You", "human", fmt.tprintf("Added to the page: %s", answer))
-	vault.set_comment_status(app.db, cm.id, "answered")
-	vault.resolve_reports_for_comment(app.db, cm.id)
-	set_toast(app, "answer added to the page")
+	vault.add_reply(app.db, cm.id, "You", "answer", answer)
+	set_toast(app, "answer sent — an agent will draft an edit request")
 }
 
 @(private)
@@ -939,10 +893,8 @@ submit_compose :: proc(app: ^App_State, as_reply: bool) {
 	if as_reply {
 		vault.add_reply(app.db, cm.id, "You", "human", txt)
 		set_toast(app, "reply sent")
-	} else if cm.kind == "question" {
-		submit_question_answer(app, cm, txt)
 	} else {
-		insert_answer(app, cm, txt)
+		submit_answer(app, cm, txt)
 	}
 	app.compose_len = 0
 	app.focus = .Panel
@@ -2522,11 +2474,7 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 		}
 	case .Compose:
 		if app.compose_mode == .Answer {
-			if sel_cm, _, ok := comment_by_id(app, app.selected_comment); ok && sel_cm.kind == "question" {
-				hint = "Enter: send to agent  Ctrl+Enter: reply  Esc"
-			} else {
-				hint = "Enter: add to page  Ctrl+Enter: reply  Esc"
-			}
+			hint = "Enter: send to agent  Ctrl+Enter: reply  Esc"
 		} else {
 			hint = "Enter: send reply  Esc: cancel"
 		}
@@ -2645,11 +2593,7 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 		ui.draw_rect(r, x + 1, by - 4, w - 1, 1, ui.COL_SUMI4)
 		label := "Reply to the agent"
 		if app.compose_mode == .Answer {
-			if sel_cm, _, ok := comment_by_id(app, app.selected_comment); ok && sel_cm.kind == "question" {
-				label = "Your answer (agent drafts an edit request; number picks an option)"
-			} else {
-				label = "Your answer (goes into the page as written; a number picks an option)"
-			}
+			label = "Your answer (agent drafts an edit request; number picks an option)"
 		}
 		ui.draw_text(r, x + pad, by, truncate(label, 52), ui.COL_SPRING_GREEN, .Small)
 		ui.draw_box(r, x + pad, by + m.line_height + 4, inner, compose_h - m.line_height - 8, ui.COL_SUMI1, ui.COL_SPRING_GREEN, 1)
