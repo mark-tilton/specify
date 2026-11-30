@@ -58,8 +58,18 @@ test_code_fence_hides_headings :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_agent_fences :: proc(t: ^testing.T) {
+	text := "```ask\nWhy?\n```\n```vis\nflow\n```\n"
+	asks := parse_fences(text, .Ask, context.temp_allocator)
+	testing.expect_value(t, len(asks), 1)
+	testing.expect_value(t, asks[0].prompt, "Why?")
+	testing.expect_value(t, len(parse_fences(text, .Vis, context.temp_allocator)), 1)
+	testing.expect_value(t, len(parse_fences("```\ncode\n```\n", .Ask, context.temp_allocator)), 0)
+}
+
+@(test)
 test_vis_fences :: proc(t: ^testing.T) {
-	fences := parse_vis_fences(PAGE, context.temp_allocator)
+	fences := parse_fences(PAGE, .Vis, context.temp_allocator)
 	testing.expect_value(t, len(fences), 1)
 	testing.expect_value(t, fences[0].prompt, "A flowchart of the agent loop")
 	page := PAGE

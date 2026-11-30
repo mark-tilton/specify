@@ -13,31 +13,34 @@ Schema :: enum {
 	Review,
 	Triage,
 	Reply,
+	Answer,
 	Vis,
 }
 
 SCHEMA_JSON := [Schema]string{
 	.Review = `{
   "type": "object", "additionalProperties": false,
-  "required": ["comments", "resolve", "work"],
+  "required": ["comments", "resolve", "work", "target_repo"],
   "properties": {
     "comments": { "type": "array", "items": {
       "type": "object", "additionalProperties": false,
       "required": ["kind", "quote", "body", "options"],
       "properties": {
-        "kind": { "type": "string", "enum": ["question", "ambiguity", "contradiction", "duplicate", "structure", "note"] },
+        "kind": { "type": "string", "enum": ["grammar", "structure", "note", "question", "duplicate", "contradiction"] },
         "quote": { "type": "string" },
         "body": { "type": "string" },
         "options": { "type": "array", "items": { "type": "string" } }
       } } },
     "resolve": { "type": "array", "items": { "type": "integer" } },
-    "work": { "type": "object", "additionalProperties": false,
-      "required": ["needed", "summary", "target_repo"],
+    "work": { "type": "array", "items": {
+      "type": "object", "additionalProperties": false,
+      "required": ["kind", "quote", "summary"],
       "properties": {
-        "needed": { "type": "boolean" },
-        "summary": { "type": "string" },
-        "target_repo": { "type": "string" }
-      } }
+        "kind": { "type": "string", "enum": ["new", "change"] },
+        "quote": { "type": "string" },
+        "summary": { "type": "string" }
+      } } },
+    "target_repo": { "type": "string" }
   }
 }`,
 	.Triage = `{
@@ -61,6 +64,11 @@ SCHEMA_JSON := [Schema]string{
     "reply": { "type": "string" },
     "resolve": { "type": "boolean" }
   }
+}`,
+	.Answer = `{
+  "type": "object", "additionalProperties": false,
+  "required": ["answer"],
+  "properties": { "answer": { "type": "string" } }
 }`,
 	.Vis = `{
   "type": "object", "additionalProperties": false,
@@ -186,18 +194,23 @@ review_section :: proc(slot: ^Agent_Slot, db: ^vault.DB, pg: vault.Page_File, se
 	fmt.sbprintf(&sb, "You are %s, reviewing one section of a spec page.\n\n", slot.name)
 	write_context_intro(&sb, p)
 	strings.write_string(&sb,
-		"Your job: make sure this section could be implemented without anyone guessing, and say whether the code already matches it. " +
+		"The page is the user's own writing and their decision about how things should be. Your job is to bring the code in line with it and to help them polish it. " +
 		"Read the relevant code and other pages before judging; verify facts instead of assuming them.\n\n" +
-		"Comments are how you talk to the user, and their attention is the scarcest resource, so post few and only valuable ones:\n" +
-		"- `question` / `ambiguity`: a decision an implementer would otherwise make silently. Offer natural `options` when there are some.\n" +
-		"- `contradiction`: the section conflicts with another page or with something you verified.\n" +
+		"Where the code doesn't do what the text says, the text wins: that is `work`, never a question about whether they meant it. " +
+		"Use `new` when the code lacks the thing entirely; it starts automatically. " +
+		"Use `change` when the code already does it differently, including after the user edits a section that was implemented; the user approves or denies it. " +
+		"Quote the text each item implements and give a one-line `summary` of the code change. " +
+		"Sections that only record context, motivation or preferences need no work. Set `target_repo` to the absolute path of the git repo the work belongs in.\n\n" +
+		"```vis and ```ask blocks are requests to agents (diagrams and questions) that other agents handle; they aren't spec.\n\n" +
+		"Comments are how you talk to the user:\n" +
+		"- `question`: the text leaves open a decision that would change the code, and two reasonable readings diverge. Offer natural `options`. Open questions hold back new work on the section.\n" +
+		"- `contradiction`: two statements in the pages can't both hold.\n" +
+		"- `grammar`: typos, capitalisation, punctuation that is inconsistent across a list, unfinished sentences, stray characters. Be thorough; each is cheap to fix or dismiss. Put the corrected text in `options`.\n" +
+		"- `structure`: a clearer order, a section that belongs on another page, text worth dropping or splitting.\n" +
 		"- `duplicate`: another page already says this.\n" +
-		"- `structure`: a concrete way to make the page clearer.\n" +
-		"- `note`: anything else the user should know.\n" +
-		"`quote` must be an exact substring of the section that the comment is about. Never repeat an open comment. " +
-		"List in `resolve` the ids of open comments the current text now settles.\n" +
-		"Set `work.needed` when the code must change to match the section; give a one-line `summary` of the change and the absolute path of the git repo in `target_repo`. " +
-		"Sections that only record context or preferences need no work.\n\n")
+		"- `note`: anything else worth knowing.\n" +
+		"`quote` must be an exact substring of the section. Never repeat an open comment or open work request. " +
+		"List in `resolve` the ids of open comments and work requests that the current text or code now settles.\n\n")
 	fmt.sbprintf(&sb, "## Page `%s` — section \"%s\"\n\n%s\n\n", page_ref(p, pg.slug), sec.key, sec_text)
 	if len(st.reviewed_text) > 0 && st.reviewed_text != sec_text {
 		fmt.sbprintf(&sb, "## Previously reviewed version\n\n%s\n\n", st.reviewed_text)
@@ -217,7 +230,7 @@ review_section :: proc(slot: ^Agent_Slot, db: ^vault.DB, pg: vault.Page_File, se
 
 	dismissed := vault.list_dismissed_comments(db, pg.slug, sec.key, allocator = context.temp_allocator)
 	if len(dismissed) > 0 {
-		strings.write_string(&sb, "\n## Comments the user dismissed here (don't raise these again)\n\n")
+		strings.write_string(&sb, "\n## Comments and work requests the user dismissed or denied here (don't raise these again)\n\n")
 		for cm in dismissed do fmt.sbprintf(&sb, "- (%s) %s\n", cm.kind, cm.body)
 	}
 
@@ -241,27 +254,39 @@ review_section :: proc(slot: ^Agent_Slot, db: ^vault.DB, pg: vault.Page_File, se
 			case json.Float:   id = i64(n)
 			}
 			for cm in open {
-				if cm.id == id {
-					vault.set_comment_status(db, id, "resolved")
-					vault.resolve_reports_for_comment(db, id)
-				}
+				if cm.id != id do continue
+				vault.set_comment_status(db, id, "resolved")
+				vault.resolve_reports_for_comment(db, id)
+				if cm.kind == "work" && cm.job_id > 0 do vault.withdraw_job(db, cm.job_id, "withdrawn")
 			}
 		}
 	}
 	vault.mark_reviewed(db, pg.slug, sec.key, sec_text)
 
-	work, has_work := obj["work"].(json.Object)
-	if !has_work do return
-	needed, _ := work["needed"].(json.Boolean)
-	if !needed || vault.count_blocking_comments(db, pg.slug, sec.key) > 0 || vault.has_active_job(db, pg.slug, sec.key) do return
-	repo, repo_ok := resolve_repo(json_str(work, "target_repo"))
+	items, _ := obj["work"].(json.Array)
+	if len(items) == 0 do return
+	repo, repo_ok := resolve_repo(json_str(obj, "target_repo"))
 	if !repo_ok {
 		vault.add_comment(db, pg.slug, sec.key, "", "question",
-			fmt.tprintf("This section needs code changes (%s), but I couldn't tell which repository. Where does it live?", json_str(work, "summary")),
+			"This section needs code changes, but I couldn't tell which repository they belong in. Where does it live?",
 			author = slot.name)
 		return
 	}
-	vault.enqueue_job(db, pg.slug, sec.key, sec_text, st.worked_text, json_str(work, "summary"), repo)
+	new_work := make([dynamic]string, 0, len(items), context.temp_allocator)
+	for v in items {
+		w, is_obj := v.(json.Object)
+		if !is_obj do continue
+		summary := json_str(w, "summary")
+		if len(summary) == 0 do continue
+		if json_str(w, "kind") == "change" {
+			job := vault.enqueue_job(db, pg.slug, sec.key, sec_text, st.worked_text, summary, repo, status = "proposed")
+			vault.add_comment(db, pg.slug, sec.key, json_str(w, "quote"), "work", summary, author = slot.name, job_id = job)
+		} else {
+			append(&new_work, summary)
+		}
+	}
+	if len(new_work) == 0 || vault.count_blocking_comments(db, pg.slug, sec.key) > 0 || vault.has_active_job(db, pg.slug, sec.key) do return
+	vault.enqueue_job(db, pg.slug, sec.key, sec_text, st.worked_text, strings.join(new_work[:], "\n", context.temp_allocator), repo)
 }
 
 // --- replies ---
@@ -382,13 +407,63 @@ triage_report :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
 
 // --- vis ---
 
+// Answers ```ask fences as comments anchored on the question, so the answer
+// stays out of the user's text until they choose to add it.
+answer_next_ask :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
+	p := slot.pool
+	now := vault.now_ms()
+	for pg in vault.list_pages(p.root, context.temp_allocator) {
+		if now - pg.mtime_ms < SETTLE_MS || is_being_edited(p, pg.slug) do continue
+		text, ok := vault.read_page(p.root, pg.slug, context.temp_allocator)
+		if !ok do continue
+		fences := vault.parse_fences(text, .Ask, context.temp_allocator)
+		for cm in vault.list_open_comments(db, pg.slug, context.temp_allocator) {
+			if cm.kind != "answer" do continue
+			asked := false
+			for f in fences do asked ||= f.prompt == cm.quote
+			if !asked do vault.set_comment_status(db, cm.id, "resolved")
+		}
+		if len(fences) == 0 do continue
+		secs := vault.parse_sections(text, context.temp_allocator)
+		for f in fences {
+			if len(f.prompt) == 0 || vault.has_comment_on(db, pg.slug, "answer", f.prompt) do continue
+			claim := fmt.tprintf("ask:%s\x00%s", pg.slug, f.prompt)
+			if !vault.try_claim(db, claim, slot.name) do continue
+			defer vault.release_claim(db, claim)
+			if vault.has_comment_on(db, pg.slug, "answer", f.prompt) do continue
+			sec_key, sec_text := "", ""
+			if i := vault.section_at(secs[:], f.start); i >= 0 {
+				sec_key = secs[i].key
+				sec_text = text[secs[i].start:secs[i].end]
+			}
+			set_busy(slot, db, .Review, "answering", fmt.tprintf("answering on %s", pg.title), pg.slug, sec_key)
+
+			sb := strings.builder_make(context.temp_allocator)
+			fmt.sbprintf(&sb, "You are %s. The user wrote a question to agents into their spec page.\n\n", slot.name)
+			write_context_intro(&sb, p)
+			strings.write_string(&sb,
+				"Answer it directly and concretely, reading code and pages to get the facts right. Keep it short enough to read at a glance. " +
+				"Your answer appears beside the page; the user decides what, if anything, goes into it.\n\n")
+			fmt.sbprintf(&sb, "## Page `%s` — section \"%s\"\n\n%s\n\n## Question\n\n%s\n", page_ref(p, pg.slug), sec_key, sec_text, f.prompt)
+
+			obj, aok := ask(slot, db, .Answer, strings.to_string(sb))
+			if !aok do return true
+			if answer := json_str(obj, "answer"); len(answer) > 0 {
+				vault.add_comment(db, pg.slug, sec_key, f.prompt, "answer", answer, author = slot.name)
+			}
+			return true
+		}
+	}
+	return false
+}
+
 draw_next_vis :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
 	p := slot.pool
 	for pg in vault.list_pages(p.root, context.temp_allocator) {
 		if is_being_edited(p, pg.slug) do continue
 		text, ok := vault.read_page(p.root, pg.slug, context.temp_allocator)
 		if !ok do continue
-		fences := vault.parse_vis_fences(text, context.temp_allocator)
+		fences := vault.parse_fences(text, .Vis, context.temp_allocator)
 		if len(fences) == 0 do continue
 		secs := vault.parse_sections(text, context.temp_allocator)
 		for f in fences {
@@ -531,6 +606,7 @@ run_job :: proc(slot: ^Agent_Slot, db: ^vault.DB, job: vault.Job) {
 	}
 
 	vault.finish_job(db, job.id, "landed", summary)
+	vault.resolve_job_comments(db, job.id)
 	vault.mark_worked(db, job.page, job.section, job.section_text)
 	vault.mark_page_vis_stale(db, job.page)
 	if job.report_id > 0 do vault.set_report_status(db, job.report_id, "resolved")

@@ -123,7 +123,7 @@ CREATE TABLE IF NOT EXISTS provider_usage (
 `
 
 // Comment kinds that must be settled by the human before work starts on their section.
-BLOCKING_KINDS :: []string{"question", "ambiguity", "contradiction"}
+BLOCKING_KINDS :: []string{"question", "contradiction"}
 
 is_blocking_kind :: proc(kind: string) -> bool {
 	for k in BLOCKING_KINDS {
@@ -140,7 +140,7 @@ Comment :: struct {
 	kind:           string, // question | ambiguity | contradiction | duplicate | structure | decision | note
 	body:           string,
 	options:        string, // newline-separated choices for a question
-	status:         string, // open | answered | dismissed | resolved
+	status:         string, // open | answered | approved | dismissed | resolved
 	author:         string,
 	job_id:         i64,
 	awaiting_agent: bool,
@@ -457,6 +457,17 @@ list_comments_awaiting_agent :: proc(db: ^DB, allocator := context.allocator) ->
 }
 
 // Comments the human dismissed on a section, so reviewers don't raise them again.
+// Whether any comment of `kind`, in any status, is anchored on `quote`.
+has_comment_on :: proc(db: ^DB, page, kind, quote: string) -> bool {
+	stmt := prepare(db, "SELECT 1 FROM comments WHERE page = ?1 AND kind = ?2 AND quote = ?3 LIMIT 1;")
+	if stmt == nil do return false
+	defer sqlite3_finalize(stmt)
+	bind_str(stmt, 1, page)
+	bind_str(stmt, 2, kind)
+	bind_str(stmt, 3, quote)
+	return sqlite3_step(stmt) == SQLITE_ROW
+}
+
 list_dismissed_comments :: proc(db: ^DB, page, section: string, limit := 20, allocator := context.allocator) -> [dynamic]Comment {
 	out := make([dynamic]Comment, 0, 4, allocator)
 	stmt := prepare(db, "SELECT " + COMMENT_COLS + " FROM comments WHERE status = 'dismissed' AND page = ?1 AND section = ?2 ORDER BY id DESC LIMIT ?3;")
@@ -486,7 +497,7 @@ open_comment_counts :: proc(db: ^DB, allocator := context.allocator) -> [dynamic
 }
 
 count_blocking_comments :: proc(db: ^DB, page, section: string) -> int {
-	stmt := prepare(db, "SELECT COUNT(*) FROM comments WHERE status = 'open' AND page = ?1 AND section = ?2 AND kind IN ('question', 'ambiguity', 'contradiction');")
+	stmt := prepare(db, "SELECT COUNT(*) FROM comments WHERE status = 'open' AND page = ?1 AND section = ?2 AND kind IN ('question', 'contradiction');")
 	if stmt == nil do return 0
 	defer sqlite3_finalize(stmt)
 	bind_str(stmt, 1, page)
@@ -605,11 +616,12 @@ read_job :: proc(stmt: ^Stmt, allocator: runtime.Allocator) -> Job {
 	}
 }
 
-enqueue_job :: proc(db: ^DB, page, section, section_text, base_text, summary, target_repo: string, report_id: i64 = 0) -> i64 {
+// `status` is 'queued' to start right away or 'proposed' to wait for the user's approval.
+enqueue_job :: proc(db: ^DB, page, section, section_text, base_text, summary, target_repo: string, report_id: i64 = 0, status := "queued") -> i64 {
 	now := now_ms()
 	if !exec_args(db,
-		"INSERT INTO jobs (page, section, section_text, base_text, summary, target_repo, report_id, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8);",
-		page, section, section_text, base_text, summary, target_repo, report_id, now) {
+		"INSERT INTO jobs (page, section, section_text, base_text, summary, target_repo, report_id, status, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9);",
+		page, section, section_text, base_text, summary, target_repo, report_id, status, now) {
 		return 0
 	}
 	return sqlite3_last_insert_rowid(db)
@@ -619,7 +631,9 @@ enqueue_job :: proc(db: ^DB, page, section, section_text, base_text, summary, ta
 claim_job :: proc(db: ^DB, agent: string, allocator := context.allocator) -> (job: Job, ok: bool) {
 	stmt := prepare(db,
 		`UPDATE jobs SET status = 'running', agent = ?1, updated_at = ?2
-		 WHERE id = (SELECT id FROM jobs WHERE status = 'queued' ORDER BY id LIMIT 1)
+		 WHERE id = (SELECT id FROM jobs j WHERE status = 'queued'
+		   AND NOT EXISTS (SELECT 1 FROM jobs r WHERE r.status = 'running' AND r.page = j.page AND r.section = j.section)
+		   ORDER BY id LIMIT 1)
 		 RETURNING ` + JOB_COLS + ";")
 	if stmt == nil do return {}, false
 	defer sqlite3_finalize(stmt)
@@ -633,6 +647,21 @@ finish_job :: proc(db: ^DB, id: i64, status: string, result: string) {
 	_ = exec_args(db, "UPDATE jobs SET status = ?2, result = ?3, updated_at = ?4 WHERE id = ?1;", id, status, result, now_ms())
 }
 
+// Queues a proposed job against the section's current text.
+approve_job :: proc(db: ^DB, id: i64, section_text: string) {
+	_ = exec_args(db, "UPDATE jobs SET status = 'queued', section_text = ?2, updated_at = ?3 WHERE id = ?1 AND status = 'proposed';", id, section_text, now_ms())
+}
+
+// Drops a proposed job the user denied or the page no longer calls for.
+withdraw_job :: proc(db: ^DB, id: i64, status: string) {
+	_ = exec_args(db, "UPDATE jobs SET status = ?2, updated_at = ?3 WHERE id = ?1 AND status = 'proposed';", id, status, now_ms())
+}
+
+// Resolves the work request a job came from.
+resolve_job_comments :: proc(db: ^DB, job_id: i64) {
+	_ = exec_args(db, "UPDATE comments SET status = 'resolved', awaiting_agent = 0, updated_at = ?2 WHERE job_id = ?1 AND kind = 'work' AND status = 'open';", job_id, now_ms())
+}
+
 has_active_job :: proc(db: ^DB, page, section: string) -> bool {
 	stmt := prepare(db, "SELECT 1 FROM jobs WHERE page = ?1 AND section = ?2 AND status IN ('queued', 'running') LIMIT 1;")
 	if stmt == nil do return false
@@ -644,7 +673,7 @@ has_active_job :: proc(db: ^DB, page, section: string) -> bool {
 
 list_jobs :: proc(db: ^DB, limit := 20, allocator := context.allocator) -> [dynamic]Job {
 	out := make([dynamic]Job, 0, 8, allocator)
-	stmt := prepare(db, "SELECT " + JOB_COLS + " FROM jobs ORDER BY (status IN ('queued', 'running')) DESC, id DESC LIMIT ?1;")
+	stmt := prepare(db, "SELECT " + JOB_COLS + " FROM jobs ORDER BY (status IN ('queued', 'running', 'proposed')) DESC, id DESC LIMIT ?1;")
 	if stmt == nil do return out
 	defer sqlite3_finalize(stmt)
 	sqlite3_bind_int64(stmt, 1, i64(limit))

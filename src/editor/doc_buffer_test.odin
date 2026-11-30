@@ -147,3 +147,15 @@ test_replace_text_keeps_cursor :: proc(t: ^testing.T) {
 	_ = buffer_undo(b)
 	testing.expect_value(t, buffer_text(b), "abcdef")
 }
+
+@(test)
+test_replace_at :: proc(t: ^testing.T) {
+	b := make_buf("Bug reports are automatically\nnext")
+	defer free_buf(b)
+	b.cursor = len("Bug reports are automatically\nn")
+	buffer_replace_at(b, 0, len("Bug reports are automatically"), "Bug reports start automatically.")
+	testing.expect_value(t, buffer_text(b), "Bug reports start automatically.\nnext")
+	testing.expect_value(t, b.cursor, len("Bug reports start automatically.\nn"))
+	buffer_undo(b)
+	testing.expect_value(t, buffer_text(b), "Bug reports are automatically\nnext")
+}

@@ -284,6 +284,7 @@ agent_main :: proc(slot: ^Agent_Slot) {
 		free_all(context.temp_allocator)
 		did := reply_to_comment(slot, db) ||
 			triage_report(slot, db) ||
+			answer_next_ask(slot, db) ||
 			review_next_section(slot, db) ||
 			draw_next_vis(slot, db) ||
 			((slot.idx > 0 || pool_count(p) == 1) && run_next_job(slot, db))

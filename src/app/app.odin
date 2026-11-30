@@ -60,7 +60,7 @@ Picker_Entry :: struct {
 }
 
 Vis_View :: struct {
-	fence:   vault.Vis_Fence,
+	fence:   vault.Agent_Fence,
 	source:  string,
 	status:  string, // ready | pending | failed | stale | none
 	card_h:  f32,
@@ -463,7 +463,7 @@ refresh_vis :: proc(app: ^App_State, pane_w: f32) {
 	a := virtual.arena_allocator(&app.vis_arena)
 
 	text := editor.buffer_text(&app.buf)
-	fences := vault.parse_vis_fences(text, a)
+	fences := vault.parse_fences(text, .Vis, a)
 	secs := vault.parse_sections(text, context.temp_allocator)
 	app.vis_views = make([dynamic]Vis_View, 0, len(fences), a)
 	clear(&app.buf.gaps)
@@ -510,6 +510,16 @@ insert_answer :: proc(app: ^App_State, cm: vault.Comment, raw_answer: string) {
 	secs := vault.parse_sections(text, context.temp_allocator)
 	ss, se := 0, len(text)
 	if si := vault.find_section(secs[:], cm.section); si >= 0 do ss, se = secs[si].start, secs[si].end
+	if cm.kind == "grammar" {
+		if qs, qe, ok := vault.find_quote(text, cm.quote, ss, se); ok && len(cm.quote) > 0 {
+			editor.buffer_replace_at(&app.buf, qs, qe, answer)
+			save_page(app)
+			vault.add_reply(app.db, cm.id, "You", "human", fmt.tprintf("Changed to: %s", answer))
+			vault.set_comment_status(app.db, cm.id, "answered")
+			set_toast(app, "fixed in the page")
+			return
+		}
+	}
 	pos := se
 	if _, qe, ok := vault.find_quote(text, cm.quote, ss, se); ok {
 		pos = qe
@@ -530,14 +540,31 @@ insert_answer :: proc(app: ^App_State, cm: vault.Comment, raw_answer: string) {
 }
 
 @(private)
+approve_work :: proc(app: ^App_State, cm: vault.Comment) {
+	if cm.kind != "work" || cm.job_id == 0 do return
+	text := editor.buffer_text(&app.buf)
+	secs := vault.parse_sections(text, context.temp_allocator)
+	si := vault.find_section(secs[:], cm.section)
+	if si < 0 do return
+	vault.approve_job(app.db, cm.job_id, text[secs[si].start:secs[si].end])
+	vault.set_comment_status(app.db, cm.id, "approved")
+	set_toast(app, "work approved")
+}
+
+@(private)
 dismiss_comment :: proc(app: ^App_State, cm: vault.Comment) {
 	vault.set_comment_status(app.db, cm.id, "dismissed")
+	if cm.kind == "work" && cm.job_id > 0 do vault.withdraw_job(app.db, cm.job_id, "denied")
 	vault.resolve_reports_for_comment(app.db, cm.id)
 	if vault.is_blocking_kind(cm.kind) {
 		// The question no longer holds work back, so look at the section again.
 		vault.mark_reviewed(app.db, cm.page, cm.section, "")
 	}
-	set_toast(app, cm.kind == "decision" ? "decision accepted" : "comment dismissed")
+	switch cm.kind {
+	case "decision": set_toast(app, "decision accepted")
+	case "work":     set_toast(app, "work denied")
+	case:            set_toast(app, "comment dismissed")
+	}
 }
 
 @(private)
@@ -895,6 +922,12 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 			start_compose(app, .Answer)
 		case sdl.K_R:
 			start_compose(app, .Reply)
+		case sdl.K_Y:
+			if cm, _, ok := comment_by_id(app, app.selected_comment); ok {
+				approve_work(app, cm)
+				step_selection(app, 1)
+				refresh_caches(app)
+			}
 		case sdl.K_X:
 			if cm, _, ok := comment_by_id(app, app.selected_comment); ok {
 				dismiss_comment(app, cm)
@@ -1358,13 +1391,15 @@ app_step :: proc "c" (state: rawptr, host: ^shared.Host_API) {
 @(private)
 kind_style :: proc(kind: string) -> (sign: string, col: ui.Color) {
 	switch kind {
-	case "question", "ambiguity": return "?", ui.COL_SPRING_BLUE
-	case "contradiction":         return "!", ui.COL_PEACH_RED
-	case "duplicate":             return "=", ui.COL_ONI_VIOLET
-	case "structure":             return "~", ui.COL_WAVE_AQUA
-	case "decision":              return "◆", ui.COL_SURIMI_ORANGE
+	case "grammar", "structure": return "~", ui.COL_SPRING_BLUE
+	case "question":             return "?", ui.COL_CARP_YELLOW
+	case "decision":             return "◆", ui.COL_CARP_YELLOW
+	case "duplicate":            return "=", ui.COL_ONI_VIOLET
+	case "work":                 return "+", ui.COL_SURIMI_ORANGE
+	case "answer":               return "»", ui.COL_WAVE_AQUA
+	case "contradiction":        return "!", ui.COL_PEACH_RED
 	}
-	return "·", ui.COL_FUJI_GRAY
+	return "·", ui.COL_SPRING_BLUE
 }
 
 @(private)
@@ -1389,11 +1424,21 @@ line_color :: proc(vl: editor.Visual_Line) -> ui.Color {
 		}
 		return ui.COL_ONI_VIOLET
 	case .Fence:
-		return vl.vis ? ui.with_alpha(ui.COL_WAVE_AQUA, 0.6) : ui.COL_SUMI6
+		return fence_color(vl.fence, 0.6, ui.COL_SUMI6)
 	case .Code:
-		return vl.vis ? ui.with_alpha(ui.COL_WAVE_AQUA, 0.85) : ui.COL_OLD_WHITE
+		return fence_color(vl.fence, 0.85, ui.COL_OLD_WHITE)
 	}
 	return ui.COL_FUJI_WHITE
+}
+
+@(private)
+fence_color :: proc(kind: vault.Fence_Kind, alpha: f32, code: ui.Color) -> ui.Color {
+	switch kind {
+	case .Vis:  return ui.with_alpha(ui.COL_WAVE_AQUA, alpha)
+	case .Ask:  return ui.with_alpha(ui.COL_CARP_YELLOW, alpha)
+	case .Code: return code
+	}
+	return code
 }
 
 @(private)
@@ -1635,6 +1680,7 @@ render_explorer :: proc(app: ^App_State, r: ^ui.Renderer, h: f32) {
 		for job in app.jobs_cache {
 			col := ui.COL_FUJI_GRAY
 			switch job.status {
+			case "proposed": col = ui.COL_CARP_YELLOW
 			case "queued":  col = ui.COL_OLD_WHITE
 			case "running": col = ui.COL_SURIMI_ORANGE
 			case "landed":  col = ui.COL_SPRING_GREEN
@@ -1681,7 +1727,7 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 	hint := ""
 	switch app.focus {
 	case .Editor:  hint = "Tab: focus  ]c [c: next/prev  <Space>t: close"
-	case .Panel:   hint = "j/k select  a answer  r reply  x dismiss  Esc"
+	case .Panel:   hint = "j/k select  a answer  y approve work  r reply  x dismiss/deny  Esc"
 	case .Compose: hint = app.compose_mode == .Answer ? "Enter: add to page  Ctrl+Enter: reply  Esc" : "Enter: send reply  Esc: cancel"
 	}
 	compose_h := f32(0)
@@ -1921,9 +1967,10 @@ render_help_float :: proc(r: ^ui.Renderer, host: ^shared.Host_API) {
 		{"c{w e b 0 $ l c iw aw} C D x", "change / delete"},
 		{"dd  yy  p P  u  Ctrl+r", "line delete / yank / put, undo / redo"},
 		{"```vis + a description", "ask agents for a diagram of it"},
+		{"```ask + a question", "an agent answers it in the panel"},
 		{"]c / [c", "next / previous comment"},
 		{"Tab  or  <Space>t / <Space>T", "comments panel: focus / toggle"},
-		{"panel: a / r / x", "answer into the page / reply / dismiss"},
+		{"panel: a / y / r / x", "answer into the page / approve work / reply / dismiss or deny"},
 		{"<Space>c", "report a problem"},
 		{"<Space><Space>", "jump to a page or heading"},
 		{"<Space>e  <Space>u", "explorer, provider usage"},

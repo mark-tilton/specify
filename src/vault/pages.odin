@@ -26,7 +26,9 @@ Section :: struct {
 	end:     int, // exclusive
 }
 
-Vis_Fence :: struct {
+// A fenced block addressed to agents: ```vis asks for a diagram, ```ask for an answer.
+Agent_Fence :: struct {
+	kind:         Fence_Kind,
 	start:        int, // byte offset of the opening ``` line
 	end:          int, // byte offset just past the closing ``` line (or end of text if unclosed)
 	prompt:       string,
@@ -40,12 +42,18 @@ Line_Kind :: enum u8 {
 	Code,  // inside a fence
 }
 
+Fence_Kind :: enum u8 {
+	Code,
+	Vis,
+	Ask,
+}
+
 Line_Info :: struct {
 	start: int,
 	end:   int, // exclusive, excludes '\n'
 	kind:  Line_Kind,
 	level: int, // heading level for .Heading
-	vis:   bool, // inside or delimiting a ```vis fence
+	fence: Fence_Kind, // for .Fence and .Code lines
 }
 
 pages_dir :: proc(root: string, allocator := context.allocator) -> string {
@@ -96,7 +104,7 @@ heading_of :: proc(line: string) -> (level: int, text: string, ok: bool) {
 scan_lines :: proc(text: string, allocator := context.allocator) -> [dynamic]Line_Info {
 	out := make([dynamic]Line_Info, 0, 64, allocator)
 	in_fence := false
-	fence_is_vis := false
+	fence_kind := Fence_Kind.Code
 	pos := 0
 	for {
 		nl := strings.index_byte(text[pos:], '\n')
@@ -108,14 +116,18 @@ scan_lines :: proc(text: string, allocator := context.allocator) -> [dynamic]Lin
 			li.kind = .Fence
 			if !in_fence {
 				in_fence = true
-				fence_is_vis = strings.trim_space(trimmed[3:]) == "vis"
+				switch strings.trim_space(trimmed[3:]) {
+				case "vis": fence_kind = .Vis
+				case "ask": fence_kind = .Ask
+				case:       fence_kind = .Code
+				}
 			} else {
 				in_fence = false
 			}
-			li.vis = fence_is_vis
+			li.fence = fence_kind
 		} else if in_fence {
 			li.kind = .Code
-			li.vis = fence_is_vis
+			li.fence = fence_kind
 		} else if lvl, _, ok := heading_of(line); ok {
 			li.kind = .Heading
 			li.level = lvl
@@ -210,19 +222,20 @@ find_quote :: proc(text: string, quote: string, sec_start := 0, sec_end := -1) -
 	return 0, 0, false
 }
 
-parse_vis_fences :: proc(text: string, allocator := context.allocator) -> [dynamic]Vis_Fence {
-	out := make([dynamic]Vis_Fence, 0, 4, allocator)
+parse_fences :: proc(text: string, kind: Fence_Kind, allocator := context.allocator) -> [dynamic]Agent_Fence {
+	out := make([dynamic]Agent_Fence, 0, 4, allocator)
 	lines := scan_lines(text, context.temp_allocator)
 	open := -1
 	for li, i in lines {
-		if li.kind != .Fence || !li.vis do continue
+		if li.kind != .Fence || li.fence != kind do continue
 		if open < 0 {
 			open = i
 			continue
 		}
 		o := lines[open]
 		body := text[min(o.end + 1, li.start):li.start]
-		append(&out, Vis_Fence{
+		append(&out, Agent_Fence{
+			kind         = kind,
 			start        = o.start,
 			end          = min(li.end + 1, len(text)),
 			closing_line = li.start,

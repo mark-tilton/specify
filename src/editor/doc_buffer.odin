@@ -22,7 +22,7 @@ Visual_Line :: struct {
 	style:         ui.Font_Style,
 	kind:          vault.Line_Kind,
 	level:         int,
-	vis:           bool,
+	fence:         vault.Fence_Kind,
 	first_in_hard: bool,
 	hard_start:    int, // byte offset of the hard line this visual line belongs to
 }
@@ -208,7 +208,7 @@ buffer_relayout :: proc(b: ^Doc_Buffer, r: ^ui.Renderer, pane_w: f32) {
 				style         = style,
 				kind          = li.kind,
 				level         = li.level,
-				vis           = li.vis,
+				fence         = li.fence,
 				first_in_hard = first,
 				hard_start    = li.start,
 			})
@@ -545,14 +545,25 @@ buffer_insert_text :: proc(b: ^Doc_Buffer, ins: string) {
 
 // Inserts text at an arbitrary offset as its own undo step, keeping the cursor on the same character.
 buffer_insert_at :: proc(b: ^Doc_Buffer, pos: int, ins: string) {
-	if len(ins) == 0 do return
+	buffer_replace_at(b, pos, pos, ins)
+}
+
+// Replaces [a, z) as its own undo step, keeping the cursor on the same text.
+buffer_replace_at :: proc(b: ^Doc_Buffer, a, z: int, ins: string) {
+	if a == z && len(ins) == 0 do return
 	group := b.group_open
 	b.group_open = false
 	snapshot(b)
 	b.group_open = group
-	at := clamp_to_rune_boundary(buffer_text(b), pos)
-	replace_range(b, at, at, ins)
-	if b.cursor >= at do b.cursor += len(ins)
+	text := buffer_text(b)
+	at := clamp_to_rune_boundary(text, a)
+	to := max(at, clamp_to_rune_boundary(text, z))
+	replace_range(b, at, to, ins)
+	if b.cursor >= to {
+		b.cursor += len(ins) - (to - at)
+	} else if b.cursor > at {
+		b.cursor = at
+	}
 }
 
 // Enter in Insert mode: new line that keeps the current list marker or indentation.
