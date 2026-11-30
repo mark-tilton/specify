@@ -49,13 +49,15 @@ is_git_repo :: proc(dir: string, stop_flag: ^bool) -> (is_git: bool, cancelled: 
 }
 
 @(private)
-create_work_worktree :: proc(repo_root: string, wa_name: string, short_id: string, stop_flag: ^bool, allocator := context.temp_allocator) -> (wt_path: string, branch_name: string, err_msg: string, cancelled: bool, ok: bool) {
+// Checks out the job's branch in a worktree of its own: a fresh branch from HEAD,
+// or the branch an earlier attempt left behind, so a retry continues that work.
+create_work_worktree :: proc(repo_root: string, wa_name: string, short_id: string, stop_flag: ^bool, allocator := context.temp_allocator) -> (wt_path: string, branch_name: string, err_msg: string, cancelled: bool, resumed: bool, ok: bool) {
 	wt_root := fmt.tprintf("%s/.worktrees", repo_root)
 	_ = os.make_directory_all(wt_root)
 
 	id_part := len(short_id) > 0 ? short_id : "work"
 	wt_path = fmt.aprintf("%s/%s", wt_root, wa_name, allocator = allocator)
-	branch_name = fmt.aprintf("specify/%s-%s", wa_name, id_part, allocator = allocator)
+	branch_name = fmt.aprintf("specify/%s", id_part, allocator = allocator)
 
 	// Best-effort removal if a stale worktree directory survived a crash
 	if os.exists(wt_path) {
@@ -65,22 +67,71 @@ create_work_worktree :: proc(repo_root: string, wa_name: string, short_id: strin
 			[]string{"git", "worktree", "remove", "--force", wt_path},
 			context.temp_allocator,
 		)
-		if rm_cancelled do return "", "", "", true, false
+		if rm_cancelled do return "", "", "", true, false, false
 	}
 
-	stdout_str, stderr_str, exit_code, add_cancelled, ran_ok := run_cmd_cancelable(
-		repo_root,
-		stop_flag,
-		[]string{"git", "worktree", "add", "-b", branch_name, wt_path, "HEAD"},
-		context.temp_allocator,
-	)
-	if add_cancelled do return "", "", "", true, false
+	_, _, ref_code, ref_cancelled, ref_ok := run_cmd_cancelable(repo_root, stop_flag,
+		[]string{"git", "rev-parse", "--verify", "--quiet", fmt.tprintf("refs/heads/%s", branch_name)}, context.temp_allocator)
+	if ref_cancelled do return "", "", "", true, false, false
+	resumed = ref_ok && ref_code == 0
+	args := resumed ? []string{"git", "worktree", "add", wt_path, branch_name} : []string{"git", "worktree", "add", "-b", branch_name, wt_path, "HEAD"}
+	stdout_str, stderr_str, exit_code, add_cancelled, ran_ok := run_cmd_cancelable(repo_root, stop_flag, args, context.temp_allocator)
+	if add_cancelled do return "", "", "", true, false, false
 	if !ran_ok || exit_code != 0 {
 		msg := strings.trim_space(stderr_str)
 		if len(msg) == 0 do msg = strings.trim_space(stdout_str)
-		return "", "", strings.clone(msg, allocator), false, false
+		return "", "", strings.clone(msg, allocator), false, false, false
 	}
-	return wt_path, branch_name, "", false, true
+	return wt_path, branch_name, "", false, resumed, true
+}
+
+// Merges the target repo's current HEAD into the worktree's branch, committing the
+// agent's pending work first. Conflicts are left in the worktree for the agent to resolve.
+integrate_target :: proc(wt_path, target_repo, commit_msg: string, stop_flag: ^bool, allocator := context.temp_allocator) -> (conflicted_files: string, cancelled: bool, ok: bool) {
+	if _, c, committed := commit_worktree(wt_path, commit_msg, stop_flag); c {
+		return "", true, false
+	} else if !committed {
+		return "", false, false
+	}
+	head_out, _, head_code, head_cancelled, head_ok := run_cmd_cancelable(target_repo, stop_flag, []string{"git", "rev-parse", "HEAD"}, context.temp_allocator)
+	if head_cancelled do return "", true, false
+	if !head_ok || head_code != 0 do return "", false, false
+	_, _, m_code, m_cancelled, m_ok := run_cmd_cancelable(wt_path, stop_flag,
+		[]string{"git", "merge", "--no-edit", strings.trim_space(head_out)}, context.temp_allocator)
+	if m_cancelled do return "", true, false
+	if m_ok && m_code == 0 do return "", false, true
+	u_out, _, u_code, _, u_ok := run_cmd_cancelable(wt_path, stop_flag, []string{"git", "diff", "--name-only", "--diff-filter=U"}, context.temp_allocator)
+	files := strings.trim_space(u_out)
+	if !u_ok || u_code != 0 || len(files) == 0 do return "", false, false
+	return strings.clone(files, allocator), false, true
+}
+
+// Whether conflict markers remain in the worktree's changes.
+has_conflict_markers :: proc(wt_path: string, stop_flag: ^bool) -> bool {
+	out, _, _, _, _ := run_cmd_cancelable(wt_path, stop_flag, []string{"git", "diff", "HEAD", "--check"}, context.temp_allocator)
+	return strings.contains(out, "conflict marker")
+}
+
+// Commits whatever the agent left uncommitted, concluding an in-progress merge.
+@(private)
+commit_worktree :: proc(wt_path, msg: string, stop_flag: ^bool) -> (err: string, cancelled: bool, ok: bool) {
+	status_out, status_err, status_code, status_cancelled, status_ok := run_cmd_cancelable(wt_path, stop_flag, []string{"git", "status", "--porcelain"}, context.temp_allocator)
+	if status_cancelled do return "", true, false
+	if !status_ok || status_code != 0 do return fmt.tprintf("worktree status failed: %s", strings.trim_space(status_err)), false, false
+	_, _, mh_code, _, _ := run_cmd_cancelable(wt_path, stop_flag, []string{"git", "rev-parse", "--verify", "--quiet", "MERGE_HEAD"}, context.temp_allocator)
+	merging := mh_code == 0
+	if len(strings.trim_space(status_out)) == 0 && !merging do return "", false, true
+	_, add_err, add_code, add_cancelled, add_ok := run_cmd_cancelable(wt_path, stop_flag, []string{"git", "add", "-A"}, context.temp_allocator)
+	if add_cancelled do return "", true, false
+	if !add_ok || add_code != 0 do return fmt.tprintf("worktree git add failed: %s", strings.trim_space(add_err)), false, false
+	c_out, c_err, c_code, c_cancelled, c_ok := run_cmd_cancelable(wt_path, stop_flag, []string{"git", "commit", "--no-edit", "-m", msg}, context.temp_allocator)
+	if c_cancelled do return "", true, false
+	if !c_ok || c_code != 0 {
+		m := strings.trim_space(c_err)
+		if len(m) == 0 do m = strings.trim_space(c_out)
+		return fmt.tprintf("worktree git commit failed: %s", m), false, false
+	}
+	return "", false, true
 }
 
 @(private)
@@ -142,161 +193,99 @@ has_conflicting_dirty_files :: proc(repo_root: string, branch_name: string, stop
 }
 
 @(private)
-land_work_worktree :: proc(pool: ^Pool, agent_name: string, stop_flag: ^bool, target_repo: string, is_specify_repo: bool, wt_path: string, branch_name: string, commit_msg: string) -> (landed: bool, preserve_branch: bool, cancelled: bool) {
-	// a) Commit any uncommitted edits in the worktree
-	status_out, status_err, status_code, status_cancelled, status_ok := run_cmd_cancelable(
-		wt_path,
-		stop_flag,
-		[]string{"git", "status", "--porcelain"},
-		context.temp_allocator,
-	)
-	if status_cancelled do return false, false, true
-	if !status_ok || status_code != 0 {
-		log_agent_error(agent_name, fmt.tprintf("worktree status failed (exit=%d): %s", status_code, strings.trim_space(status_err)))
-		return false, true, false
+Land_Result :: enum {
+	Landed,
+	Conflict,     // the branch doesn't merge cleanly into the target
+	Build_Failed, // it merged, but the build after it failed; the merge was rolled back
+	Failed,
+	Cancelled,
+}
+
+land_work_worktree :: proc(pool: ^Pool, agent_name: string, stop_flag: ^bool, target_repo: string, is_specify_repo: bool, wt_path: string, branch_name: string, commit_msg: string) -> (result: Land_Result, detail: string) {
+	if err, c, ok := commit_worktree(wt_path, commit_msg, stop_flag); c {
+		return .Cancelled, ""
+	} else if !ok {
+		log_agent_error(agent_name, err)
+		return .Failed, err
 	}
 
-	if len(strings.trim_space(status_out)) > 0 {
-		_, add_err, add_code, add_cancelled, add_ok := run_cmd_cancelable(
-			wt_path,
-			stop_flag,
-			[]string{"git", "add", "-A"},
-			context.temp_allocator,
-		)
-		if add_cancelled do return false, false, true
-		if !add_ok || add_code != 0 {
-			log_agent_error(agent_name, fmt.tprintf("worktree git add failed (exit=%d): %s", add_code, strings.trim_space(add_err)))
-			return false, true, false
-		}
-
-		c_out, c_err, c_code, c_cancelled, c_ok := run_cmd_cancelable(
-			wt_path,
-			stop_flag,
-			[]string{"git", "commit", "-m", commit_msg},
-			context.temp_allocator,
-		)
-		if c_cancelled do return false, false, true
-		if !c_ok || c_code != 0 {
-			msg := strings.trim_space(c_err)
-			if len(msg) == 0 do msg = strings.trim_space(c_out)
-			log_agent_error(agent_name, fmt.tprintf("worktree git commit failed (exit=%d): %s", c_code, msg))
-			return false, true, false
-		}
-	}
-
-	// b) Verify whether branch_name has commits ahead of target_repo's HEAD
-	rev_range := fmt.tprintf("HEAD..%s", branch_name)
-	cnt_out, cnt_err, cnt_code, cnt_cancelled, cnt_ok := run_cmd_cancelable(
-		target_repo,
-		stop_flag,
-		[]string{"git", "rev-list", "--count", rev_range},
-		context.temp_allocator,
-	)
-	if cnt_cancelled do return false, false, true
+	cnt_out, cnt_err, cnt_code, cnt_cancelled, cnt_ok := run_cmd_cancelable(target_repo, stop_flag,
+		[]string{"git", "rev-list", "--count", fmt.tprintf("HEAD..%s", branch_name)}, context.temp_allocator)
+	if cnt_cancelled do return .Cancelled, ""
 	if !cnt_ok || cnt_code != 0 {
-		log_agent_error(agent_name, fmt.tprintf("git rev-list failed for %s (exit=%d): %s", branch_name, cnt_code, strings.trim_space(cnt_err)))
-		return false, true, false
+		return .Failed, fmt.tprintf("git rev-list failed for %s: %s", branch_name, strings.trim_space(cnt_err))
 	}
 	ahead, parsed := strconv.parse_int(strings.trim_space(cnt_out))
-	if !parsed {
-		log_agent_error(agent_name, fmt.tprintf("failed to parse rev-list count '%s' for %s", strings.trim_space(cnt_out), branch_name))
-		return false, true, false
-	}
-	if ahead == 0 {
-		return true, false, false
-	}
+	if !parsed do return .Failed, fmt.tprintf("couldn't parse rev-list count '%s'", strings.trim_space(cnt_out))
+	if ahead == 0 do return .Landed, ""
 
-	// c) Serialize landing into target_repo (and hot-reloading when targeting Specify)
+	// Landings into one repo happen one at a time, and the merge/build/rollback
+	// sequence ignores cancellation so the repo is never left half-merged.
 	sync.mutex_lock(&pool.land_mu)
 	defer sync.mutex_unlock(&pool.land_mu)
-
-	if sync.atomic_load(stop_flag) do return false, false, true
-
-	// Use non-cancelable flag during the atomic merge/abort/build sequence so target_repo is never left half-merged
+	if sync.atomic_load(stop_flag) do return .Cancelled, ""
 	no_stop := false
-	pre_head_out, _, pre_head_code, _, pre_head_ok := run_cmd_cancelable(
-		target_repo,
-		&no_stop,
-		[]string{"git", "rev-parse", "HEAD"},
-		context.temp_allocator,
-	)
+
+	pre_head_out, _, pre_head_code, _, pre_head_ok := run_cmd_cancelable(target_repo, &no_stop, []string{"git", "rev-parse", "HEAD"}, context.temp_allocator)
 	pre_head := (pre_head_ok && pre_head_code == 0) ? strings.trim_space(pre_head_out) : ""
 
-	// d) Check for conflicting dirty tracked changes in target_repo before merging
 	if conflict_file, has_conflict, check_ok := has_conflicting_dirty_files(target_repo, branch_name, &no_stop); check_ok && has_conflict {
-		log_agent_error(agent_name, fmt.tprintf("cannot land %s: dirty tracked file '%s' in repo conflicts with branch (preserved)", branch_name, conflict_file))
-		return false, true, false
+		return .Failed, fmt.tprintf("uncommitted changes to `%s` in %s overlap this work", conflict_file, target_repo)
 	}
 
-	// Attempt fast-forward merge first, then fall back to normal merge
-	_, _, ff_code, _, ff_ok := run_cmd_cancelable(
-		target_repo,
-		&no_stop,
-		[]string{"git", "merge", "--ff-only", branch_name},
-		context.temp_allocator,
-	)
+	_, _, ff_code, _, ff_ok := run_cmd_cancelable(target_repo, &no_stop, []string{"git", "merge", "--ff-only", branch_name}, context.temp_allocator)
 	if !ff_ok || ff_code != 0 {
-		m_out, m_err, m_code, _, m_ok := run_cmd_cancelable(
-			target_repo,
-			&no_stop,
-			[]string{"git", "merge", "--no-edit", branch_name},
-			context.temp_allocator,
-		)
+		m_out, m_err, m_code, _, m_ok := run_cmd_cancelable(target_repo, &no_stop, []string{"git", "merge", "--no-edit", branch_name}, context.temp_allocator)
 		if !m_ok || m_code != 0 {
-			// e) Abort failed merge and preserve branch for inspection
-			_, _, _, _, _ = run_cmd_cancelable(
-				target_repo,
-				&no_stop,
-				[]string{"git", "merge", "--abort"},
-				context.temp_allocator,
-			)
+			_, _, _, _, _ = run_cmd_cancelable(target_repo, &no_stop, []string{"git", "merge", "--abort"}, context.temp_allocator)
 			msg := strings.trim_space(m_err)
 			if len(msg) == 0 do msg = strings.trim_space(m_out)
-			log_agent_error(agent_name, fmt.tprintf("merge conflict/failure for %s (branch preserved): %s", branch_name, msg))
-			return false, true, false
+			return .Conflict, msg
 		}
 	}
 
-	// f) Rebuild shaders/app for live hot-reload only when landing into Specify's own repo
 	if is_specify_repo {
-		build_sh := fmt.tprintf("%s/build.sh", target_repo)
-		if len(pre_head) > 0 {
-			s_out, _, s_code, _, s_ok := run_cmd_cancelable(
-				target_repo,
-				&no_stop,
-				[]string{"git", "diff", "--name-only", fmt.tprintf("%s..HEAD", pre_head), "--", "shaders/"},
-				context.temp_allocator,
-			)
-			if s_ok && s_code == 0 && len(strings.trim_space(s_out)) > 0 {
-				bs_out, bs_err, bs_code, _, bs_ok := run_cmd_cancelable(
-					target_repo,
-					&no_stop,
-					[]string{"bash", build_sh, "shaders"},
-					context.temp_allocator,
-				)
-				if !bs_ok || bs_code != 0 {
-					msg := strings.trim_space(bs_err)
-					if len(msg) == 0 do msg = strings.trim_space(bs_out)
-					log_agent_error(agent_name, fmt.tprintf("post-land shader build failed (exit=%d): %s", bs_code, msg))
-					return false, false, false
-				}
+		if build_err, built := build_specify(target_repo, pre_head, &no_stop); !built {
+			// Take the merge back out, keeping any uncommitted changes of the user's.
+			_, r_err, r_code, _, r_ok := run_cmd_cancelable(target_repo, &no_stop, []string{"git", "reset", "--keep", pre_head}, context.temp_allocator)
+			if !r_ok || r_code != 0 {
+				msg := fmt.tprintf("build failed after landing and the merge couldn't be rolled back (%s): %s", strings.trim_space(r_err), build_err)
+				log_agent_error(agent_name, msg)
+				return .Failed, msg
 			}
-		}
-
-		ba_out, ba_err, ba_code, _, ba_ok := run_cmd_cancelable(
-			target_repo,
-			&no_stop,
-			[]string{"bash", build_sh, "app"},
-			context.temp_allocator,
-		)
-		if !ba_ok || ba_code != 0 {
-			msg := strings.trim_space(ba_err)
-			if len(msg) == 0 do msg = strings.trim_space(ba_out)
-			log_agent_error(agent_name, fmt.tprintf("post-land app build failed (exit=%d): %s", ba_code, msg))
-			return false, false, false
+			return .Build_Failed, build_err
 		}
 	}
+	return .Landed, ""
+}
 
-	return true, false, false
+// Rebuilds shaders (when they changed since `pre_head`) and the app, which the host hot-reloads.
+@(private)
+build_specify :: proc(repo, pre_head: string, stop_flag: ^bool) -> (err: string, ok: bool) {
+	build_sh := fmt.tprintf("%s/build.sh", repo)
+	if len(pre_head) > 0 {
+		s_out, _, s_code, _, s_ok := run_cmd_cancelable(repo, stop_flag,
+			[]string{"git", "diff", "--name-only", fmt.tprintf("%s..HEAD", pre_head), "--", "shaders/"}, context.temp_allocator)
+		if s_ok && s_code == 0 && len(strings.trim_space(s_out)) > 0 {
+			out, errs, code, _, ran := run_cmd_cancelable(repo, stop_flag, []string{"bash", build_sh, "shaders"}, context.temp_allocator)
+			if !ran || code != 0 do return tail_text(len(errs) > 0 ? errs : out, 40), false
+		}
+	}
+	out, errs, code, _, ran := run_cmd_cancelable(repo, stop_flag, []string{"bash", build_sh, "app"}, context.temp_allocator)
+	if !ran || code != 0 do return tail_text(fmt.tprintf("%s\n%s", out, errs), 40), false
+	return "", true
+}
+
+@(private)
+tail_text :: proc(s: string, max_lines: int) -> string {
+	t := strings.trim_space(s)
+	n := 0
+	for i := len(t) - 1; i >= 0; i -= 1 {
+		if t[i] == '\n' {
+			n += 1
+			if n == max_lines do return t[i + 1:]
+		}
+	}
+	return t
 }
 

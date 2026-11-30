@@ -1299,7 +1299,7 @@ run_job :: proc(slot: ^Work_Slot, db: ^vault.DB, job: vault.Job) {
 	commit_pages(p, fmt.tprintf("%s: %s", title, job.section))
 
 	is_specify := job.target_repo == p.repo_root
-	wt, branch, wt_err, cancelled, wt_ok := create_work_worktree(job.target_repo, slot.name, fmt.tprintf("job%d", job.id), &slot.stop_flag)
+	wt, branch, wt_err, cancelled, resumed, wt_ok := create_work_worktree(job.target_repo, slot.name, fmt.tprintf("job%d", job.id), &slot.stop_flag)
 	if cancelled {
 		vault.finish_job(db, job.id, "queued", "")
 		return
@@ -1310,6 +1310,26 @@ run_job :: proc(slot: ^Work_Slot, db: ^vault.DB, job: vault.Job) {
 	}
 	preserve := false
 	defer cleanup_work_worktree(job.target_repo, wt, branch, !preserve)
+
+	// A retry continues the earlier attempt's branch, brought up to date first.
+	resume_note := ""
+	if resumed {
+		conflicts, ic, iok := integrate_target(wt, job.target_repo, fmt.tprintf("Job %d: earlier attempt", job.id), &slot.stop_flag)
+		if ic {
+			preserve = true
+			vault.finish_job(db, job.id, "queued", "")
+			return
+		}
+		if !iok {
+			preserve = true
+			fail_job(db, job, slot.name, fmt.tprintf("couldn't bring branch `%s` up to date", branch))
+			return
+		}
+		resume_note = "This worktree's branch holds an earlier attempt at this job, now merged with the latest code. Continue from it rather than starting over.\n\n"
+		if len(conflicts) > 0 {
+			resume_note = fmt.tprintf("%sThat merge left conflicts in:\n%s\nResolve them first, keeping the intent of both sides.\n\n", resume_note, conflicts)
+		}
+	}
 
 	report_path := fmt.tprintf("/tmp/specify_job_%d_%s.json", job.id, slot.name)
 	_ = os.remove(report_path)
@@ -1327,6 +1347,7 @@ run_job :: proc(slot: ^Work_Slot, db: ^vault.DB, job: vault.Job) {
 			"This is Specify itself: `./build.sh app` must succeed, and `odin test src/vault -collection:specify=src` and `odin test src/editor -collection:specify=src` must pass. " +
 			"Never change `src/shared/host_api.odin`; the running host hot-reloads the app library.\n\n")
 	}
+	strings.write_string(&sb, resume_note)
 	fmt.sbprintf(&sb, "## Page `%s` — section \"%s\"\n\n%s\n\n", page_ref(p, job.page), job.section, section_text)
 	if len(job.base_text) > 0 && job.base_text != section_text {
 		fmt.sbprintf(&sb, "## Version last implemented (what changed since)\n\n%s\n\n", job.base_text)
@@ -1381,16 +1402,39 @@ run_job :: proc(slot: ^Work_Slot, db: ^vault.DB, job: vault.Job) {
 	}
 
 	msg := fmt.tprintf("%s: %s\n\n%s\n\nSpec: %s § %s", title, len(job.section) > 0 ? job.section : "intro", summary, page_ref(p, job.page), job.section)
-	landed, keep_branch, land_cancelled := land_work_worktree(p, slot.name, &slot.stop_flag, job.target_repo, is_specify, wt, branch, msg)
-	preserve = keep_branch
-	if land_cancelled {
-		vault.finish_job(db, job.id, "queued", "")
-		return
+	// Other work may land first. When this branch no longer merges or builds on top of
+	// it, the agent integrates the new code in its worktree and the landing is retried.
+	for attempt := 0; ; attempt += 1 {
+		result, detail := land_work_worktree(p, slot.name, &slot.stop_flag, job.target_repo, is_specify, wt, branch, msg)
+		switch result {
+		case .Landed:
+		case .Cancelled:
+			preserve = true
+			vault.finish_job(db, job.id, "queued", "")
+			return
+		case .Failed:
+			preserve = true
+			fail_job(db, job, slot.name, fmt.tprintf("%s; branch `%s` kept", detail, branch))
+			return
+		case .Conflict, .Build_Failed:
+			preserve = true
+			if attempt == 2 {
+				fail_job(db, job, slot.name, fmt.tprintf("still couldn't land after integrating newer code twice; branch `%s` kept", branch))
+				return
+			}
+			if ok, why := integrate_and_fix(slot, db, job, wt, msg, result, detail); !ok {
+				if why == "cancelled" {
+					vault.finish_job(db, job.id, "queued", "")
+				} else {
+					fail_job(db, job, slot.name, fmt.tprintf("%s; branch `%s` kept", why, branch))
+				}
+				return
+			}
+			continue
+		}
+		break
 	}
-	if !landed {
-		fail_job(db, job, slot.name, keep_branch ? fmt.tprintf("couldn't land; branch `%s` kept in %s", branch, job.target_repo) : "landing or post-land build failed (see /tmp/specify_agent.log)")
-		return
-	}
+	preserve = false
 
 	vault.finish_job(db, job.id, "landed", summary)
 	vault.resolve_job_comments(db, job.id)
@@ -1469,6 +1513,45 @@ propose_request_statement_edit :: proc(slot: ^Work_Slot, db: ^vault.DB, job: vau
 	obj, ok := ask_structured(p, slot.name, &slot.stop_flag, db, .Edit_Request, strings.to_string(sb))
 	if !ok do return
 	_ = apply_request_statement_edit(db, p.root, job, cur_sec, slot.name, obj)
+}
+
+// Merges the target's latest code into the job's branch and has the work agent resolve
+// the conflicts or build failure in its worktree.
+@(private)
+integrate_and_fix :: proc(slot: ^Work_Slot, db: ^vault.DB, job: vault.Job, wt, msg: string, result: Land_Result, detail: string) -> (ok: bool, why: string) {
+	p := slot.pool
+	set_agent_busy(p, db, slot.name, .Work, "integrating", fmt.tprintf("integrating job %d with newer code", job.id), job.page, job.section)
+	conflicts, cancelled, iok := integrate_target(wt, job.target_repo, msg, &slot.stop_flag)
+	if cancelled do return false, "cancelled"
+	if !iok do return false, "couldn't merge the latest code into the branch"
+
+	sb := strings.builder_make(context.temp_allocator)
+	fmt.sbprintf(&sb, "You are %s, a Specify work agent. You finished a change in the git worktree `%s` (of `%s`), but other work landed in the repo first.\n\n", slot.name, wt, job.target_repo)
+	write_context_intro(&sb, p)
+	strings.write_string(&sb, "The latest code has been merged into your branch. ")
+	if len(conflicts) > 0 {
+		fmt.sbprintf(&sb, "The merge left conflicts in:\n%s\n\n", conflicts)
+	} else {
+		strings.write_string(&sb, "It merged cleanly.\n\n")
+	}
+	if result == .Build_Failed {
+		fmt.sbprintf(&sb, "Landing your work on top of the latest code broke the build:\n\n```\n%s\n```\n\n", detail)
+	}
+	strings.write_string(&sb,
+		"Make both changes work together: the code that landed is someone else's finished work, so keep its behaviour while keeping yours. " +
+		"Resolve every conflict, then build and run the tests the way the repo expects. Work only in this worktree and don't commit; Specify lands it when you finish.\n\n")
+	if job.target_repo == p.repo_root {
+		strings.write_string(&sb, "This is Specify itself: `./build.sh app` must succeed and the `odin test` suites under `src/` must pass.\n\n")
+	}
+	fmt.sbprintf(&sb, "## Your change\n\n%s\n", job.summary)
+
+	rb := pool_get_backend(p, .Work)
+	out, errs, code, run_cancelled, ran, provider, model, dur := run_agent_work(p, rb.backend, rb.model, wt, &slot.stop_flag, strings.to_string(sb))
+	record_invocation_usage(db, provider, model, slot.name, "work", out, dur, run_cancelled ? "cancelled" : (ran && code == 0 ? "ok" : "error"))
+	if run_cancelled do return false, "cancelled"
+	if !ran || code != 0 do return false, fmt.tprintf("agent exited with %d while integrating: %s", code, last_line(errs))
+	if has_conflict_markers(wt, &slot.stop_flag) do return false, "conflict markers remain after integrating"
+	return true, ""
 }
 
 @(private)
