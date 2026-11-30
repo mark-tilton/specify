@@ -7,6 +7,7 @@ import "core:math"
 import "core:mem/virtual"
 import "core:strconv"
 import "core:strings"
+import "core:sync"
 import "core:unicode/utf8"
 import sdl "vendor:sdl3"
 
@@ -61,10 +62,25 @@ Picker_Entry :: struct {
 }
 
 Vis_View :: struct {
-	fence:   vault.Agent_Fence,
-	source:  string,
-	status:  string, // ready | pending | failed | stale | none
-	card_h:  f32,
+	fence:    vault.Agent_Fence,
+	kind:     editor.Vis_Kind,
+	source:   string,
+	status:   string, // ready | pending | failed | stale | none
+	card_h:   f32,
+	media_w:  i32,
+	media_h:  i32,
+	replaced: bool, // true when rendered vis card replaces the spawning code block
+}
+
+Vis_Card_Hit :: struct {
+	rect:        [4]f32,
+	fence_start: int,
+}
+
+Video_Control_Hit :: struct {
+	btn_play:    [4]f32,
+	btn_restart: [4]f32,
+	player:      ^Video_Player,
 }
 
 // Comment anchored to a byte range in the current page (or to its section heading when the quote is gone).
@@ -116,6 +132,11 @@ App_State :: struct {
 	vis_text_version:         u64,
 	vis_db_version:           i64,
 	vis_width:                f32,
+	vis_mode:                 editor.Vim_Mode,
+	vis_edit_fence_start:     int,
+	videos:                   Video_Manager,
+	vis_card_hits:            [dynamic]Vis_Card_Hit,
+	video_controls:           [dynamic]Video_Control_Hit,
 
 	pending_key:              Pending_Key,
 	suppress_next_text_input: bool,
@@ -219,9 +240,12 @@ app_shutdown :: proc "c" (state: rawptr, host: ^shared.Host_API, for_reload: boo
 	save_page(app)
 	if for_reload do save_reload_snapshot(app, host)
 	agent.pool_stop(&app.pool)
+	video_manager_destroy(&app.videos)
 	editor.buffer_destroy(&app.buf)
 	delete(app.leap_targets)
 	delete(app.page_rows)
+	delete(app.vis_card_hits)
+	delete(app.video_controls)
 	virtual.arena_destroy(&app.cache_arena)
 	virtual.arena_destroy(&app.vis_arena)
 	ui.renderer_destroy(&app.renderer)
@@ -503,21 +527,84 @@ follow_cursor_comment :: proc(app: ^App_State, anchors: []Anchor) {
 }
 
 @(private)
+cursor_in_fence :: proc(cursor: int, f: vault.Agent_Fence) -> bool {
+	return cursor >= f.start && cursor < f.end
+}
+
+@(private)
+vis_is_done :: proc(v: Vis_View) -> bool {
+	return len(strings.trim_space(v.source)) > 0 && (v.status == "ready" || v.status == "stale" || v.status == "pending")
+}
+
+@(private)
+vis_media_dims :: proc(app: ^App_State, kind: editor.Vis_Kind, source: string) -> (w: i32, h: i32) {
+	if kind != .Screenshot && kind != .Video do return 0, 0
+	ms := editor.parse_media_spec(source)
+	if len(ms.path) == 0 do return ms.width, ms.height
+	if kind == .Screenshot {
+		if _, tw, th, found, ok := ui.renderer_has_cached_texture(&app.renderer, ms.path); found && ok {
+			return tw, th
+		}
+		if _, tw, th, ok := ui.renderer_load_image_file(&app.renderer, ms.path); ok {
+			return tw, th
+		}
+	} else {
+		if vp, ok := app.videos.players[ms.path]; ok && vp != nil {
+			sync.mutex_lock(&vp.mu)
+			w, h = vp.width, vp.height
+			sync.mutex_unlock(&vp.mu)
+			if w > 0 && h > 0 do return w, h
+		}
+	}
+	return ms.width, ms.height
+}
+
+@(private)
 refresh_vis :: proc(app: ^App_State, pane_w: f32) {
-	if app.vis_text_version == app.buf.version && app.vis_db_version == app.last_db_version && app.vis_width == pane_w do return
+	text := editor.buffer_text(&app.buf)
+	cur_edit_fence := -1
+	if app.buf.mode == .Insert {
+		for v in app.vis_views {
+			if cursor_in_fence(app.buf.cursor, v.fence) {
+				cur_edit_fence = v.fence.start
+				break
+			}
+		}
+	}
+	// Check if any media dimensions changed since last layout
+	dims_changed := false
+	for v in app.vis_views {
+		if v.kind == .Screenshot || v.kind == .Video {
+			mw, mh := vis_media_dims(app, v.kind, v.source)
+			if mw != v.media_w || mh != v.media_h {
+				dims_changed = true
+				break
+			}
+		}
+	}
+	if !dims_changed &&
+	   app.vis_text_version == app.buf.version &&
+	   app.vis_db_version == app.last_db_version &&
+	   app.vis_width == pane_w &&
+	   app.vis_mode == app.buf.mode &&
+	   app.vis_edit_fence_start == cur_edit_fence {
+		return
+	}
 	app.vis_text_version = app.buf.version
 	app.vis_db_version = app.last_db_version
 	app.vis_width = pane_w
+	app.vis_mode = app.buf.mode
 	virtual.arena_free_all(&app.vis_arena)
 	a := virtual.arena_allocator(&app.vis_arena)
 
-	text := editor.buffer_text(&app.buf)
 	fences := vault.parse_fences(text, .Vis, a)
 	secs := vault.parse_sections(text, context.temp_allocator)
 	app.vis_views = make([dynamic]Vis_View, 0, len(fences), a)
 	clear(&app.buf.gaps)
 	m_small := app.renderer.atlas.metrics[.Small]
+	m_reg := app.renderer.atlas.metrics[.Regular]
 	card_w := vis_card_width(pane_w)
+	app.vis_edit_fence_start = -1
 	for f in fences {
 		v := Vis_View{fence = f, status = "none"}
 		sec_text := ""
@@ -530,9 +617,22 @@ refresh_vis :: proc(app: ^App_State, pane_w: f32) {
 		if len(v.source) == 0 {
 			if prev, ok := vault.get_latest_vis_for_prompt(app.db, app.buf.slug, f.prompt, a); ok do v.source = prev.source
 		}
-		v.card_h, _, _ = editor.vis_card_layout(v.source, card_w, m_small)
+		v.kind = editor.detect_vis_kind(v.source)
+		v.media_w, v.media_h = vis_media_dims(app, v.kind, v.source)
+		v.card_h, _, _ = editor.vis_card_layout(v.source, card_w, m_small, v.media_w, v.media_h)
+
+		editing_this := app.buf.mode == .Insert && cursor_in_fence(app.buf.cursor, f)
+		if editing_this do app.vis_edit_fence_start = f.start
+		v.replaced = vis_is_done(v) && !editing_this
 		append(&app.vis_views, v)
-		append(&app.buf.gaps, editor.Gap{line_start = f.closing_line, height = v.card_h + 12.0})
+
+		if v.replaced {
+			hard_count := strings.count(text[f.start:min(f.closing_line, len(text))], "\n") + 1
+			est_fence_h := f32(hard_count) * m_reg.line_height
+			append(&app.buf.gaps, editor.Gap{line_start = f.closing_line, height = max(v.card_h + 10.0 - est_fence_h, 6.0)})
+		} else if !editing_this {
+			append(&app.buf.gaps, editor.Gap{line_start = f.closing_line, height = v.card_h + 12.0})
+		}
 	}
 	app.buf.layout_width = -1
 }
@@ -839,6 +939,22 @@ app_event :: proc "c" (state: rawptr, host: ^shared.Host_API, event: ^sdl.Event)
 			return
 		}
 		app.focus = .Editor
+		for vc in app.video_controls {
+			if point_in_rect(mx, my, vc.btn_play) {
+				video_player_toggle_play(vc.player)
+				return
+			}
+			if point_in_rect(mx, my, vc.btn_restart) {
+				video_player_restart(vc.player)
+				return
+			}
+		}
+		for hit in app.vis_card_hits {
+			if point_in_rect(mx, my, hit.rect) {
+				editor.buffer_jump_to(&app.buf, hit.fence_start)
+				return
+			}
+		}
 		px, py, _, _ := editor_pane_bounds(app, host)
 		editor.buffer_click_at(&app.buf, &app.renderer, mx - px, my - py)
 
@@ -1522,6 +1638,9 @@ app_step :: proc "c" (state: rawptr, host: ^shared.Host_API) {
 	app := cast(^App_State)state
 
 	sync_external_changes(app, host)
+	vid_updated, vid_playing := video_manager_pump(&app.videos, &app.renderer)
+	host.wait_timeout_ms = vid_playing ? 16 : 100
+	if vid_updated do host.needs_redraw = true
 	if !host.needs_redraw do return
 
 	r := &app.renderer
@@ -1639,8 +1758,16 @@ render_page :: proc(app: ^App_State, r: ^ui.Renderer, px, py, pw, ph: f32, secs:
 		m := r.atlas.metrics[vl.style]
 		is_cur := vi == cur_vis
 
+		in_replaced_vis := false
+		for v in app.vis_views {
+			if v.replaced && vl.hard_start >= v.fence.start && vl.hard_start < v.fence.end {
+				in_replaced_vis = true
+				break
+			}
+		}
+
 		in_cur_sec := has_cur_sec && vl.hard_start >= cur_sec.start && vl.hard_start < max(cur_sec.end, cur_sec.start + 1)
-		if is_cur {
+		if is_cur && !in_replaced_vis {
 			ui.draw_rect(r, px, sy, pw, vl.h, ui.with_alpha(ui.COL_SUMI4, 0.5))
 		}
 		if in_cur_sec && app.panel_open {
@@ -1650,11 +1777,16 @@ render_page :: proc(app: ^App_State, r: ^ui.Renderer, px, py, pw, ph: f32, secs:
 		if vl.first_in_hard {
 			num := fmt.tprintf("%d", hard_no)
 			nw := ui.measure_text(r, num, .Small)
-			ui.draw_text(r, px + ui.GUTTER_SIGN_W + ui.GUTTER_NUM_W - nw, sy + (vl.h - m_small.line_height) * 0.5, num, is_cur ? ui.COL_CARP_YELLOW : ui.COL_SUMI6, .Small)
+			num_col := is_cur ? ui.COL_CARP_YELLOW : ui.COL_SUMI6
+			ui.draw_text(r, px + ui.GUTTER_SIGN_W + ui.GUTTER_NUM_W - nw, sy + (vl.h - m_small.line_height) * 0.5, num, num_col, .Small)
 			if col, ok := working[vl.hard_start]; ok {
 				ui.draw_text(r, px + 4, sy, "●", col, .Bold)
 			}
 		}
+
+		// When a visualization replaces its spawning code block, keep its line numbers reserved in the gutter
+		// and skip drawing the raw fence text and text caret.
+		if in_replaced_vis do continue
 
 		// Comment signs and underlines.
 		sign_drawn := false
@@ -1726,34 +1858,75 @@ render_vis_cards :: proc(app: ^App_State, r: ^ui.Renderer, px, py, pw, ph: f32) 
 	b := &app.buf
 	m_small := r.atlas.metrics[.Small]
 	card_w := vis_card_width(pw)
+	clear(&app.vis_card_hits)
+	clear(&app.video_controls)
 	for v in app.vis_views {
-		// The card sits below the last visual line of the closing fence.
+		editing_this := b.mode == .Insert && cursor_in_fence(b.cursor, v.fence)
+		if editing_this do continue
+
 		y := f32(-1)
-		for vl in b.lines {
-			if vl.hard_start == v.fence.closing_line do y = vl.y + vl.h
+		if v.replaced {
+			// Replaced visualization sits directly where the opening fence line begins.
+			for vl in b.lines {
+				if vl.hard_start == v.fence.start {
+					y = vl.y
+					break
+				}
+			}
+		} else {
+			// Pending/failed visualization card sits below the closing fence line.
+			for vl in b.lines {
+				if vl.hard_start == v.fence.closing_line do y = vl.y + vl.h
+			}
 		}
 		if y < 0 do continue
-		cy := py + y - b.scroll_y + 6
+		cy := py + y - b.scroll_y + (v.replaced ? f32(2) : f32(6))
 		if cy > py + ph || cy + v.card_h < py do continue
 		cx := px + ui.GUTTER_TOTAL_W
-		ui.draw_box(r, cx, cy, card_w, v.card_h, ui.COL_SUMI1, ui.COL_SUMI5, 1)
-		ui.draw_rect(r, cx, cy, 3, v.card_h, ui.COL_WAVE_AQUA)
+
+		cur_on_vis := app.focus == .Editor && cursor_in_fence(b.cursor, v.fence)
+		border_col := cur_on_vis ? ui.COL_CRYSTAL_BLUE : ui.COL_SUMI5
+		accent_col := cur_on_vis ? ui.COL_CRYSTAL_BLUE : ui.COL_WAVE_AQUA
+		ui.draw_box(r, cx, cy, card_w, v.card_h, ui.COL_SUMI1, border_col, cur_on_vis ? 1.5 : 1.0)
+		ui.draw_rect(r, cx, cy, 3, v.card_h, accent_col)
+		if v.replaced {
+			append(&app.vis_card_hits, Vis_Card_Hit{rect = {cx, cy, card_w, v.card_h}, fence_start = v.fence.start})
+		}
+
 		status := ""
 		switch v.status {
 		case "pending": status = "drawing…"
 		case "stale":   status = "code changed — redrawing soon"
 		case "failed":  status = "couldn't draw"
 		case "none":    status = agent.pool_count(&app.pool) > 0 ? "queued" : "waiting for an agent"
+		case "ready":
+			if cur_on_vis && v.replaced do status = "i to edit"
 		}
-		ui.draw_text(r, cx + 10, cy + 5, "vis", ui.COL_WAVE_AQUA, .Small)
+		header_lbl := len(strings.trim_space(v.source)) > 0 ? fmt.tprintf("vis · %s", editor.vis_kind_label(v.kind)) : "vis"
+		ui.draw_text(r, cx + 10, cy + 5, header_lbl, accent_col, .Small)
 		if len(status) > 0 {
 			sw := ui.measure_text(r, status, .Small)
-			ui.draw_text(r, cx + card_w - sw - 10, cy + 5, status, ui.COL_FUJI_GRAY, .Small)
+			ui.draw_text(r, cx + card_w - sw - 10, cy + 5, status, cur_on_vis ? ui.COL_CRYSTAL_BLUE : ui.COL_FUJI_GRAY, .Small)
 		}
-		_, canvas_w, canvas_h := editor.vis_card_layout(v.source, card_w, m_small)
+
+		_, canvas_w, canvas_h := editor.vis_card_layout(v.source, card_w, m_small, v.media_w, v.media_h)
 		top := cy + m_small.line_height + 10
 		if len(strings.trim_space(v.source)) > 0 {
-			render_flowchart_canvas(r, cx + 10, top, canvas_w, canvas_h, v.source, m_small)
+			switch v.kind {
+			case .Flowchart:
+				render_flowchart_canvas(r, cx + 10, top, canvas_w, canvas_h, v.source, m_small)
+			case .Sequence:
+				render_sequence_canvas(r, cx + 10, top, canvas_w, canvas_h, v.source, m_small)
+			case .Mockup:
+				render_mockup_canvas(r, cx + 10, top, canvas_w, canvas_h, v.source, m_small)
+			case .Screenshot:
+				render_screenshot_canvas(r, cx + 10, top, canvas_w, canvas_h, v.source, m_small)
+			case .Video:
+				btn_play, btn_restart, vp := render_video_canvas(app, r, cx + 10, top, canvas_w, canvas_h, v.source, m_small)
+				if vp != nil {
+					append(&app.video_controls, Video_Control_Hit{btn_play = btn_play, btn_restart = btn_restart, player = vp})
+				}
+			}
 		}
 	}
 }

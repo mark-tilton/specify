@@ -417,6 +417,67 @@ renderer_get_or_upload_texture :: proc(r: ^Renderer, key: string, encoded_bytes:
 	return gpu_tex, i32(iw), i32(ih), true
 }
 
+renderer_load_image_file :: proc(r: ^Renderer, path: string) -> (tex: ^sdl.GPUTexture, w: i32, h: i32, ok: bool) {
+	if r == nil || len(path) == 0 do return nil, 0, 0, false
+	if ct, cw, ch, found, cok := renderer_has_cached_texture(r, path); found {
+		return ct, cw, ch, cok
+	}
+	data, err := os.read_entire_file(path, context.temp_allocator)
+	if err != nil || len(data) == 0 {
+		return nil, 0, 0, false
+	}
+	return renderer_get_or_upload_texture(r, path, data)
+}
+
+// Creates or updates an RGBA8 texture in tex_cache for streaming video frames.
+renderer_upload_rgba_texture :: proc(r: ^Renderer, key: string, w, h: i32, rgba: []u8) -> (tex: ^sdl.GPUTexture, ok: bool) {
+	if r == nil || r.gpu == nil || len(key) == 0 || w <= 0 || h <= 0 do return nil, false
+	byte_count := int(w) * int(h) * 4
+	if len(rgba) < byte_count do return nil, false
+
+	gpu_tex: ^sdl.GPUTexture
+	if entry, exists := r.tex_cache[key]; exists {
+		if entry.tex != nil && entry.width == w && entry.height == h && !entry.failed {
+			gpu_tex = entry.tex
+		} else {
+			if entry.tex != nil do sdl.ReleaseGPUTexture(r.gpu, entry.tex)
+		}
+	}
+
+	if gpu_tex == nil {
+		tex_info := sdl.GPUTextureCreateInfo{
+			type                 = .D2,
+			format               = .R8G8B8A8_UNORM,
+			usage                = {.SAMPLER},
+			width                = u32(w),
+			height               = u32(h),
+			layer_count_or_depth = 1,
+			num_levels           = 1,
+			sample_count         = ._1,
+		}
+		gpu_tex = sdl.CreateGPUTexture(r.gpu, tex_info)
+		if gpu_tex == nil {
+			fmt.eprintf("[ui] CreateGPUTexture(RGBA8 stream) failed: %s\n", sdl.GetError())
+			return nil, false
+		}
+		if _, exists := r.tex_cache[key]; exists {
+			r.tex_cache[key] = Cached_Texture{tex = gpu_tex, width = w, height = h, failed = false}
+		} else {
+			r.tex_cache[strings.clone(key)] = Cached_Texture{tex = gpu_tex, width = w, height = h, failed = false}
+		}
+	}
+
+	owned_pixels := make([]u8, byte_count)
+	mem.copy(raw_data(owned_pixels), raw_data(rgba), byte_count)
+	append(&r.pending_uploads, Pending_Tex_Upload{
+		tex    = gpu_tex,
+		width  = u32(w),
+		height = u32(h),
+		pixels = owned_pixels,
+	})
+	return gpu_tex, true
+}
+
 draw_image :: proc(r: ^Renderer, tex: ^sdl.GPUTexture, x, y, w, h: f32, tint: Color = {1, 1, 1, 1}, uv: [4]f32 = {0, 0, 1, 1}) {
 	if tex == nil || w <= 0 || h <= 0 || tint.a <= 0 do return
 	idx := u32(len(r.images))

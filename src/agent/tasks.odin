@@ -90,8 +90,16 @@ SCHEMA_JSON := [Schema]string{
 }`,
 	.Vis = `{
   "type": "object", "additionalProperties": false,
-  "required": ["source"],
-  "properties": { "source": { "type": "string" } }
+  "required": ["kind", "source", "capture_cmd", "capture_workdir", "artifact_url", "artifact_path", "caption"],
+  "properties": {
+    "kind": { "type": "string", "enum": ["flowchart", "sequence", "mockup", "screenshot", "video"] },
+    "source": { "type": "string" },
+    "capture_cmd": { "type": "string" },
+    "capture_workdir": { "type": "string" },
+    "artifact_url": { "type": "string" },
+    "artifact_path": { "type": "string" },
+    "caption": { "type": "string" }
+  }
 }`,
 }
 
@@ -756,17 +764,168 @@ draw_next_vis :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
 }
 
 @(private)
+vis_media_ext :: proc(kind, url, path: string) -> string {
+	candidates := [?]string{path, url}
+	for c in candidates {
+		s := strings.trim_space(c)
+		if q := strings.index_byte(s, '?'); q >= 0 do s = s[:q]
+		if h := strings.index_byte(s, '#'); h >= 0 do s = s[:h]
+		dot := strings.last_index_byte(s, '.')
+		if dot < 0 || dot >= len(s) - 1 do continue
+		ext := strings.to_lower(s[dot:], context.temp_allocator)
+		if kind == "screenshot" {
+			switch ext {
+			case ".png", ".jpg", ".jpeg", ".bmp", ".gif", ".tga":
+				return ext
+			}
+		} else if kind == "video" {
+			switch ext {
+			case ".mp4", ".webm", ".mkv", ".mov", ".gif", ".avi":
+				return ext
+			}
+		}
+	}
+	return kind == "video" ? ".mp4" : ".png"
+}
+
+@(private)
+file_nonempty :: proc(path: string) -> bool {
+	if len(path) == 0 do return false
+	fi, err := os.stat(path, context.temp_allocator)
+	if err != nil do return false
+	return fi.size > 0
+}
+
+@(private)
+copy_media_file :: proc(src, dst: string) -> bool {
+	data, err := os.read_entire_file(src, context.temp_allocator)
+	if err != nil || len(data) == 0 do return false
+	return os.write_entire_file(dst, data) == nil
+}
+
+@(private)
+materialize_vis_media :: proc(slot: ^Agent_Slot, p: ^Pool, key, kind, capture_cmd, capture_workdir, artifact_url, artifact_path: string) -> (out_path: string, ok: bool) {
+	media_dir := fmt.tprintf("%s/vis_media", p.root)
+	_ = os.make_directory_all(media_dir)
+	ext := vis_media_ext(kind, artifact_url, artifact_path)
+	target := fmt.tprintf("%s/%s%s", media_dir, key, ext)
+	_ = os.remove(target)
+
+	if len(capture_cmd) > 0 {
+		workdir := p.repo_root
+		if len(capture_workdir) > 0 && os.exists(capture_workdir) {
+			workdir = capture_workdir
+		} else if len(workdir) == 0 {
+			workdir = p.root
+		}
+		_, stderr_s, code, cancelled, ran := run_cmd_cancelable(
+			workdir,
+			&slot.stop_flag,
+			[]string{"sh", "-c", `export SPECIFY_VIS_OUT="$1"; shift; sh -c "$1"`, "_", target, capture_cmd},
+			context.temp_allocator,
+		)
+		if cancelled do return "", false
+		if !ran || code != 0 {
+			log_agent_error(slot.name, fmt.tprintf("vis %s capture_cmd failed (exit=%d): %s", kind, code, strings.trim_space(stderr_s)))
+		}
+		if file_nonempty(target) do return target, true
+		if len(artifact_path) > 0 && file_nonempty(artifact_path) && copy_media_file(artifact_path, target) {
+			return target, true
+		}
+	}
+
+	if len(artifact_url) > 0 && (strings.has_prefix(artifact_url, "http://") || strings.has_prefix(artifact_url, "https://")) {
+		_, stderr_s, code, cancelled, ran := run_cmd_cancelable(
+			p.root,
+			&slot.stop_flag,
+			[]string{"curl", "-fsSL", "--max-time", "30", "-o", target, artifact_url},
+			context.temp_allocator,
+		)
+		if cancelled do return "", false
+		if ran && code == 0 && file_nonempty(target) {
+			return target, true
+		}
+		log_agent_error(slot.name, fmt.tprintf("vis %s download failed (exit=%d): %s", kind, code, strings.trim_space(stderr_s)))
+	}
+
+	if len(artifact_path) > 0 && file_nonempty(artifact_path) {
+		if copy_media_file(artifact_path, target) {
+			return target, true
+		}
+	}
+
+	return "", false
+}
+
+@(private)
+normalize_vis_source :: proc(kind, raw_source: string) -> string {
+	src := strings.trim_space(raw_source)
+	if len(src) == 0 do return ""
+	low := strings.to_lower(src, context.temp_allocator)
+	switch kind {
+	case "sequence":
+		if !strings.has_prefix(low, "sequence") && !strings.has_prefix(low, "participant ") && !strings.has_prefix(low, "actor ") {
+			return fmt.tprintf("sequence\n%s", src)
+		}
+	case "mockup":
+		if !strings.has_prefix(low, "mockup") {
+			return fmt.tprintf("mockup 480x280\n%s", src)
+		}
+	}
+	return src
+}
+
+@(private)
+format_media_vis_source :: proc(kind, path, url, caption: string) -> string {
+	sb := strings.builder_make(context.temp_allocator)
+	fmt.sbprintf(&sb, "%s\npath: %s\n", kind, path)
+	if len(url) > 0 {
+		fmt.sbprintf(&sb, "url: %s\n", url)
+	}
+	if len(caption) > 0 {
+		clean_cap, _ := strings.replace_all(caption, "\n", " ", context.temp_allocator)
+		fmt.sbprintf(&sb, "caption: %s\n", strings.trim_space(clean_cap))
+	}
+	return strings.to_string(sb)
+}
+
+@(private)
 draw_vis :: proc(slot: ^Agent_Slot, db: ^vault.DB, pg: vault.Page_File, sec_key, sec_text, prompt, key: string) {
 	p := slot.pool
 	set_busy(slot, db, .Review, "drawing", fmt.tprintf("drawing for %s", pg.title), pg.slug, sec_key)
 	sb := strings.builder_make(context.temp_allocator)
-	fmt.sbprintf(&sb, "You are %s. The user asked for a diagram in one of their spec pages.\n\n", slot.name)
+	fmt.sbprintf(&sb, "You are %s. The user asked for a visualization in one of their spec pages.\n\n", slot.name)
 	write_context_intro(&sb, p)
 	strings.write_string(&sb,
-		"Draw it in this flowchart language, one edge chain per line:\n" +
-		"    Capture -> Triage -> Fix\n    Triage ->|gap| Ask\n    Lonely node\n" +
-		"Keep it to at most 24 nodes with labels of at most 24 characters. " +
-		"When the diagram shows how something works, read the code so it matches reality.\n\n")
+		"Choose the best visualization `kind` for the request: `flowchart`, `sequence`, `mockup`, `screenshot`, or `video`.\n" +
+		"When the visualization shows how something works, read the code so it matches reality.\n\n" +
+		"Formats:\n" +
+		"1. `flowchart` — put edge chains in `source`, one per line (<= 24 nodes, <= 24 char labels):\n" +
+		"    Capture -> Triage -> Fix\n    Triage ->|gap| Ask\n\n" +
+		"2. `sequence` — put a sequence diagram in `source` starting with `sequence` (<= 10 participants, <= 48 events):\n" +
+		"    sequence\n    participant User\n    participant Editor\n    User -> Editor: Save spec\n    Editor -->> User: Highlight signs\n    Note over Editor: Async review\n\n" +
+		"3. `mockup` — put native UI shapes in `source` starting with `mockup WxH` (e.g. `mockup 480x280`).\n" +
+		"   Supported shapes (coordinates in virtual pixels):\n" +
+		"    window x,y w,h \"Title\"\n" +
+		"    panel x,y w,h \"Header\" [tone]\n" +
+		"    rect x,y w,h \"Label\" [tone] [fill=#RRGGBB] [border=#RRGGBB]\n" +
+		"    button x,y w,h \"Label\" [primary|accent|success|warning|danger|muted]\n" +
+		"    input x,y w,h \"Placeholder\"\n" +
+		"    badge x,y w,h \"Label\" [tone]\n" +
+		"    heading x,y \"Text\" [tone]  |  text x,y \"Text\" [tone]\n" +
+		"    divider x,y w  |  line x1,y1 x2,y2  |  circle x,y r [tone]\n" +
+		"    progress x,y w,h 70 [tone]  |  checkbox x,y \"Label\" [checked]\n\n" +
+		"4. `screenshot` — capture a PNG/JPG image via headless execution or web artifact download:\n" +
+		"   - Set `capture_cmd` to a shell command that runs headlessly and writes the image to `$SPECIFY_VIS_OUT` (set `capture_workdir` to the repo path if needed), OR\n" +
+		"   - Set `artifact_url` to an http(s) URL of an image artifact to download, OR\n" +
+		"   - Set `artifact_path` to an existing local image file path.\n" +
+		"   Put a short description in `caption` and leave `source` empty.\n\n" +
+		"5. `video` — capture an MP4/WebM/GIF video via headless execution or web artifact download:\n" +
+		"   - Set `capture_cmd` to a shell command that records/generates the video to `$SPECIFY_VIS_OUT` (set `capture_workdir` if needed), OR\n" +
+		"   - Set `artifact_url` to an http(s) URL of a video artifact to download, OR\n" +
+		"   - Set `artifact_path` to an existing local video file path.\n" +
+		"   Put a short description in `caption` and leave `source` empty.\n\n" +
+		"Leave unused string fields as \"\".\n\n")
 	fmt.sbprintf(&sb, "## Page `%s` — section \"%s\"\n\n%s\n\n## Request\n\n%s\n", page_ref(p, pg.slug), sec_key, sec_text, prompt)
 
 	obj, ok := ask(slot, db, .Vis, strings.to_string(sb))
@@ -774,7 +933,31 @@ draw_vis :: proc(slot: ^Agent_Slot, db: ^vault.DB, pg: vault.Page_File, sec_key,
 		vault.put_vis(db, key, pg.slug, prompt, "", "failed")
 		return
 	}
-	vault.put_vis(db, key, pg.slug, prompt, json_str(obj, "source"), "ready")
+
+	kind := strings.to_lower(json_str(obj, "kind"), context.temp_allocator)
+	if len(kind) == 0 do kind = "flowchart"
+	caption := json_str(obj, "caption")
+
+	if kind == "screenshot" || kind == "video" {
+		capture_cmd := json_str(obj, "capture_cmd")
+		capture_workdir := json_str(obj, "capture_workdir")
+		artifact_url := json_str(obj, "artifact_url")
+		artifact_path := json_str(obj, "artifact_path")
+		media_path, mok := materialize_vis_media(slot, p, key, kind, capture_cmd, capture_workdir, artifact_url, artifact_path)
+		if !mok {
+			vault.put_vis(db, key, pg.slug, prompt, "", "failed")
+			return
+		}
+		vault.put_vis(db, key, pg.slug, prompt, format_media_vis_source(kind, media_path, artifact_url, caption), "ready")
+		return
+	}
+
+	src := normalize_vis_source(kind, json_str(obj, "source"))
+	if len(src) == 0 {
+		vault.put_vis(db, key, pg.slug, prompt, "", "failed")
+		return
+	}
+	vault.put_vis(db, key, pg.slug, prompt, src, "ready")
 }
 
 // --- work ---

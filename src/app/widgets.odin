@@ -2,7 +2,9 @@ package specify_app
 
 import "core:fmt"
 import "core:math"
+import "core:strconv"
 import "core:strings"
+import "core:sync"
 import "core:unicode/utf8"
 
 import agent "specify:agent"
@@ -196,6 +198,464 @@ render_flowchart_canvas :: proc(r: ^ui.Renderer, x, y, w, h: f32, source: string
 		ty := ny + (n.h - m_small.line_height) * 0.5
 		ui.draw_text(r, math.floor(tx), math.floor(ty), lbl, ui.COL_FUJI_WHITE, .Small)
 	}
+}
+
+@(private)
+draw_dashed_h :: proc(r: ^ui.Renderer, x0, x1, y: f32, col: ui.Color) {
+	lo := min(x0, x1)
+	hi := max(x0, x1)
+	dash :: f32(6.0)
+	gap :: f32(4.0)
+	cx := lo
+	for cx < hi {
+		seg := min(dash, hi - cx)
+		ui.draw_rect(r, math.floor(cx), math.floor(y), seg, 1.5, col)
+		cx += dash + gap
+	}
+}
+
+@(private)
+draw_dashed_v :: proc(r: ^ui.Renderer, x, y0, y1: f32, col: ui.Color) {
+	lo := min(y0, y1)
+	hi := max(y0, y1)
+	dash :: f32(5.0)
+	gap :: f32(4.0)
+	cy := lo
+	for cy < hi {
+		seg := min(dash, hi - cy)
+		ui.draw_rect(r, math.floor(x), math.floor(cy), 1.5, seg, col)
+		cy += dash + gap
+	}
+}
+
+@(private)
+truncate_small_label :: proc(lbl: string, max_w: f32, m_small: ui.Font_Metrics) -> string {
+	max_chars := max(int(math.floor(max_w / max(m_small.cell_w, 1.0))), 3)
+	if len(lbl) > max_chars && max_chars > 3 {
+		return fmt.tprintf("%s..", lbl[:max_chars - 2])
+	}
+	return lbl
+}
+
+@(private)
+render_sequence_canvas :: proc(r: ^ui.Renderer, x, y, w, h: f32, source: string, m_small: ui.Font_Metrics) {
+	ui.draw_box(r, x, y, w, h, ui.COL_SUMI0, ui.COL_SUMI4, 1.0)
+	ui.push_clip(r, x + 1, y + 1, max(w - 2, 0), max(h - 2, 0))
+	defer ui.pop_clip(r)
+
+	seq := editor.layout_sequence(source, w, m_small, context.temp_allocator)
+	if len(seq.participants) == 0 {
+		ui.draw_text(r, x + 10, y + 6, "(empty sequence diagram)", ui.COL_FUJI_GRAY, .Small)
+		return
+	}
+
+	palette := [?]ui.Color{
+		ui.COL_CRYSTAL_BLUE,
+		ui.COL_WAVE_AQUA,
+		ui.COL_SPRING_GREEN,
+		ui.COL_ONI_VIOLET,
+		ui.COL_CARP_YELLOW,
+		ui.COL_SURIMI_ORANGE,
+	}
+
+	// Draw vertical lifelines behind everything
+	for p in seq.participants {
+		draw_dashed_v(r, x + p.center_x, y + seq.lifeline_top, y + seq.lifeline_bottom, ui.COL_SUMI5)
+	}
+
+	// Draw events
+	for ev in seq.events {
+		switch ev.kind {
+		case .Message, .Dashed_Message:
+			if ev.from < 0 || ev.to < 0 || ev.from >= len(seq.participants) || ev.to >= len(seq.participants) do continue
+			fx := x + seq.participants[ev.from].center_x
+			tx := x + seq.participants[ev.to].center_x
+			arrow_y := y + ev.y + m_small.line_height + 4.0
+			line_col := ev.kind == .Dashed_Message ? ui.COL_FUJI_GRAY : ui.COL_WAVE_AQUA
+			if ev.kind == .Dashed_Message {
+				draw_dashed_h(r, fx, tx, arrow_y, line_col)
+			} else {
+				lo := min(fx, tx)
+				hi := max(fx, tx)
+				ui.draw_rect(r, math.floor(lo), math.floor(arrow_y), max(hi - lo, 1.0), 1.5, line_col)
+			}
+			if tx >= fx {
+				draw_arrow_right(r, tx - 1.0, math.floor(arrow_y), line_col)
+			} else {
+				draw_arrow_left(r, tx + 1.0, math.floor(arrow_y), line_col)
+			}
+			if len(ev.label) > 0 {
+				span_w := max(math.abs(tx - fx) - 10.0, 60.0)
+				lbl := truncate_small_label(ev.label, span_w, m_small)
+				lw := ui.measure_text(r, lbl, .Small)
+				lx := clamp(math.floor((fx + tx) * 0.5 - lw * 0.5), x + 4.0, x + w - lw - 6.0)
+				ly := math.floor(y + ev.y)
+				ui.draw_rect(r, lx - 3.0, ly - 1.0, lw + 6.0, m_small.line_height + 1.0, ui.with_alpha(ui.COL_SUMI0, 0.92))
+				ui.draw_text(r, lx, ly, lbl, ev.kind == .Dashed_Message ? ui.COL_OLD_WHITE : ui.COL_CARP_YELLOW, .Small)
+			}
+
+		case .Self_Message:
+			if ev.from < 0 || ev.from >= len(seq.participants) do continue
+			cx := x + seq.participants[ev.from].center_x
+			loop_w :: f32(26.0)
+			y0 := math.floor(y + ev.y + m_small.line_height + 2.0)
+			y1 := y0 + 12.0
+			rx := min(cx + loop_w, x + w - 8.0)
+			ui.draw_rect(r, cx, y0, max(rx - cx, 4.0), 1.5, ui.COL_WAVE_AQUA)
+			ui.draw_rect(r, rx, y0, 1.5, y1 - y0, ui.COL_WAVE_AQUA)
+			ui.draw_rect(r, cx + 2.0, y1, max(rx - cx - 2.0, 2.0), 1.5, ui.COL_WAVE_AQUA)
+			draw_arrow_left(r, cx + 1.0, y1, ui.COL_WAVE_AQUA)
+			if len(ev.label) > 0 {
+				lbl := truncate_small_label(ev.label, max(x + w - cx - 12.0, 48.0), m_small)
+				lw := ui.measure_text(r, lbl, .Small)
+				lx := clamp(cx + 6.0, x + 4.0, x + w - lw - 6.0)
+				ly := math.floor(y + ev.y)
+				ui.draw_rect(r, lx - 2.0, ly - 1.0, lw + 4.0, m_small.line_height + 1.0, ui.with_alpha(ui.COL_SUMI0, 0.92))
+				ui.draw_text(r, lx, ly, lbl, ui.COL_CARP_YELLOW, .Small)
+			}
+
+		case .Note:
+			if ev.from < 0 || ev.to < 0 || ev.from >= len(seq.participants) || ev.to >= len(seq.participants) do continue
+			x0 := x + seq.participants[ev.from].center_x
+			x1 := x + seq.participants[ev.to].center_x
+			mid := (x0 + x1) * 0.5
+			lbl_w := ui.measure_text(r, ev.label, .Small)
+			nw := clamp(max(math.abs(x1 - x0) + 32.0, lbl_w + 18.0), 80.0, w - 16.0)
+			nx := clamp(math.floor(mid - nw * 0.5), x + 6.0, x + w - nw - 6.0)
+			ny := math.floor(y + ev.y + 1.0)
+			nh := m_small.line_height + 8.0
+			ui.draw_box(r, nx, ny, nw, nh, ui.COL_SUMI1, ui.with_alpha(ui.COL_CARP_YELLOW, 0.75), 1.0)
+			lbl := truncate_small_label(ev.label, nw - 12.0, m_small)
+			tw := ui.measure_text(r, lbl, .Small)
+			ui.draw_text(r, math.floor(nx + max((nw - tw) * 0.5, 6.0)), math.floor(ny + (nh - m_small.line_height) * 0.5), lbl, ui.COL_OLD_WHITE, .Small)
+		}
+	}
+
+	// Draw participant header boxes on top
+	for p, idx in seq.participants {
+		px := x + p.x
+		py := y + p.y
+		bcol := palette[idx % len(palette)]
+		ui.draw_box(r, px, py, p.w, p.h, ui.COL_SUMI3, bcol, 1.0)
+		lbl := truncate_small_label(p.label, p.w - 10.0, m_small)
+		tw := ui.measure_text(r, lbl, .Small)
+		tx := px + max((p.w - tw) * 0.5, 5.0)
+		ty := py + (p.h - m_small.line_height) * 0.5
+		ui.draw_text(r, math.floor(tx), math.floor(ty), lbl, ui.COL_FUJI_WHITE, .Small)
+	}
+}
+
+@(private)
+parse_hex_color :: proc(s: string) -> (ui.Color, bool) {
+	hex := strings.trim_prefix(strings.trim_space(s), "#")
+	if len(hex) != 6 do return {}, false
+	val, ok := strconv.parse_u64(hex, 16)
+	if !ok do return {}, false
+	return ui.hex_color(u32(val)), true
+}
+
+@(private)
+mockup_tone_colors :: proc(tone: editor.Mockup_Tone) -> (fill: ui.Color, border: ui.Color, text: ui.Color) {
+	switch tone {
+	case .Primary: return ui.with_alpha(ui.COL_CRYSTAL_BLUE, 0.25), ui.COL_CRYSTAL_BLUE, ui.COL_FUJI_WHITE
+	case .Accent:  return ui.with_alpha(ui.COL_WAVE_AQUA, 0.22), ui.COL_WAVE_AQUA, ui.COL_FUJI_WHITE
+	case .Success: return ui.with_alpha(ui.COL_SPRING_GREEN, 0.22), ui.COL_SPRING_GREEN, ui.COL_SPRING_GREEN
+	case .Warning: return ui.with_alpha(ui.COL_CARP_YELLOW, 0.22), ui.COL_CARP_YELLOW, ui.COL_CARP_YELLOW
+	case .Danger:  return ui.with_alpha(ui.COL_PEACH_RED, 0.22), ui.COL_PEACH_RED, ui.COL_PEACH_RED
+	case .Muted:   return ui.COL_SUMI1, ui.COL_SUMI4, ui.COL_FUJI_GRAY
+	case .Surface: return ui.COL_SUMI1, ui.COL_SUMI5, ui.COL_OLD_WHITE
+	case .Default: return ui.COL_SUMI3, ui.COL_SUMI5, ui.COL_FUJI_WHITE
+	}
+	return ui.COL_SUMI3, ui.COL_SUMI5, ui.COL_FUJI_WHITE
+}
+
+@(private)
+draw_native_circle :: proc(r: ^ui.Renderer, cx, cy, rad: f32, col: ui.Color) {
+	ri := max(int(math.round(rad)), 1)
+	for dy := -ri; dy <= ri; dy += 1 {
+		fy := f32(dy)
+		dx := math.sqrt(max(f32(ri * ri) - fy * fy, 0.0))
+		ui.draw_rect(r, math.floor(cx - dx), math.floor(cy + fy), max(math.ceil(dx * 2.0), 1.0), 1.0, col)
+	}
+}
+
+@(private)
+render_mockup_canvas :: proc(r: ^ui.Renderer, x, y, w, h: f32, source: string, m_small: ui.Font_Metrics) {
+	ui.draw_box(r, x, y, w, h, ui.COL_SUMI0, ui.COL_SUMI4, 1.0)
+	ui.push_clip(r, x + 1, y + 1, max(w - 2, 0), max(h - 2, 0))
+	defer ui.pop_clip(r)
+
+	ml := editor.layout_mockup(source, w, m_small, context.temp_allocator)
+	if len(ml.shapes) == 0 {
+		ui.draw_text(r, x + 10, y + 6, "(empty UI mockup)", ui.COL_FUJI_GRAY, .Small)
+		return
+	}
+
+	ox := x + ml.offset_x
+	oy := y + ml.offset_y
+	sc := ml.scale
+
+	for sh in ml.shapes {
+		fill, border, tcol := mockup_tone_colors(sh.tone)
+		if c, ok := parse_hex_color(sh.fill_hex); ok do fill = c
+		if c, ok := parse_hex_color(sh.border_hex); ok do border = c
+
+		sx := math.floor(ox + sh.x * sc)
+		sy := math.floor(oy + sh.y * sc)
+		sw := max(math.floor(sh.w * sc), 1.0)
+		sh_h := max(math.floor(sh.h * sc), 1.0)
+
+		switch sh.kind {
+		case .Window:
+			title_h := max(m_small.line_height + 6.0, 20.0)
+			ui.draw_box(r, sx, sy, sw, sh_h, ui.COL_SUMI1, border, 1.0)
+			ui.draw_rect(r, sx + 1, sy + 1, max(sw - 2, 0), min(title_h, sh_h - 2), ui.COL_SUMI1)
+			ui.draw_rect(r, sx + 1, sy + title_h, max(sw - 2, 0), 1.0, ui.COL_SUMI4)
+			dot_y := sy + title_h * 0.5
+			draw_native_circle(r, sx + 11, dot_y, 3.5, ui.COL_PEACH_RED)
+			draw_native_circle(r, sx + 22, dot_y, 3.5, ui.COL_CARP_YELLOW)
+			draw_native_circle(r, sx + 33, dot_y, 3.5, ui.COL_SPRING_GREEN)
+			if len(sh.label) > 0 {
+				lbl := truncate_small_label(sh.label, max(sw - 52.0, 24.0), m_small)
+				ui.draw_text(r, sx + 44, math.floor(sy + (title_h - m_small.line_height) * 0.5), lbl, ui.COL_OLD_WHITE, .Small)
+			}
+
+		case .Panel:
+			ui.draw_box(r, sx, sy, sw, sh_h, ui.COL_SUMI1, border, 1.0)
+			if len(sh.label) > 0 {
+				hdr_h := m_small.line_height + 6.0
+				ui.draw_rect(r, sx + 1, sy + hdr_h, max(sw - 2, 0), 1.0, ui.COL_SUMI4)
+				lbl := truncate_small_label(sh.label, max(sw - 12.0, 20.0), m_small)
+				ui.draw_text(r, sx + 6, sy + 3, lbl, ui.COL_FUJI_GRAY, .Small)
+			}
+
+		case .Rect:
+			ui.draw_box(r, sx, sy, sw, sh_h, fill, border, 1.0)
+			if len(sh.label) > 0 {
+				lbl := truncate_small_label(sh.label, max(sw - 10.0, 20.0), m_small)
+				tw := ui.measure_text(r, lbl, .Small)
+				tx := sx + max((sw - tw) * 0.5, 5.0)
+				ty := sy + max((sh_h - m_small.line_height) * 0.5, 2.0)
+				ui.draw_text(r, math.floor(tx), math.floor(ty), lbl, tcol, .Small)
+			}
+
+		case .Button:
+			if sh.tone == .Default {
+				fill = ui.with_alpha(ui.COL_CRYSTAL_BLUE, 0.22)
+				border = ui.COL_CRYSTAL_BLUE
+			}
+			ui.draw_box(r, sx, sy, sw, sh_h, fill, border, 1.0)
+			if len(sh.label) > 0 {
+				lbl := truncate_small_label(sh.label, max(sw - 10.0, 18.0), m_small)
+				tw := ui.measure_text(r, lbl, .Small)
+				tx := sx + max((sw - tw) * 0.5, 5.0)
+				ty := sy + (sh_h - m_small.line_height) * 0.5
+				ui.draw_text(r, math.floor(tx), math.floor(ty), lbl, tcol, .Small)
+			}
+
+		case .Input:
+			ui.draw_box(r, sx, sy, sw, sh_h, ui.COL_SUMI0, border, 1.0)
+			if len(sh.label) > 0 {
+				lbl := truncate_small_label(sh.label, max(sw - 12.0, 18.0), m_small)
+				ui.draw_text(r, sx + 6, math.floor(sy + (sh_h - m_small.line_height) * 0.5), lbl, ui.COL_FUJI_GRAY, .Small)
+			}
+
+		case .Badge:
+			ui.draw_box(r, sx, sy, sw, sh_h, fill, border, 1.0)
+			if len(sh.label) > 0 {
+				lbl := truncate_small_label(sh.label, max(sw - 8.0, 14.0), m_small)
+				tw := ui.measure_text(r, lbl, .Small)
+				ui.draw_text(r, math.floor(sx + max((sw - tw) * 0.5, 4.0)), math.floor(sy + (sh_h - m_small.line_height) * 0.5), lbl, tcol, .Small)
+			}
+
+		case .Text:
+			if len(sh.label) > 0 {
+				tc := sh.tone == .Default ? ui.COL_OLD_WHITE : tcol
+				ui.draw_text(r, sx, sy, sh.label, tc, .Small)
+			}
+
+		case .Heading:
+			if len(sh.label) > 0 {
+				tc := sh.tone == .Default ? ui.COL_FUJI_WHITE : tcol
+				ui.draw_text(r, sx, sy, sh.label, tc, .Bold)
+			}
+
+		case .Line:
+			x2 := math.floor(ox + sh.w * sc)
+			y2 := math.floor(oy + sh.h * sc)
+			lc := sh.tone == .Default ? ui.COL_SUMI5 : border
+			if math.abs(x2 - sx) >= math.abs(y2 - sy) {
+				ui.draw_rect(r, min(sx, x2), sy, max(math.abs(x2 - sx), 1.0), 1.5, lc)
+			} else {
+				ui.draw_rect(r, sx, min(sy, y2), 1.5, max(math.abs(y2 - sy), 1.0), lc)
+			}
+
+		case .Divider:
+			lc := sh.tone == .Default ? ui.COL_SUMI4 : border
+			ui.draw_rect(r, sx, sy, sw, 1.0, lc)
+
+		case .Circle:
+			rad := max(sh.w * sc, 2.0)
+			cc := sh.tone == .Default ? ui.COL_WAVE_AQUA : border
+			draw_native_circle(r, sx, sy, rad, cc)
+
+		case .Progress:
+			ui.draw_box(r, sx, sy, sw, sh_h, ui.COL_SUMI1, ui.COL_SUMI4, 1.0)
+			fill_w := math.floor(max(sw - 2.0, 0.0) * clamp(sh.value, 0.0, 1.0))
+			bar_col := sh.tone == .Default ? ui.COL_WAVE_AQUA : border
+			if fill_w > 0 {
+				ui.draw_rect(r, sx + 1, sy + 1, fill_w, max(sh_h - 2.0, 1.0), bar_col)
+			}
+
+		case .Checkbox:
+			box_sz :: f32(12.0)
+			by := math.floor(sy + (m_small.line_height - box_sz) * 0.5)
+			checked := sh.value > 0.5
+			ui.draw_box(r, sx, by, box_sz, box_sz, checked ? ui.with_alpha(ui.COL_SPRING_GREEN, 0.25) : ui.COL_SUMI0, checked ? ui.COL_SPRING_GREEN : ui.COL_SUMI5, 1.0)
+			if checked {
+				ui.draw_rect(r, sx + 3, by + 3, box_sz - 6, box_sz - 6, ui.COL_SPRING_GREEN)
+			}
+			if len(sh.label) > 0 {
+				ui.draw_text(r, sx + box_sz + 6, sy, sh.label, ui.COL_OLD_WHITE, .Small)
+			}
+		}
+	}
+}
+
+@(private)
+fit_media_rect :: proc(x, y, avail_w, avail_h: f32, tex_w, tex_h: i32) -> (rx, ry, rw, rh: f32) {
+	if tex_w <= 0 || tex_h <= 0 || avail_w <= 0 || avail_h <= 0 {
+		return x, y, avail_w, avail_h
+	}
+	scale := min(avail_w / f32(tex_w), avail_h / f32(tex_h))
+	rw = math.floor(f32(tex_w) * scale)
+	rh = math.floor(f32(tex_h) * scale)
+	rx = math.floor(x + (avail_w - rw) * 0.5)
+	ry = math.floor(y + (avail_h - rh) * 0.5)
+	return
+}
+
+@(private)
+render_screenshot_canvas :: proc(r: ^ui.Renderer, x, y, w, h: f32, source: string, m_small: ui.Font_Metrics) {
+	ui.draw_box(r, x, y, w, h, ui.COL_SUMI0, ui.COL_SUMI4, 1.0)
+	ui.push_clip(r, x + 1, y + 1, max(w - 2, 0), max(h - 2, 0))
+	defer ui.pop_clip(r)
+
+	ms := editor.parse_media_spec(source)
+	cap_h := len(ms.caption) > 0 ? (m_small.line_height + 6.0) : 0.0
+	img_area_h := max(h - 8.0 - cap_h, 40.0)
+
+	if tex, tw, th, ok := ui.renderer_load_image_file(r, ms.path); ok && tex != nil {
+		rx, ry, rw, rh := fit_media_rect(x + 4, y + 4, max(w - 8, 20), img_area_h, tw, th)
+		ui.draw_image(r, tex, rx, ry, rw, rh)
+	} else {
+		msg := len(ms.path) > 0 ? fmt.tprintf("screenshot unavailable: %s", ms.path) : "(no screenshot captured)"
+		lbl := truncate_small_label(msg, w - 20.0, m_small)
+		lw := ui.measure_text(r, lbl, .Small)
+		ui.draw_text(r, math.floor(x + max((w - lw) * 0.5, 8.0)), math.floor(y + (img_area_h - m_small.line_height) * 0.5), lbl, ui.COL_FUJI_GRAY, .Small)
+	}
+
+	if len(ms.caption) > 0 {
+		lbl := truncate_small_label(ms.caption, w - 16.0, m_small)
+		ui.draw_text(r, x + 8, y + h - m_small.line_height - 4.0, lbl, ui.COL_OLD_WHITE, .Small)
+	}
+}
+
+@(private)
+format_video_time :: proc(secs: f64, allocator := context.temp_allocator) -> string {
+	s := max(int(math.floor(secs)), 0)
+	return fmt.aprintf("%d:%02d", s / 60, s % 60, allocator = allocator)
+}
+
+@(private)
+render_video_canvas :: proc(app: ^App_State, r: ^ui.Renderer, x, y, w, h: f32, source: string, m_small: ui.Font_Metrics) -> (btn_play: [4]f32, btn_restart: [4]f32, vp: ^Video_Player) {
+	ui.draw_box(r, x, y, w, h, ui.COL_SUMI0, ui.COL_SUMI4, 1.0)
+	ui.push_clip(r, x + 1, y + 1, max(w - 2, 0), max(h - 2, 0))
+	defer ui.pop_clip(r)
+
+	ms := editor.parse_media_spec(source)
+	cap_h := len(ms.caption) > 0 ? (m_small.line_height + 6.0) : 0.0
+	ctrl_h := editor.VIDEO_CONTROLS_H
+	vid_area_h := max(h - 8.0 - ctrl_h - cap_h, 40.0)
+
+	vp = video_manager_get_or_start(&app.videos, ms.path)
+
+	if vp != nil {
+		if tex, tw, th, found, ok := ui.renderer_has_cached_texture(r, vp.tex_key); found && ok && tex != nil {
+			rx, ry, rw, rh := fit_media_rect(x + 4, y + 4, max(w - 8, 20), vid_area_h, tw, th)
+			ui.draw_image(r, tex, rx, ry, rw, rh)
+		} else if sync.atomic_load(&vp.failed) {
+			err_s := video_get_err(vp)
+			msg := len(err_s) > 0 ? fmt.tprintf("video error: %s", err_s) : "video playback failed"
+			lbl := truncate_small_label(msg, w - 20.0, m_small)
+			lw := ui.measure_text(r, lbl, .Small)
+			ui.draw_text(r, math.floor(x + max((w - lw) * 0.5, 8.0)), math.floor(y + (vid_area_h - m_small.line_height) * 0.5), lbl, ui.COL_PEACH_RED, .Small)
+		} else {
+			msg := "decoding video…"
+			lw := ui.measure_text(r, msg, .Small)
+			ui.draw_text(r, math.floor(x + max((w - lw) * 0.5, 8.0)), math.floor(y + (vid_area_h - m_small.line_height) * 0.5), msg, ui.COL_FUJI_GRAY, .Small)
+		}
+	} else {
+		msg := "(no video captured)"
+		lw := ui.measure_text(r, msg, .Small)
+		ui.draw_text(r, math.floor(x + max((w - lw) * 0.5, 8.0)), math.floor(y + (vid_area_h - m_small.line_height) * 0.5), msg, ui.COL_FUJI_GRAY, .Small)
+	}
+
+	// Video control bar
+	ctrl_y := y + 4.0 + vid_area_h
+	ui.draw_rect(r, x + 1, ctrl_y, max(w - 2, 0), ctrl_h, ui.COL_SUMI1)
+	ui.draw_rect(r, x + 1, ctrl_y, max(w - 2, 0), 1.0, ui.COL_SUMI4)
+
+	is_playing := vp != nil && sync.atomic_load(&vp.playing) && !sync.atomic_load(&vp.failed)
+	btn_h := ctrl_h - 6.0
+	btn_y := ctrl_y + 3.0
+	btn_play = {x + 6.0, btn_y, 26.0, btn_h}
+	btn_restart = {x + 36.0, btn_y, 26.0, btn_h}
+
+	ui.draw_box(r, btn_play.x, btn_play.y, btn_play.z, btn_play.w, ui.COL_SUMI3, is_playing ? ui.COL_WAVE_AQUA : ui.COL_SUMI5, 1.0)
+	play_lbl := is_playing ? "||" : ">"
+	plw := ui.measure_text(r, play_lbl, .Small)
+	ui.draw_text(r, math.floor(btn_play.x + (btn_play.z - plw) * 0.5), math.floor(btn_play.y + (btn_play.w - m_small.line_height) * 0.5), play_lbl, ui.COL_FUJI_WHITE, .Small)
+
+	ui.draw_box(r, btn_restart.x, btn_restart.y, btn_restart.z, btn_restart.w, ui.COL_SUMI3, ui.COL_SUMI5, 1.0)
+	rst_lbl := "<<"
+	rlw := ui.measure_text(r, rst_lbl, .Small)
+	ui.draw_text(r, math.floor(btn_restart.x + (btn_restart.z - rlw) * 0.5), math.floor(btn_restart.y + (btn_restart.w - m_small.line_height) * 0.5), rst_lbl, ui.COL_OLD_WHITE, .Small)
+
+	// Progress bar & time readout
+	progress: f32 = 0
+	time_s := "0:00"
+	if vp != nil {
+		sync.mutex_lock(&vp.mu)
+		fi := vp.frame_index
+		tf := vp.total_frames
+		fps := max(vp.fps, 1.0)
+		dur := vp.duration_s
+		sync.mutex_unlock(&vp.mu)
+		cur_s := f64(fi) / f64(fps)
+		if tf > 0 {
+			progress = clamp(f32(fi) / f32(tf), 0.0, 1.0)
+			time_s = fmt.tprintf("%s / %s", format_video_time(cur_s), format_video_time(dur))
+		} else if fi > 0 {
+			time_s = format_video_time(cur_s)
+		}
+	}
+
+	tw_time := ui.measure_text(r, time_s, .Small)
+	bar_x := x + 70.0
+	bar_w := max(w - 70.0 - tw_time - 18.0, 24.0)
+	bar_y := math.floor(ctrl_y + (ctrl_h - 6.0) * 0.5)
+	ui.draw_box(r, bar_x, bar_y, bar_w, 6.0, ui.COL_SUMI0, ui.COL_SUMI4, 1.0)
+	if progress > 0 {
+		ui.draw_rect(r, bar_x + 1, bar_y + 1, math.floor(max(bar_w - 2.0, 0.0) * progress), 4.0, ui.COL_WAVE_AQUA)
+	}
+	ui.draw_text(r, x + w - tw_time - 8.0, math.floor(ctrl_y + (ctrl_h - m_small.line_height) * 0.5), time_s, ui.COL_FUJI_GRAY, .Small)
+
+	if len(ms.caption) > 0 {
+		lbl := truncate_small_label(ms.caption, w - 16.0, m_small)
+		ui.draw_text(r, x + 8, y + h - m_small.line_height - 4.0, lbl, ui.COL_OLD_WHITE, .Small)
+	}
+	return
 }
 
 @(private)

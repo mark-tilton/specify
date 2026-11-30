@@ -234,3 +234,38 @@ test_review_schema_allows_suggestion :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, has_suggestion)
 }
+
+@(test)
+test_vis_schema_and_media_capture :: proc(t: ^testing.T) {
+	parsed, perr := json.parse_string(SCHEMA_JSON[.Vis], allocator = context.temp_allocator)
+	testing.expect(t, perr == .None)
+	root_obj := parsed.(json.Object)
+	props := root_obj["properties"].(json.Object)
+	kind_obj := props["kind"].(json.Object)
+	kinds := kind_obj["enum"].(json.Array)
+	testing.expect_value(t, len(kinds), 5)
+
+	testing.expect_value(t, vis_media_ext("screenshot", "https://example.com/a.jpg?x=1", ""), ".jpg")
+	testing.expect_value(t, vis_media_ext("video", "", "/tmp/demo.webm"), ".webm")
+	testing.expect_value(t, vis_media_ext("video", "", ""), ".mp4")
+
+	testing.expect_value(t, normalize_vis_source("sequence", "A -> B: hi"), "sequence\nA -> B: hi")
+	testing.expect_value(t, normalize_vis_source("mockup", "rect 0,0 100,40 \"Box\""), "mockup 480x280\nrect 0,0 100,40 \"Box\"")
+
+	root := test_temp_root(t)
+	defer os.remove_all(root)
+	pool := Pool{root = root, repo_root = root}
+	slot := Agent_Slot{pool = &pool, name = "test"}
+
+	// Headless capture_cmd writing to $SPECIFY_VIS_OUT
+	out_path, ok := materialize_vis_media(&slot, &pool, "k1", "screenshot", `printf "PNGDATA" > "$SPECIFY_VIS_OUT"`, root, "", "")
+	testing.expect(t, ok)
+	testing.expect(t, file_nonempty(out_path))
+
+	// Local artifact_path copy
+	src_vid := fmt.tprintf("%s/src.mp4", root)
+	_ = os.write_entire_file(src_vid, transmute([]u8)string("MP4DATA"))
+	vid_path, vok := materialize_vis_media(&slot, &pool, "k2", "video", "", "", "", src_vid)
+	testing.expect(t, vok)
+	testing.expect(t, file_nonempty(vid_path))
+}
