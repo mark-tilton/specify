@@ -73,6 +73,17 @@ AUDIT_SCHEMA :: `{
         "required": ["page_slug", "page_title", "block_id", "style"]
       }
     },
+    "remove_placements": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "page_slug": { "type": "string" },
+          "block_id": { "type": "string" }
+        },
+        "required": ["page_slug", "block_id"]
+      }
+    },
     "proposals": {
       "type": "array",
       "items": {
@@ -534,6 +545,11 @@ audit_key :: proc(block_id: string, allocator := context.temp_allocator) -> stri
 }
 
 @(private)
+curation_key :: proc(block_id: string, allocator := context.temp_allocator) -> string {
+	return fmt.aprintf("page_curated_v1:%s", block_id, allocator = allocator)
+}
+
+@(private)
 parse_last_seq :: proc(db: ^vault.DB) -> i64 {
 	if s, ok := vault.get_agent_state(db, "agy_last_seq", context.temp_allocator); ok {
 		if v, parsed := strconv.parse_i64(s); parsed {
@@ -700,7 +716,11 @@ build_audit_prompt :: proc(db: ^vault.DB, agent_name: string, repo_root: string,
 		"  * If it's a **statement**: verify it against the actual Odin source files (`src/app/app.odin`, `src/editor/page_buffer.odin`, `src/ui/glyph_atlas.odin`, `src/ui/renderer.odin`, `src/ui/theme.odin`, `src/vault/vault.odin`, `src/agent/worker.odin`, `src/host/main.odin`). Whenever the code does NOT match the statement, emit a `propose_action` citing the exact file(s) and changes needed to make the code match—OR a `propose_edit` if the block itself is stale and should be updated to match the code, OR `propose_delete` if the block is a stale one-off note with no durable spec value.\n" +
 		"- For every `propose_action`: `summary` MUST be a concise, plain-language high-level description of what you intend to do (shown directly to the user on the work request card—do NOT include low-level file paths, symbol names, or code details in `summary`), while `detail` holds the internal technical plan (exact files and code changes) for the executing work agent.\n" +
 		"- AVOID ACCRETIVE EDITS: NEVER propose edits that leave behind useless status/changelog statements like \"The blocks are now named.\" or \"Fixed: ...\". Every kept or edited block must be a concise, timeless, declarative spec statement describing desired behavior; if a block was just a one-off complaint that is already resolved, emit `propose_delete` instead.\n" +
-		"- Also autonomously add 1-3 concise lowercase `tags`, relevant `links`, and `placements` onto the right topic Page (e.g. `specify`, `editor`, `ui`, `agents`) if unplaced.\n" +
+		"- Also autonomously add 1-3 concise lowercase `tags`, relevant `links`, and project-centric page `placements`:\n" +
+		"  * Group project specs under their **project Page** (e.g. `specify` / \"Specify\" for Specify features such as Font Selection, UI & Layout, Editor & Keybinds, Agents & Workflow, Inbox & Navigation, Vault & Storage; `odin-skyrim` / \"Odin Skyrim\" for Odin Skyrim) rather than fragmenting blocks across generic topic pages (`editor`, `ui`, `agents`, etc.).\n" +
+		"  * Always set a clear, reusable section `heading` in `placements`—reuse an existing heading listed under `## Existing Pages` when it fits, or create a clean concise heading (e.g. `Font Selection`, `UI & Layout`, `Editor & Keybinds`, `Agents & Workflow`, `Inbox & Navigation`) when introducing a new section.\n" +
+		"  * Inspect `current_placements` under `## Target Block`. If the block is misplaced on a fragmented topic page or under the wrong/missing section heading, emit `remove_placements` (`{page_slug, block_id}`) to remove it from the wrong page and `placements` to file it under the right project Page and section `heading` (calling `placements` with a new `heading` on the same page relocates it into that heading's section automatically).\n" +
+		"- If reason is `page_curation`, focus on consolidating fragmented topic pages into clean project Pages with clear, reusable section headings using `remove_placements` and `placements`; only emit `proposals` if you spot a genuine spec/code discrepancy.\n" +
 		"- Check Other Vault Blocks for duplicates: if another block overlaps heavily, emit `propose_merge` with zero information loss in the user's voice.\n" +
 		"- If reason is `answer_questions`, weave the user's answer into a voice-matched `propose_edit` AND emit a `propose_action` if the clarified spec diverges from the code.\n" +
 		"- If reason is `comment_proposal`, carefully read the user's comment and the prior proposal, and emit a revised proposal that directly incorporates the user's feedback (or omit the proposal if the user asked not to make the change).\n" +
@@ -721,7 +741,13 @@ build_audit_prompt :: proc(db: ^vault.DB, agent_name: string, repo_root: string,
 	strings.write_string(&sb, "## Existing Pages\n")
 	for pg in pages {
 		if pg.slug == "stream" || pg.slug == "inbox" do continue
-		fmt.sbprintf(&sb, "- slug=%s title=\"%s\" (%d blocks)\n", pg.slug, pg.title, pg.block_count)
+		headings := vault.list_page_headings(db, pg.slug, allocator)
+		if len(headings) > 0 {
+			h_list := strings.join(headings[:], ", ", allocator)
+			fmt.sbprintf(&sb, "- slug=%s title=\"%s\" (%d blocks) headings=[%s]\n", pg.slug, pg.title, pg.block_count, h_list)
+		} else {
+			fmt.sbprintf(&sb, "- slug=%s title=\"%s\" (%d blocks) headings=[]\n", pg.slug, pg.title, pg.block_count)
+		}
 	}
 	strings.write_byte(&sb, '\n')
 
@@ -736,7 +762,21 @@ build_audit_prompt :: proc(db: ^vault.DB, agent_name: string, repo_root: string,
 	}
 	strings.write_byte(&sb, '\n')
 
-	fmt.sbprintf(&sb, "## Target Block\n- reason: %s\n- block_id: %s\n- body:\n%s\n", reason, blk.id, blk.body)
+	usages := vault.block_usages(db, blk.id, allocator)
+	fmt.sbprintf(&sb, "## Target Block\n- reason: %s\n- block_id: %s\n", reason, blk.id)
+	if len(usages) == 0 {
+		strings.write_string(&sb, "- current_placements: (unplaced)\n")
+	} else {
+		strings.write_string(&sb, "- current_placements:\n")
+		for u in usages {
+			if len(u.heading) > 0 {
+				fmt.sbprintf(&sb, "  * page_slug=%s title=\"%s\" heading=\"%s\" style=%s\n", u.page_slug, u.page_title, u.heading, u.style)
+			} else {
+				fmt.sbprintf(&sb, "  * page_slug=%s title=\"%s\" heading=(none) style=%s\n", u.page_slug, u.page_title, u.style)
+			}
+		}
+	}
+	fmt.sbprintf(&sb, "- body:\n%s\n", blk.body)
 	strings.write_byte(&sb, '\n')
 	append_peer_messages(&sb, db, agent_name, blk.id, 12, allocator)
 	if len(extra_context) > 0 {
@@ -770,6 +810,20 @@ apply_agent_response :: proc(db: ^vault.DB, agent_name: string, target_block_id:
 			rel, _ := lobj["rel"].(json.String)
 			if ok1 && ok2 && len(src) > 0 && len(dst) > 0 {
 				vault.add_link(db, src, dst, rel, "", agent_name)
+			}
+		}
+	}
+
+	if removals, ok := obj["remove_placements"].(json.Array); ok {
+		for item in removals {
+			robj, is_o := item.(json.Object)
+			if !is_o do continue
+			slug, ok1 := robj["page_slug"].(json.String)
+			bid, ok2 := robj["block_id"].(json.String)
+			if ok1 && ok2 && len(slug) > 0 && len(bid) > 0 {
+				if vault.remove_block_from_page(db, slug, bid) {
+					place_n += 1
+				}
 			}
 		}
 	}
@@ -876,6 +930,7 @@ audit_block :: proc(slot: ^Agent_Slot, db: ^vault.DB, reason: string, blk: vault
 	needs_review := pool_count(slot.pool) >= 2
 	tags_n, place_n, props_n, has_action_prop := apply_agent_response(db, slot.name, blk.id, needs_review, obj)
 	vault.set_agent_state(db, audit_key(blk.id), blk.blake3)
+	vault.set_agent_state(db, curation_key(blk.id), blk.blake3)
 
 	done_msg := fmt.tprintf("%s: %dt %dp %dprop", short_id, tags_n, place_n, props_n)
 	vault.register_agent(db, slot.name, AGENT_MODEL, "idle", done_msg, "", role = "spec")
@@ -1779,6 +1834,27 @@ agent_thread_main :: proc(slot: ^Agent_Slot) {
 			}
 		}
 		if audited_one do continue
+
+		// 5. Page Curation Pass: consolidate existing blocks that predate project-centric page organization
+		curated_one := false
+		for blk in all_blocks {
+			if len(strings.trim_space(blk.body)) < 4 do continue
+			if now - blk.updated_at < 2500 do continue
+			last_curated, has_curated := vault.get_agent_state(db, curation_key(blk.id), context.temp_allocator)
+			if has_curated && last_curated == blk.blake3 do continue
+
+			if vault.try_lock_block(db, blk.id, slot.name) {
+				keep_lock := false
+				defer if !keep_lock do vault.unlock_block(db, blk.id, slot.name)
+				lc2, hc2 := vault.get_agent_state(db, curation_key(blk.id), context.temp_allocator)
+				if !(hc2 && lc2 == blk.blake3) {
+					_, keep_lock = audit_block(slot, db, "page_curation", blk)
+					curated_one = true
+				}
+				break
+			}
+		}
+		if curated_one do continue
 
 		time.sleep(350 * time.Millisecond)
 	}

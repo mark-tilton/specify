@@ -43,6 +43,7 @@ Block_Usage :: struct {
 	page_slug:  string,
 	page_title: string,
 	style:      string,
+	heading:    string,
 }
 
 Page_Item :: struct {
@@ -1297,7 +1298,212 @@ add_link :: proc(db: ^DB, src_id: string, dst_id: string, rel: string, tracks_ha
 	}
 }
 
+// Prune orphaned headings (headings with no following block before the next heading or end of page)
+// and compact ord values to 0..N-1. Caller must hold an active transaction.
+@(private)
+cleanup_page_items_tx :: proc(db: ^DB, page_id: string) {
+	Item_Ref :: struct {
+		ord:  i32,
+		kind: string,
+	}
+	items := make([dynamic]Item_Ref, context.temp_allocator)
+	stmt: ^Stmt
+	if sqlite3_prepare_v2(
+		db,
+		"SELECT ord, kind FROM page_items WHERE page_id = ?1 ORDER BY ord ASC;",
+		-1,
+		&stmt,
+		nil,
+	) == SQLITE_OK {
+		bind_str(stmt, 1, page_id)
+		for sqlite3_step(stmt) == SQLITE_ROW {
+			append(&items, Item_Ref{
+				ord  = i32(sqlite3_column_int(stmt, 0)),
+				kind = col_str(stmt, 1, context.temp_allocator),
+			})
+		}
+		sqlite3_finalize(stmt)
+	}
+
+	kept_ords := make([dynamic]i32, context.temp_allocator)
+	for it, i in items {
+		keep := true
+		if it.kind == "heading" {
+			keep = (i + 1 < len(items)) && (items[i + 1].kind == "block")
+		}
+		if keep {
+			append(&kept_ords, it.ord)
+		} else {
+			if sqlite3_prepare_v2(
+				db,
+				"DELETE FROM page_items WHERE page_id = ?1 AND ord = ?2;",
+				-1,
+				&stmt,
+				nil,
+			) == SQLITE_OK {
+				bind_str(stmt, 1, page_id)
+				sqlite3_bind_int(stmt, 2, c.int(it.ord))
+				_ = sqlite3_step(stmt)
+				sqlite3_finalize(stmt)
+			}
+		}
+	}
+
+	// Re-compact ord values to 0..len(kept_ords)-1 in ascending order.
+	// Since kept_ords is strictly increasing and >= 0, new_ord <= old_ord < next_old_ord,
+	// so updating in ascending order cannot collide with any untouched row.
+	for old_ord, idx in kept_ords {
+		new_ord := i32(idx)
+		if old_ord == new_ord do continue
+		if sqlite3_prepare_v2(
+			db,
+			"UPDATE page_items SET ord = ?1 WHERE page_id = ?2 AND ord = ?3;",
+			-1,
+			&stmt,
+			nil,
+		) == SQLITE_OK {
+			sqlite3_bind_int(stmt, 1, c.int(new_ord))
+			bind_str(stmt, 2, page_id)
+			sqlite3_bind_int(stmt, 3, c.int(old_ord))
+			_ = sqlite3_step(stmt)
+			sqlite3_finalize(stmt)
+		}
+	}
+}
+
+// Insert a block into page_items under clean_heading (creating the heading if absent, or inserting
+// at the end of the existing heading's section right before the next heading). Caller must hold a transaction.
+@(private)
+insert_block_into_page_tx :: proc(db: ^DB, page_id: string, block_id: string, clean_style: string, clean_heading: string) {
+	stmt: ^Stmt
+	insert_ord: i32 = 0
+
+	if len(clean_heading) > 0 {
+		h_found := false
+		h_ord: i32 = 0
+		if sqlite3_prepare_v2(
+			db,
+			"SELECT ord FROM page_items WHERE page_id = ?1 AND kind = 'heading' AND LOWER(heading) = LOWER(?2) ORDER BY ord ASC LIMIT 1;",
+			-1,
+			&stmt,
+			nil,
+		) == SQLITE_OK {
+			bind_str(stmt, 1, page_id)
+			bind_str(stmt, 2, clean_heading)
+			if sqlite3_step(stmt) == SQLITE_ROW {
+				h_found = true
+				h_ord = i32(sqlite3_column_int(stmt, 0))
+			}
+			sqlite3_finalize(stmt)
+		}
+
+		if h_found {
+			// Insert immediately before the next heading (end of this heading's section),
+			// or append at MAX(ord) + 1 if this heading is the last section on the page.
+			has_next_heading := false
+			next_h_ord: i32 = 0
+			if sqlite3_prepare_v2(
+				db,
+				"SELECT ord FROM page_items WHERE page_id = ?1 AND kind = 'heading' AND ord > ?2 ORDER BY ord ASC LIMIT 1;",
+				-1,
+				&stmt,
+				nil,
+			) == SQLITE_OK {
+				bind_str(stmt, 1, page_id)
+				sqlite3_bind_int(stmt, 2, c.int(h_ord))
+				if sqlite3_step(stmt) == SQLITE_ROW {
+					has_next_heading = true
+					next_h_ord = i32(sqlite3_column_int(stmt, 0))
+				}
+				sqlite3_finalize(stmt)
+			}
+
+			if has_next_heading {
+				insert_ord = next_h_ord
+				// Safely shift subsequent items down by +1 using the negative-ord two-step pattern
+				if sqlite3_prepare_v2(
+					db,
+					"UPDATE page_items SET ord = -(ord + 1) WHERE page_id = ?1 AND ord >= ?2;",
+					-1,
+					&stmt,
+					nil,
+				) == SQLITE_OK {
+					bind_str(stmt, 1, page_id)
+					sqlite3_bind_int(stmt, 2, c.int(insert_ord))
+					_ = sqlite3_step(stmt)
+					sqlite3_finalize(stmt)
+				}
+				if sqlite3_prepare_v2(
+					db,
+					"UPDATE page_items SET ord = -ord WHERE page_id = ?1 AND ord < 0;",
+					-1,
+					&stmt,
+					nil,
+				) == SQLITE_OK {
+					bind_str(stmt, 1, page_id)
+					_ = sqlite3_step(stmt)
+					sqlite3_finalize(stmt)
+				}
+			} else {
+				if sqlite3_prepare_v2(db, "SELECT COALESCE(MAX(ord) + 1, 0) FROM page_items WHERE page_id = ?1;", -1, &stmt, nil) == SQLITE_OK {
+					bind_str(stmt, 1, page_id)
+					if sqlite3_step(stmt) == SQLITE_ROW {
+						insert_ord = i32(sqlite3_column_int(stmt, 0))
+					}
+					sqlite3_finalize(stmt)
+				}
+			}
+		} else {
+			if sqlite3_prepare_v2(db, "SELECT COALESCE(MAX(ord) + 1, 0) FROM page_items WHERE page_id = ?1;", -1, &stmt, nil) == SQLITE_OK {
+				bind_str(stmt, 1, page_id)
+				if sqlite3_step(stmt) == SQLITE_ROW {
+					insert_ord = i32(sqlite3_column_int(stmt, 0))
+				}
+				sqlite3_finalize(stmt)
+			}
+			if sqlite3_prepare_v2(
+				db,
+				"INSERT INTO page_items (page_id, ord, kind, block_id, heading, style) VALUES (?1, ?2, 'heading', NULL, ?3, 'prose');",
+				-1,
+				&stmt,
+				nil,
+			) == SQLITE_OK {
+				bind_str(stmt, 1, page_id)
+				sqlite3_bind_int(stmt, 2, c.int(insert_ord))
+				bind_str(stmt, 3, clean_heading)
+				_ = sqlite3_step(stmt)
+				sqlite3_finalize(stmt)
+				insert_ord += 1
+			}
+		}
+	} else {
+		if sqlite3_prepare_v2(db, "SELECT COALESCE(MAX(ord) + 1, 0) FROM page_items WHERE page_id = ?1;", -1, &stmt, nil) == SQLITE_OK {
+			bind_str(stmt, 1, page_id)
+			if sqlite3_step(stmt) == SQLITE_ROW {
+				insert_ord = i32(sqlite3_column_int(stmt, 0))
+			}
+			sqlite3_finalize(stmt)
+		}
+	}
+
+	if sqlite3_prepare_v2(
+		db,
+		"INSERT INTO page_items (page_id, ord, kind, block_id, heading, style) VALUES (?1, ?2, 'block', ?3, '', ?4);",
+		-1,
+		&stmt,
+		nil,
+	) == SQLITE_OK {
+		bind_str(stmt, 1, page_id)
+		sqlite3_bind_int(stmt, 2, c.int(insert_ord))
+		bind_str(stmt, 3, block_id)
+		bind_str(stmt, 4, clean_style)
+		_ = sqlite3_step(stmt)
+		sqlite3_finalize(stmt)
+	}
+}
+
 // Autonomously place an existing block onto a Page (creating the Page if needed).
+// Inserts under the requested heading's section (or relocates an already-placed block into that heading's section).
 // Never mutates blocks or human_actions.
 place_block_on_page :: proc(
 	db: ^DB,
@@ -1308,7 +1514,7 @@ place_block_on_page :: proc(
 	heading := "",
 	by_agent := "agy",
 ) -> bool {
-	if len(page_slug) == 0 || page_slug == "inbox" || len(block_id) == 0 do return false
+	if len(page_slug) == 0 || page_slug == "inbox" || page_slug == "stream" || len(block_id) == 0 do return false
 
 	// Confirm block exists
 	stmt: ^Stmt
@@ -1322,8 +1528,14 @@ place_block_on_page :: proc(
 
 	title := len(strings.trim_space(page_title)) > 0 ? strings.trim_space(page_title) : page_slug
 	page_id := ensure_page(db, page_slug, title, by_agent, context.temp_allocator)
+	clean_style := style == "bullet" ? "bullet" : "prose"
+	clean_heading := strings.trim_space(heading)
 
-	// Already placed on this page? Update style if needed and return.
+	_ = exec_sql(db, "BEGIN IMMEDIATE;")
+
+	// Already placed on this page?
+	already := false
+	existing_ord: i32 = 0
 	if sqlite3_prepare_v2(
 		db,
 		"SELECT ord FROM page_items WHERE page_id = ?1 AND block_id = ?2;",
@@ -1333,10 +1545,35 @@ place_block_on_page :: proc(
 	) == SQLITE_OK {
 		bind_str(stmt, 1, page_id)
 		bind_str(stmt, 2, block_id)
-		already := sqlite3_step(stmt) == SQLITE_ROW
+		if sqlite3_step(stmt) == SQLITE_ROW {
+			already = true
+			existing_ord = i32(sqlite3_column_int(stmt, 0))
+		}
 		sqlite3_finalize(stmt)
-		if already {
-			clean_style := style == "bullet" ? "bullet" : "prose"
+	}
+
+	if already {
+		same_heading := len(clean_heading) == 0
+		if !same_heading {
+			cur_heading := ""
+			if sqlite3_prepare_v2(
+				db,
+				"SELECT heading FROM page_items WHERE page_id = ?1 AND kind = 'heading' AND ord < ?2 ORDER BY ord DESC LIMIT 1;",
+				-1,
+				&stmt,
+				nil,
+			) == SQLITE_OK {
+				bind_str(stmt, 1, page_id)
+				sqlite3_bind_int(stmt, 2, c.int(existing_ord))
+				if sqlite3_step(stmt) == SQLITE_ROW {
+					cur_heading = col_str(stmt, 0, context.temp_allocator)
+				}
+				sqlite3_finalize(stmt)
+			}
+			same_heading = strings.equal_fold(strings.trim_space(cur_heading), clean_heading)
+		}
+
+		if same_heading {
 			if sqlite3_prepare_v2(
 				db,
 				"UPDATE page_items SET style = ?1 WHERE page_id = ?2 AND block_id = ?3;",
@@ -1350,71 +1587,119 @@ place_block_on_page :: proc(
 				_ = sqlite3_step(stmt)
 				sqlite3_finalize(stmt)
 			}
+			_ = exec_sql(db, "COMMIT;")
 			return true
 		}
-	}
 
-	next_ord: i32 = 0
-	if sqlite3_prepare_v2(db, "SELECT COALESCE(MAX(ord) + 1, 0) FROM page_items WHERE page_id = ?1;", -1, &stmt, nil) == SQLITE_OK {
-		bind_str(stmt, 1, page_id)
-		if sqlite3_step(stmt) == SQLITE_ROW {
-			next_ord = i32(sqlite3_column_int(stmt, 0))
-		}
-		sqlite3_finalize(stmt)
-	}
-
-	_ = exec_sql(db, "BEGIN IMMEDIATE;")
-	clean_heading := strings.trim_space(heading)
-	if len(clean_heading) > 0 {
-		// Only append heading if this exact heading isn't already on the page
-		h_exists := false
+		// Relocate the block into the requested heading's section
 		if sqlite3_prepare_v2(
 			db,
-			"SELECT 1 FROM page_items WHERE page_id = ?1 AND kind = 'heading' AND heading = ?2;",
+			"DELETE FROM page_items WHERE page_id = ?1 AND block_id = ?2;",
 			-1,
 			&stmt,
 			nil,
 		) == SQLITE_OK {
 			bind_str(stmt, 1, page_id)
-			bind_str(stmt, 2, clean_heading)
-			h_exists = sqlite3_step(stmt) == SQLITE_ROW
+			bind_str(stmt, 2, block_id)
+			_ = sqlite3_step(stmt)
 			sqlite3_finalize(stmt)
 		}
-		if !h_exists {
-			if sqlite3_prepare_v2(
-				db,
-				"INSERT INTO page_items (page_id, ord, kind, block_id, heading, style) VALUES (?1, ?2, 'heading', NULL, ?3, 'prose');",
-				-1,
-				&stmt,
-				nil,
-			) == SQLITE_OK {
-				bind_str(stmt, 1, page_id)
-				sqlite3_bind_int(stmt, 2, c.int(next_ord))
-				bind_str(stmt, 3, clean_heading)
-				_ = sqlite3_step(stmt)
-				sqlite3_finalize(stmt)
-				next_ord += 1
-			}
-		}
+		cleanup_page_items_tx(db, page_id)
 	}
 
-	clean_style := style == "bullet" ? "bullet" : "prose"
-	if sqlite3_prepare_v2(
-		db,
-		"INSERT INTO page_items (page_id, ord, kind, block_id, heading, style) VALUES (?1, ?2, 'block', ?3, '', ?4);",
-		-1,
-		&stmt,
-		nil,
-	) == SQLITE_OK {
-		bind_str(stmt, 1, page_id)
-		sqlite3_bind_int(stmt, 2, c.int(next_ord))
-		bind_str(stmt, 3, block_id)
-		bind_str(stmt, 4, clean_style)
+	insert_block_into_page_tx(db, page_id, block_id, clean_style, clean_heading)
+
+	if sqlite3_prepare_v2(db, "UPDATE pages SET updated_at = ?1 WHERE id = ?2;", -1, &stmt, nil) == SQLITE_OK {
+		sqlite3_bind_int64(stmt, 1, now_ms())
+		bind_str(stmt, 2, page_id)
 		_ = sqlite3_step(stmt)
 		sqlite3_finalize(stmt)
 	}
 	_ = exec_sql(db, "COMMIT;")
 	return true
+}
+
+// Remove a block placement from a Page, prune any orphaned headings, and re-compact ord values.
+// Never mutates blocks or human_actions.
+remove_block_from_page :: proc(db: ^DB, page_slug: string, block_id: string) -> bool {
+	if db == nil || len(page_slug) == 0 || page_slug == "inbox" || page_slug == "stream" || len(block_id) == 0 do return false
+
+	stmt: ^Stmt
+	page_id := ""
+	if sqlite3_prepare_v2(db, "SELECT id FROM pages WHERE slug = ?1;", -1, &stmt, nil) == SQLITE_OK {
+		bind_str(stmt, 1, page_slug)
+		if sqlite3_step(stmt) == SQLITE_ROW {
+			page_id = col_str(stmt, 0, context.temp_allocator)
+		}
+		sqlite3_finalize(stmt)
+	}
+	if len(page_id) == 0 do return false
+
+	_ = exec_sql(db, "BEGIN IMMEDIATE;")
+	exists := false
+	if sqlite3_prepare_v2(
+		db,
+		"SELECT 1 FROM page_items WHERE page_id = ?1 AND block_id = ?2;",
+		-1,
+		&stmt,
+		nil,
+	) == SQLITE_OK {
+		bind_str(stmt, 1, page_id)
+		bind_str(stmt, 2, block_id)
+		exists = sqlite3_step(stmt) == SQLITE_ROW
+		sqlite3_finalize(stmt)
+	}
+	if !exists {
+		_ = exec_sql(db, "ROLLBACK;")
+		return false
+	}
+
+	if sqlite3_prepare_v2(
+		db,
+		"DELETE FROM page_items WHERE page_id = ?1 AND block_id = ?2;",
+		-1,
+		&stmt,
+		nil,
+	) == SQLITE_OK {
+		bind_str(stmt, 1, page_id)
+		bind_str(stmt, 2, block_id)
+		_ = sqlite3_step(stmt)
+		sqlite3_finalize(stmt)
+	}
+
+	cleanup_page_items_tx(db, page_id)
+
+	if sqlite3_prepare_v2(db, "UPDATE pages SET updated_at = ?1 WHERE id = ?2;", -1, &stmt, nil) == SQLITE_OK {
+		sqlite3_bind_int64(stmt, 1, now_ms())
+		bind_str(stmt, 2, page_id)
+		_ = sqlite3_step(stmt)
+		sqlite3_finalize(stmt)
+	}
+	_ = exec_sql(db, "COMMIT;")
+	return true
+}
+
+// List section headings on a Page in display order so spec agents can reuse existing sections.
+list_page_headings :: proc(db: ^DB, page_slug: string, allocator := context.allocator) -> [dynamic]string {
+	out := make([dynamic]string, allocator)
+	if db == nil || len(page_slug) == 0 do return out
+
+	stmt: ^Stmt
+	sql :: `
+		SELECT pi.heading
+		FROM page_items pi
+		JOIN pages p ON p.id = pi.page_id
+		WHERE p.slug = ?1 AND pi.kind = 'heading' AND LENGTH(TRIM(pi.heading)) > 0
+		ORDER BY pi.ord ASC;
+	`
+	if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+		defer sqlite3_finalize(stmt)
+		bind_str(stmt, 1, page_slug)
+		for sqlite3_step(stmt) == SQLITE_ROW {
+			append(&out, col_str(stmt, 0, allocator))
+		}
+	}
+	return out
 }
 
 // --- Gated Agent Proposal Creation (proposals table ONLY) ---
@@ -1859,7 +2144,8 @@ block_usages :: proc(db: ^DB, block_id: string, allocator := context.allocator) 
 	out := make([dynamic]Block_Usage, allocator)
 	stmt: ^Stmt
 	sql :: `
-		SELECT p.id, p.slug, p.title, pi.style
+		SELECT p.id, p.slug, p.title, pi.style,
+		       COALESCE((SELECT h.heading FROM page_items h WHERE h.page_id = pi.page_id AND h.kind = 'heading' AND h.ord < pi.ord ORDER BY h.ord DESC LIMIT 1), '')
 		FROM page_items pi
 		JOIN pages p ON p.id = pi.page_id
 		WHERE pi.block_id = ?1
@@ -1874,6 +2160,7 @@ block_usages :: proc(db: ^DB, block_id: string, allocator := context.allocator) 
 				page_slug  = col_str(stmt, 1, allocator),
 				page_title = col_str(stmt, 2, allocator),
 				style      = col_str(stmt, 3, allocator),
+				heading    = col_str(stmt, 4, allocator),
 			})
 		}
 	}

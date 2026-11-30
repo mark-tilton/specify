@@ -86,6 +86,18 @@ TOOLS_LIST_JSON :: `[
     }
   },
   {
+    "name": "remove_block_from_page",
+    "description": "Autonomously remove a block placement from a Page (prunes orphaned section headings and compacts ordering).",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "page_slug": { "type": "string" },
+        "block_id": { "type": "string" }
+      },
+      "required": ["page_slug", "block_id"]
+    }
+  },
+  {
     "name": "ask_questions",
     "description": "Submit 1-3 brief clarifying questions on a block to help flesh it out in the user's voice (gated proposal).",
     "inputSchema": {
@@ -246,6 +258,12 @@ handle_tool_call :: proc(db: ^vault.DB, id_json: string, tool_name: string, args
 		heading := get_str(args, "heading", "")
 		ok := vault.place_block_on_page(db, slug, title, bid, style, heading, agent)
 		write_tool_text(id_json, ok ? `{"ok":true}` : `{"ok":false,"error":"block or page invalid"}`, is_error = !ok)
+
+	case "remove_block_from_page":
+		slug := get_str(args, "page_slug")
+		bid := get_str(args, "block_id")
+		ok := vault.remove_block_from_page(db, slug, bid)
+		write_tool_text(id_json, ok ? `{"ok":true}` : `{"ok":false,"error":"block placement not found or page invalid"}`, is_error = !ok)
 
 	case "ask_questions", "propose_edit", "propose_split", "propose_merge":
 		bid := get_str(args, "block_id")

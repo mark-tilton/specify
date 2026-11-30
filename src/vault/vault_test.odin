@@ -716,3 +716,137 @@ test_work_jobs_persistence_and_locks :: proc(t: ^testing.T) {
 	unlock_block(db, b1, "Marco")
 	unlock_block(db, b2, "Marco")
 }
+
+@(test)
+test_page_organization_sections_refiling_and_removal :: proc(t: ^testing.T) {
+	tmp_dir := "/tmp/specify_vault_test"
+	_ = os.make_directory_all(tmp_dir)
+	db_path := fmt.tprintf("%s/page_org_%d.db", tmp_dir, now_ms())
+	defer {
+		_ = os.remove(db_path)
+		_ = os.remove(fmt.tprintf("%s-wal", db_path))
+		_ = os.remove(fmt.tprintf("%s-shm", db_path))
+	}
+
+	db, ok := open(db_path)
+	testing.expect(t, ok, "vault.open should succeed")
+	defer close(db)
+
+	b_font1 := capture_crumb(db, "Specify uses JetBrains Mono at 16px body.", context.temp_allocator)
+	b_font2 := capture_crumb(db, "Runtime font resizing adjusts body and heading scales.", context.temp_allocator)
+	b_edit1 := capture_crumb(db, "Vim keybinds navigate across blocks.", context.temp_allocator)
+	b_unsec := capture_crumb(db, "Unsectioned note to refile.", context.temp_allocator)
+
+	// 1. Section-aware insertion: Font Selection -> Editor -> second block into Font Selection
+	testing.expect(t, place_block_on_page(db, "specify", "Specify", b_font1, "prose", "Font Selection", "Clara"))
+	testing.expect(t, place_block_on_page(db, "specify", "Specify", b_edit1, "prose", "Editor", "Clara"))
+	// Case-insensitive heading match should insert right after b_font1, before Editor heading!
+	testing.expect(t, place_block_on_page(db, "specify", "Specify", b_font2, "bullet", "font selection", "Marco"))
+
+	p1, ok1 := load_page(db, "specify")
+	testing.expect(t, ok1)
+	defer free_page_data(&p1)
+	testing.expect_value(t, len(p1.items), 5)
+	if len(p1.items) == 5 {
+		testing.expect_value(t, p1.items[0].ord, i32(0))
+		testing.expect_value(t, p1.items[0].item_kind, "heading")
+		testing.expect_value(t, p1.items[0].heading, "Font Selection")
+		testing.expect_value(t, p1.items[1].ord, i32(1))
+		testing.expect_value(t, p1.items[1].block_id, b_font1)
+		testing.expect_value(t, p1.items[2].ord, i32(2))
+		testing.expect_value(t, p1.items[2].block_id, b_font2)
+		testing.expect_value(t, p1.items[2].style, "bullet")
+		testing.expect_value(t, p1.items[3].ord, i32(3))
+		testing.expect_value(t, p1.items[3].item_kind, "heading")
+		testing.expect_value(t, p1.items[3].heading, "Editor")
+		testing.expect_value(t, p1.items[4].ord, i32(4))
+		testing.expect_value(t, p1.items[4].block_id, b_edit1)
+	}
+
+	// Verify list_page_headings and block_usages heading resolution
+	headings := list_page_headings(db, "specify", context.temp_allocator)
+	testing.expect_value(t, len(headings), 2)
+	if len(headings) == 2 {
+		testing.expect_value(t, headings[0], "Font Selection")
+		testing.expect_value(t, headings[1], "Editor")
+	}
+	usages_f2 := block_usages(db, b_font2, context.temp_allocator)
+	testing.expect_value(t, len(usages_f2), 1)
+	if len(usages_f2) == 1 {
+		testing.expect_value(t, usages_f2[0].page_slug, "specify")
+		testing.expect_value(t, usages_f2[0].heading, "Font Selection")
+		testing.expect_value(t, usages_f2[0].style, "bullet")
+	}
+
+	// 2. Re-filing an already-placed block into an existing heading section + updating style
+	testing.expect(t, place_block_on_page(db, "specify", "Specify", b_unsec, "prose", "Temp Section", "Clara"))
+	// Re-file b_unsec from Temp Section -> Font Selection (Temp Section becomes orphaned and must be pruned!)
+	testing.expect(t, place_block_on_page(db, "specify", "Specify", b_unsec, "bullet", "Font Selection", "Marco"))
+
+	p2, ok2 := load_page(db, "specify")
+	testing.expect(t, ok2)
+	defer free_page_data(&p2)
+	// Expected: [Font Selection, b_font1, b_font2, b_unsec, Editor, b_edit1]
+	testing.expect_value(t, len(p2.items), 6)
+	if len(p2.items) == 6 {
+		testing.expect_value(t, p2.items[0].heading, "Font Selection")
+		testing.expect_value(t, p2.items[1].block_id, b_font1)
+		testing.expect_value(t, p2.items[2].block_id, b_font2)
+		testing.expect_value(t, p2.items[3].block_id, b_unsec)
+		testing.expect_value(t, p2.items[3].style, "bullet")
+		testing.expect_value(t, p2.items[4].heading, "Editor")
+		testing.expect_value(t, p2.items[5].block_id, b_edit1)
+		for it, idx in p2.items {
+			testing.expect_value(t, it.ord, i32(idx))
+		}
+	}
+
+	// Re-file b_unsec into a brand-new section heading "Agents"
+	testing.expect(t, place_block_on_page(db, "specify", "Specify", b_unsec, "prose", "Agents", "Marco"))
+	headings2 := list_page_headings(db, "specify", context.temp_allocator)
+	testing.expect_value(t, len(headings2), 3)
+	if len(headings2) == 3 {
+		testing.expect_value(t, headings2[0], "Font Selection")
+		testing.expect_value(t, headings2[1], "Editor")
+		testing.expect_value(t, headings2[2], "Agents")
+	}
+
+	// 3. remove_block_from_page prunes orphaned headings and compacts ord values
+	testing.expect(t, !remove_block_from_page(db, "inbox", b_edit1), "cannot remove from virtual inbox")
+	testing.expect(t, !remove_block_from_page(db, "nonexistent", b_edit1), "cannot remove from missing page")
+	testing.expect(t, remove_block_from_page(db, "specify", b_edit1), "removing b_edit1 should succeed")
+	testing.expect(t, !remove_block_from_page(db, "specify", b_edit1), "removing already-removed block should return false")
+
+	// Editor heading had only b_edit1, so Editor heading must be pruned while Font Selection and Agents remain
+	p3, ok3 := load_page(db, "specify")
+	testing.expect(t, ok3)
+	defer free_page_data(&p3)
+	// Expected: [Font Selection, b_font1, b_font2, Agents, b_unsec]
+	testing.expect_value(t, len(p3.items), 5)
+	if len(p3.items) == 5 {
+		testing.expect_value(t, p3.items[0].heading, "Font Selection")
+		testing.expect_value(t, p3.items[1].block_id, b_font1)
+		testing.expect_value(t, p3.items[2].block_id, b_font2)
+		testing.expect_value(t, p3.items[3].heading, "Agents")
+		testing.expect_value(t, p3.items[4].block_id, b_unsec)
+		for it, idx in p3.items {
+			testing.expect_value(t, it.ord, i32(idx))
+		}
+	}
+
+	// Removing one of two blocks under Font Selection keeps the Font Selection heading
+	testing.expect(t, remove_block_from_page(db, "specify", b_font1), "removing b_font1 should succeed")
+	p4, ok4 := load_page(db, "specify")
+	testing.expect(t, ok4)
+	defer free_page_data(&p4)
+	testing.expect_value(t, len(p4.items), 4)
+	if len(p4.items) == 4 {
+		testing.expect_value(t, p4.items[0].heading, "Font Selection")
+		testing.expect_value(t, p4.items[1].block_id, b_font2)
+		testing.expect_value(t, p4.items[2].heading, "Agents")
+		testing.expect_value(t, p4.items[3].block_id, b_unsec)
+		for it, idx in p4.items {
+			testing.expect_value(t, it.ord, i32(idx))
+		}
+	}
+}
