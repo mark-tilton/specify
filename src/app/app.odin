@@ -207,6 +207,16 @@ App_State :: struct {
 	search_matches:           [dynamic]editor.Search_Match,
 	search_match_version:     u64,
 
+	global_search_open:       bool,
+	global_search_buf:        [256]u8,
+	global_search_len:        i32,
+	global_search_sel:        int,
+	global_search_scroll:     int,
+	global_search_truncated:  bool,
+	global_search_arena:      virtual.Arena,
+	global_search_docs:       [dynamic]editor.Search_Document,
+	global_search_matches:    [dynamic]editor.Page_Search_Match,
+
 	toast:                    [256]u8,
 	toast_len:                i32,
 
@@ -246,6 +256,7 @@ app_init :: proc "c" (host: ^shared.Host_API) -> rawptr {
 	}
 	_ = virtual.arena_init_growing(&app.cache_arena)
 	_ = virtual.arena_init_growing(&app.vis_arena)
+	_ = virtual.arena_init_growing(&app.global_search_arena)
 
 	agent.pool_start(&app.pool, app.root, shared.get_fixed_str(host.shader_dir[:], host.shader_dir_len))
 	refresh_caches(app)
@@ -285,12 +296,15 @@ app_shutdown :: proc "c" (state: rawptr, host: ^shared.Host_API, for_reload: boo
 	editor.buffer_destroy(&app.buf)
 	delete(app.leap_targets)
 	delete(app.search_matches)
+	delete(app.global_search_docs)
+	delete(app.global_search_matches)
 	delete(app.page_rows)
 	delete(app.comment_cards)
 	delete(app.vis_card_hits)
 	delete(app.video_controls)
 	virtual.arena_destroy(&app.cache_arena)
 	virtual.arena_destroy(&app.vis_arena)
+	virtual.arena_destroy(&app.global_search_arena)
 	ui.renderer_destroy(&app.renderer)
 	vault.close(app.db)
 	delete(app.root)
@@ -1180,6 +1194,12 @@ app_event :: proc "c" (state: rawptr, host: ^shared.Host_API, event: ^sdl.Event)
 			set_font_size(app, host, app.renderer.atlas.base_px + (event.wheel.y > 0 ? 1 : -1))
 			return
 		}
+		if app.global_search_open {
+			if event.wheel.y > 0 do global_search_move_sel(app, -1)
+			else if event.wheel.y < 0 do global_search_move_sel(app, 1)
+			host.needs_redraw = true
+			return
+		}
 		_, _, _, ph := editor_pane_bounds(app, host)
 		if app.panel_open && event.wheel.mouse_x >= host.logical_w - ui.AUX_W {
 			app.panel_scroll = max(app.panel_scroll - event.wheel.y * 42.0, 0)
@@ -1191,6 +1211,11 @@ app_event :: proc "c" (state: rawptr, host: ^shared.Host_API, event: ^sdl.Event)
 	case .MOUSE_BUTTON_DOWN:
 		app.leap_active = false
 		app.search_open = false
+		if app.global_search_open {
+			global_search_close(app)
+			host.needs_redraw = true
+			return
+		}
 		if event.button.button != 1 do return
 		mx, my := event.button.x, event.button.y
 		host.needs_redraw = true
@@ -1271,6 +1296,9 @@ app_event :: proc "c" (state: rawptr, host: ^shared.Host_API, event: ^sdl.Event)
 		case app.search_open:
 			append_to_fixed_buf(app.search_buf[:], &app.search_len, txt)
 			search_preview_update(app, host)
+		case app.global_search_open:
+			append_to_fixed_buf(app.global_search_buf[:], &app.global_search_len, txt)
+			global_search_update(app)
 		case app.picker_open:
 			append_to_fixed_buf(app.picker_buf[:], &app.picker_len, txt)
 			app.picker_sel = 0
@@ -1435,6 +1463,27 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 			}
 			app.capture_open = false
 			app.capture_len = 0
+		}
+		return
+	}
+
+	if app.global_search_open {
+		switch key {
+		case sdl.K_ESCAPE:
+			global_search_close(app)
+		case sdl.K_BACKSPACE:
+			backspace_fixed_buf(app.global_search_buf[:], &app.global_search_len)
+			global_search_update(app)
+		case sdl.K_DOWN:
+			global_search_move_sel(app, 1)
+		case sdl.K_UP:
+			global_search_move_sel(app, -1)
+		case sdl.K_J, sdl.K_N:
+			if ctrl do global_search_move_sel(app, 1)
+		case sdl.K_K, sdl.K_P:
+			if ctrl do global_search_move_sel(app, -1)
+		case sdl.K_RETURN, sdl.K_KP_ENTER:
+			global_search_jump_selected(app, host)
 		}
 		return
 	}
@@ -1882,6 +1931,8 @@ handle_pending :: proc(app: ^App_State, host: ^shared.Host_API, pk: Pending_Key,
 			app.capture_open = true
 			app.capture_len = 0
 			app.suppress_next_text_input = true
+		case sdl.K_SLASH:
+			if !shift do global_search_open_overlay(app)
 		case sdl.K_U:
 			app.usage_open = !app.usage_open
 		}
@@ -2154,6 +2205,113 @@ search_step :: proc(app: ^App_State, host: ^shared.Host_API, backwards: bool) {
 	}
 }
 
+// --- full-text search across all pages (`<Space>/`) ---
+
+GLOBAL_SEARCH_MAX_ROWS    :: 12
+GLOBAL_SEARCH_MAX_MATCHES :: 500
+
+@(private)
+global_search_open_overlay :: proc(app: ^App_State) {
+	app.global_search_open = true
+	app.global_search_len = 0
+	app.global_search_sel = 0
+	app.global_search_scroll = 0
+	app.global_search_truncated = false
+	app.suppress_next_text_input = true
+	clear(&app.global_search_matches)
+	clear(&app.global_search_docs)
+	virtual.arena_free_all(&app.global_search_arena)
+	a := virtual.arena_allocator(&app.global_search_arena)
+
+	pages := app.pages_cache[:]
+	if len(pages) == 0 {
+		pages = vault.list_pages(app.root, context.temp_allocator)[:]
+	}
+	for p in pages {
+		text := ""
+		if p.slug == app.buf.slug {
+			text = strings.clone(editor.buffer_text(&app.buf), a)
+		} else if t, ok := vault.read_page(app.root, p.slug, a); ok {
+			text = t
+		} else {
+			continue
+		}
+		append(&app.global_search_docs, editor.Search_Document{
+			slug  = strings.clone(p.slug, a),
+			title = strings.clone(p.title, a),
+			text  = text,
+		})
+	}
+}
+
+@(private)
+global_search_close :: proc(app: ^App_State) {
+	app.global_search_open = false
+	clear(&app.global_search_matches)
+	clear(&app.global_search_docs)
+	virtual.arena_free_all(&app.global_search_arena)
+}
+
+@(private)
+global_search_update :: proc(app: ^App_State) {
+	q := shared.get_fixed_str(app.global_search_buf[:], app.global_search_len)
+	app.global_search_truncated = editor.find_page_search_matches(
+		app.global_search_docs[:],
+		q,
+		&app.global_search_matches,
+		max_matches = GLOBAL_SEARCH_MAX_MATCHES,
+	)
+	app.global_search_sel = 0
+	app.global_search_scroll = 0
+}
+
+@(private)
+global_search_move_sel :: proc(app: ^App_State, delta: int) {
+	n := len(app.global_search_matches)
+	if n == 0 {
+		app.global_search_sel = 0
+		app.global_search_scroll = 0
+		return
+	}
+	app.global_search_sel = clamp(app.global_search_sel + delta, 0, n - 1)
+	if app.global_search_sel < app.global_search_scroll {
+		app.global_search_scroll = app.global_search_sel
+	} else if app.global_search_sel >= app.global_search_scroll + GLOBAL_SEARCH_MAX_ROWS {
+		app.global_search_scroll = app.global_search_sel - GLOBAL_SEARCH_MAX_ROWS + 1
+	}
+}
+
+@(private)
+global_search_jump_selected :: proc(app: ^App_State, host: ^shared.Host_API) {
+	if len(app.global_search_matches) == 0 {
+		global_search_close(app)
+		return
+	}
+	sel := clamp(app.global_search_sel, 0, len(app.global_search_matches) - 1)
+	m := app.global_search_matches[sel]
+	slug := strings.clone(m.slug, context.temp_allocator)
+	offset := m.byte_offset
+	query := strings.clone(shared.get_fixed_str(app.global_search_buf[:], app.global_search_len), context.temp_allocator)
+	global_search_close(app)
+
+	if editor.buffer_is_visual(&app.buf) do set_mode(app, .Normal)
+	if slug == app.buf.slug {
+		editor.buffer_jump_to(&app.buf, offset)
+	} else {
+		open_page(app, slug, offset)
+	}
+	app.focus = .Editor
+
+	if len(query) > 0 {
+		shared.set_fixed_str(app.search_buf[:], &app.search_len, query)
+		app.search_active = true
+		refresh_search_matches(app, force = true)
+	}
+
+	_, _, pw, ph := editor_pane_bounds(app, host)
+	ensure_cursor_visible(app, pw, ph)
+}
+
 // ============================================================================
 // Rendering
 // ============================================================================
@@ -2198,12 +2356,13 @@ app_step :: proc "c" (state: rawptr, host: ^shared.Host_API) {
 	render_status_bar(app, r, host, secs[:])
 
 	switch {
-	case app.picker_open:  render_picker_float(app, r, host)
-	case app.cmd_open:     render_cmd_float(app, r, host)
-	case app.search_open:  render_search_float(app, r, host)
-	case app.capture_open: render_capture_float(app, r, host)
-	case app.usage_open:   render_usage_float(app, r, host)
-	case app.help_open:    render_help_float(r, host)
+	case app.picker_open:        render_picker_float(app, r, host)
+	case app.global_search_open: render_global_search_float(app, r, host)
+	case app.cmd_open:           render_cmd_float(app, r, host)
+	case app.search_open:        render_search_float(app, r, host)
+	case app.capture_open:       render_capture_float(app, r, host)
+	case app.usage_open:         render_usage_float(app, r, host)
+	case app.help_open:          render_help_float(r, host)
 	}
 
 	ui.renderer_submit(r, host)
@@ -2996,6 +3155,7 @@ render_status_bar :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_A
 	case app.focus == .Panel:          mode_s, mode_c = "THREADS", ui.COL_SPRING_BLUE
 	case app.focus == .Explorer:       mode_s, mode_c = "EXPLORER", ui.COL_SPRING_BLUE
 	case app.search_open:              mode_s, mode_c = "SEARCH", ui.COL_SURIMI_ORANGE
+	case app.global_search_open:       mode_s, mode_c = "SEARCH ALL", ui.COL_SURIMI_ORANGE
 	case app.leap_active:              mode_s, mode_c = "LEAP", ui.COL_SURIMI_ORANGE
 	case app.buf.mode == .Insert:      mode_s, mode_c = "INSERT", ui.COL_SPRING_GREEN
 	case app.buf.mode == .Visual:      mode_s, mode_c = "VISUAL", ui.COL_ONI_VIOLET
@@ -3111,6 +3271,105 @@ render_search_float :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host
 }
 
 @(private)
+fit_match_snippet :: proc(
+	r: ^ui.Renderer,
+	line: string,
+	match_start: int,
+	match_end: int,
+	max_w: f32,
+) -> (prefix: string, matched: string, suffix: string, ellipsis: bool) {
+	ms := clamp(match_start, 0, len(line))
+	me := clamp(match_end, ms, len(line))
+	start := 0
+	prefix_limit := max_w * 0.55
+	for start < ms && ui.measure_text(r, line[start:ms], .Regular) > prefix_limit {
+		_, sz := utf8.decode_rune_in_string(line[start:])
+		start += max(sz, 1)
+		ellipsis = true
+	}
+	return line[start:ms], line[ms:me], line[me:], ellipsis
+}
+
+@(private)
+render_global_search_float :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API) {
+	fw := min(f32(720), host.logical_w - 40)
+	matches := app.global_search_matches[:]
+	rows := min(len(matches), GLOBAL_SEARCH_MAX_ROWS)
+	row_h := r.atlas.metrics[.Regular].line_height + 6
+	fh := f32(42) + f32(max(rows, 1)) * row_h + 30
+	fx := math.round((host.logical_w - fw) * 0.5)
+	fy := math.round(host.logical_h * 0.14)
+	ui.draw_box(r, fx, fy, fw, fh, ui.COL_SUMI0, ui.COL_SURIMI_ORANGE, 1)
+
+	q := shared.get_fixed_str(app.global_search_buf[:], app.global_search_len)
+	count_str := ""
+	count_col := ui.COL_FUJI_GRAY
+	if app.global_search_len > 0 {
+		total := len(matches)
+		if total == 0 {
+			count_str = "0 matches"
+			count_col = ui.COL_PEACH_RED
+		} else if app.global_search_truncated {
+			count_str = fmt.tprintf("%d+ matches", total)
+			count_col = ui.COL_WAVE_AQUA
+		} else if total == 1 {
+			count_str = "1 match"
+			count_col = ui.COL_WAVE_AQUA
+		} else {
+			count_str = fmt.tprintf("%d matches", total)
+			count_col = ui.COL_WAVE_AQUA
+		}
+	}
+	cw := len(count_str) > 0 ? ui.measure_text(r, count_str, .Small) + 16 : f32(0)
+
+	ui.push_clip(r, fx + 10, fy + 6, max(fw - cw - 20, f32(40)), r.atlas.metrics[.Regular].line_height + 6)
+	tw := ui.draw_text(r, fx + 12, fy + 10, fmt.tprintf("/ %s", q), ui.COL_CARP_YELLOW, .Regular)
+	ui.draw_rect(r, fx + 13 + tw, fy + 11, 2, r.atlas.metrics[.Regular].line_height - 2, ui.COL_SURIMI_ORANGE)
+	ui.pop_clip(r)
+
+	if len(count_str) > 0 {
+		sw := ui.measure_text(r, count_str, .Small)
+		ui.draw_text(r, fx + fw - sw - 12, fy + 12, count_str, count_col, .Small)
+	}
+	ui.draw_rect(r, fx + 1, fy + 36, fw - 2, 1, ui.COL_SUMI4)
+
+	ry := fy + 42
+	if app.global_search_len == 0 {
+		ui.draw_text(r, fx + 14, ry + 4, "type to search across all pages", ui.COL_FUJI_GRAY, .Small)
+	} else if len(matches) == 0 {
+		ui.draw_text(r, fx + 14, ry + 4, "no matching lines across pages", ui.COL_FUJI_GRAY, .Small)
+	} else {
+		sel := clamp(app.global_search_sel, 0, len(matches) - 1)
+		first := clamp(app.global_search_scroll, 0, max(len(matches) - rows, 0))
+		for i in first ..< first + rows {
+			m := matches[i]
+			if i == sel do ui.draw_rect(r, fx + 1, ry, fw - 2, row_h, ui.COL_SUMI5)
+			loc := fmt.tprintf("%s:%d", m.title, m.line_num)
+			loc_w := ui.measure_text(r, loc, .Small)
+			ui.draw_text(r, fx + fw - loc_w - 12, ry + 5, loc, ui.COL_CRYSTAL_BLUE, .Small)
+
+			snip_w := max(fw - loc_w - 36, f32(60))
+			prefix, matched, suffix, ellipsis := fit_match_snippet(r, m.line_text, m.match_start, m.match_end, snip_w)
+			ui.push_clip(r, fx + 10, ry, snip_w, row_h)
+			sx := fx + 12
+			if ellipsis do sx += ui.draw_text(r, sx, ry + 3, "…", ui.COL_FUJI_GRAY, .Regular)
+			if len(prefix) > 0 do sx += ui.draw_text(r, sx, ry + 3, prefix, ui.COL_OLD_WHITE, .Regular)
+			if len(matched) > 0 {
+				mw := ui.measure_text(r, matched, .Bold)
+				ui.draw_rect(r, sx - 1, ry + 2, mw + 2, row_h - 4, ui.with_alpha(ui.COL_SURIMI_ORANGE, 0.25))
+				sx += ui.draw_text(r, sx, ry + 3, matched, ui.COL_CARP_YELLOW, .Bold)
+			}
+			if len(suffix) > 0 do _ = ui.draw_text(r, sx, ry + 3, suffix, ui.COL_OLD_WHITE, .Regular)
+			ui.pop_clip(r)
+			ry += row_h
+		}
+	}
+
+	ui.draw_rect(r, fx + 1, fy + fh - 26, fw - 2, 1, ui.COL_SUMI4)
+	ui.draw_text(r, fx + 12, fy + fh - 20, "Enter: jump   ↑/↓ or Ctrl+j/k: select   Esc: cancel", ui.COL_FUJI_GRAY, .Small)
+}
+
+@(private)
 render_capture_float :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API) {
 	fw := min(f32(640), host.logical_w - 40)
 	fx := math.round((host.logical_w - fw) * 0.5)
@@ -3163,6 +3422,7 @@ render_help_float :: proc(r: ^ui.Renderer, host: ^shared.Host_API) {
 		{"gg / G  ]] / [[", "top / bottom, next / previous heading"},
 		{"s{2 chars}", "leap to a visible match"},
 		{"/  n / N", "search current page, next / previous match"},
+		{"<Space>/", "search across all pages"},
 		{"i a I A o O", "insert (Esc saves; agents wait until you stop)"},
 		{"v / V  (d x y c p o)", "visual / visual-line mode"},
 		{"c{w e b 0 $ l c iw aw} C D x", "change / delete"},
