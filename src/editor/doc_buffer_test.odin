@@ -159,3 +159,37 @@ test_replace_at :: proc(t: ^testing.T) {
 	buffer_undo(b)
 	testing.expect_value(t, buffer_text(b), "Bug reports are automatically\nnext")
 }
+
+@(test)
+test_ensure_range_visible :: proc(t: ^testing.T) {
+	sb := strings.builder_make(context.temp_allocator)
+	for i in 0 ..< 60 {
+		strings.write_string(&sb, "line\n")
+	}
+	b := make_buf(strings.to_string(sb))
+	defer free_buf(b)
+
+	view_h := f32(200) // 10 lines at 20px each
+
+	// Scroll down to a multi-line range near the bottom.
+	s_off := b.lines[40].byte_start
+	e_off := b.lines[42].byte_end
+	buffer_ensure_range_visible(b, s_off, e_off, view_h)
+	testing.expect(t, b.scroll_y > 0)
+	testing.expect(t, b.lines[40].y >= b.scroll_y)
+	testing.expect(t, b.lines[42].y + b.lines[42].h <= b.scroll_y + view_h)
+
+	// Scroll back up to a range near the top.
+	top_s := b.lines[2].byte_start
+	top_e := b.lines[3].byte_end
+	buffer_ensure_range_visible(b, top_s, top_e, view_h)
+	testing.expect(t, b.lines[2].y >= b.scroll_y)
+	testing.expect(t, b.lines[3].y + b.lines[3].h <= b.scroll_y + view_h)
+
+	// Range taller than viewport brings its start into view.
+	tall_s := b.lines[25].byte_start
+	tall_e := b.lines[45].byte_end
+	buffer_ensure_range_visible(b, tall_s, tall_e, view_h)
+	testing.expect(t, b.lines[25].y >= b.scroll_y)
+	testing.expect(t, b.lines[25].y + b.lines[25].h <= b.scroll_y + view_h)
+}

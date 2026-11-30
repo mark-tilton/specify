@@ -83,6 +83,12 @@ Video_Control_Hit :: struct {
 	player:      ^Video_Player,
 }
 
+Comment_Card_Hit :: struct {
+	comment_id: i64,
+	y0:         f32,
+	y1:         f32,
+}
+
 // Comment anchored to a byte range in the current page (or to its section heading when the quote is gone).
 Anchor :: struct {
 	comment: int, // index into comments_cache
@@ -176,6 +182,7 @@ App_State :: struct {
 		y0:  f32,
 		y1:  f32,
 	},
+	comment_cards:            [dynamic]Comment_Card_Hit,
 	btn_agent_minus:          [4]f32,
 	btn_agent_plus:           [4]f32,
 	btn_usage:                [4]f32,
@@ -244,6 +251,7 @@ app_shutdown :: proc "c" (state: rawptr, host: ^shared.Host_API, for_reload: boo
 	editor.buffer_destroy(&app.buf)
 	delete(app.leap_targets)
 	delete(app.page_rows)
+	delete(app.comment_cards)
 	delete(app.vis_card_hits)
 	delete(app.video_controls)
 	virtual.arena_destroy(&app.cache_arena)
@@ -315,6 +323,7 @@ open_page :: proc(app: ^App_State, slug: string, offset := -1) {
 	app.saved_mtime = vault.page_mtime_ms(app.root, slug)
 	app.selected_comment = 0
 	app.panel_scroll = 0
+	clear(&app.comment_cards)
 	if offset >= 0 do editor.buffer_jump_to(&app.buf, offset)
 	agent.pool_set_editing(&app.pool, slug, false)
 	app.last_refresh_ms = 0
@@ -790,7 +799,7 @@ submit_compose :: proc(app: ^App_State, as_reply: bool) {
 }
 
 @(private)
-jump_to_comment :: proc(app: ^App_State, delta: int) {
+jump_to_comment :: proc(app: ^App_State, host: ^shared.Host_API, delta: int) {
 	text := editor.buffer_text(&app.buf)
 	secs := vault.parse_sections(text, context.temp_allocator)
 	anchors := ordered_comments(compute_anchors(app, secs[:])[:])
@@ -798,32 +807,48 @@ jump_to_comment :: proc(app: ^App_State, delta: int) {
 	if delta > 0 {
 		for a in anchors {
 			if a.start > app.buf.cursor {
-				select_anchor(app, a)
+				select_anchor(app, host, a)
 				return
 			}
 		}
-		select_anchor(app, anchors[0])
+		select_anchor(app, host, anchors[0])
 	} else {
 		#reverse for a in anchors {
 			if a.start < app.buf.cursor {
-				select_anchor(app, a)
+				select_anchor(app, host, a)
 				return
 			}
 		}
-		select_anchor(app, anchors[len(anchors) - 1])
+		select_anchor(app, host, anchors[len(anchors) - 1])
 	}
 }
 
 @(private)
-select_anchor :: proc(app: ^App_State, a: Anchor) {
+select_anchor :: proc(app: ^App_State, host: ^shared.Host_API, a: Anchor) {
 	app.selected_comment = app.comments_cache[a.comment].id
 	editor.buffer_jump_to(&app.buf, a.start)
 	app.panel_open = true
+	_, _, pw, ph := editor_pane_bounds(app, host)
+	if editor.buffer_needs_layout(&app.buf, pw) do editor.buffer_relayout(&app.buf, &app.renderer, pw)
+	editor.buffer_ensure_range_visible(&app.buf, a.start, a.end, ph)
+}
+
+@(private)
+select_comment_by_id :: proc(app: ^App_State, host: ^shared.Host_API, id: i64) {
+	text := editor.buffer_text(&app.buf)
+	secs := vault.parse_sections(text, context.temp_allocator)
+	anchors := compute_anchors(app, secs[:])
+	for a in anchors {
+		if app.comments_cache[a.comment].id == id {
+			select_anchor(app, host, a)
+			return
+		}
+	}
 }
 
 // Moves the panel selection through comments in page order.
 @(private)
-step_selection :: proc(app: ^App_State, delta: int) {
+step_selection :: proc(app: ^App_State, host: ^shared.Host_API, delta: int) {
 	text := editor.buffer_text(&app.buf)
 	secs := vault.parse_sections(text, context.temp_allocator)
 	anchors := ordered_comments(compute_anchors(app, secs[:])[:])
@@ -833,7 +858,7 @@ step_selection :: proc(app: ^App_State, delta: int) {
 		if app.comments_cache[a.comment].id == app.selected_comment do cur = i
 	}
 	next := cur < 0 ? 0 : clamp(cur + delta, 0, len(anchors) - 1)
-	select_anchor(app, anchors[next])
+	select_anchor(app, host, anchors[next])
 }
 
 // ============================================================================
@@ -936,6 +961,12 @@ app_event :: proc "c" (state: rawptr, host: ^shared.Host_API, event: ^sdl.Event)
 		if app.panel_open && mx >= host.logical_w - ui.AUX_W {
 			if app.buf.mode == .Insert do set_mode(app, .Normal)
 			app.focus = .Panel
+			for card in app.comment_cards {
+				if my >= card.y0 && my <= card.y1 {
+					select_comment_by_id(app, host, card.comment_id)
+					break
+				}
+			}
 			return
 		}
 		app.focus = .Editor
@@ -1165,9 +1196,9 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 		case sdl.K_ESCAPE:
 			app.focus = .Editor
 		case sdl.K_J, sdl.K_DOWN:
-			step_selection(app, 1)
+			step_selection(app, host, 1)
 		case sdl.K_K, sdl.K_UP:
-			step_selection(app, -1)
+			step_selection(app, host, -1)
 		case sdl.K_RETURN, sdl.K_KP_ENTER, sdl.K_O:
 			app.focus = .Editor
 		case sdl.K_A, sdl.K_I:
@@ -1178,10 +1209,10 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 			if cm, _, ok := comment_by_id(app, app.selected_comment); ok {
 				if cm.kind == "work" {
 					approve_work(app, cm)
-					step_selection(app, 1)
+					step_selection(app, host, 1)
 					refresh_caches(app)
 				} else if accept_suggestion(app, cm, 0) {
-					step_selection(app, 1)
+					step_selection(app, host, 1)
 					refresh_caches(app)
 				}
 			}
@@ -1189,7 +1220,7 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 			if !ctrl {
 				if cm, _, ok := comment_by_id(app, app.selected_comment); ok && is_text_suggestion(cm.kind) {
 					if accept_suggestion(app, cm, int(key - sdl.K_1)) {
-						step_selection(app, 1)
+						step_selection(app, host, 1)
 						refresh_caches(app)
 					}
 				}
@@ -1197,7 +1228,7 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 		case sdl.K_X:
 			if cm, _, ok := comment_by_id(app, app.selected_comment); ok {
 				dismiss_comment(app, cm)
-				step_selection(app, 1)
+				step_selection(app, host, 1)
 				refresh_caches(app)
 			}
 		case sdl.K_SPACE:
@@ -1419,7 +1450,7 @@ handle_pending :: proc(app: ^App_State, host: ^shared.Host_API, pk: Pending_Key,
 		case sdl.K_RIGHTBRACKET, sdl.K_LEFTBRACKET:
 			editor.buffer_jump_heading(b, delta)
 		case sdl.K_C:
-			jump_to_comment(app, delta)
+			jump_to_comment(app, host, delta)
 		}
 	case .D:
 		if key == sdl.K_D {
@@ -2111,6 +2142,7 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 		_ = draw_wrapped_small(r, x + pad, 40, inner, msg, ui.COL_FUJI_GRAY, 6)
 	}
 
+	clear(&app.comment_cards)
 	ui.push_clip(r, x + 1, 30, w - 1, list_bottom - 30)
 	y := 38 - app.panel_scroll
 	sel_y0, sel_y1: f32 = -1, -1
@@ -2145,6 +2177,11 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 		}
 
 		if selected do sel_y0, sel_y1 = y, y + card_h
+		card_y0 := max(y, 30)
+		card_y1 := min(y + card_h, list_bottom)
+		if card_y1 > card_y0 {
+			append(&app.comment_cards, Comment_Card_Hit{comment_id = cm.id, y0 = card_y0, y1 = card_y1})
+		}
 		ui.draw_rect(r, x + pad, y, inner, card_h, selected ? ui.COL_SUMI3 : ui.COL_SUMI1)
 		ui.draw_rect(r, x + pad, y, selected ? 3 : 2, card_h, in_sec || selected ? col : ui.with_alpha(col, 0.4))
 		ui.draw_text(r, x + pad + 9, y + 5, fmt.tprintf("%s %s", sign, cm.kind), col, .Small)

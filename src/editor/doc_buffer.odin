@@ -250,17 +250,35 @@ cursor_visual_pos :: proc(b: ^Doc_Buffer) -> (vis_idx: int, col: int) {
 	return visual_pos(b, b.cursor)
 }
 
-buffer_ensure_cursor_visible :: proc(b: ^Doc_Buffer, view_h: f32) {
-	vis_idx, _ := cursor_visual_pos(b)
-	if vis_idx < 0 do return
-	vl := b.lines[vis_idx]
-	margin := vl.h * 2.5
-	if vl.y - margin < b.scroll_y {
-		b.scroll_y = max(vl.y - margin, 0)
-	} else if vl.y + vl.h + margin > b.scroll_y + view_h {
-		b.scroll_y = vl.y + vl.h + margin - view_h
+buffer_ensure_range_visible :: proc(b: ^Doc_Buffer, start, end: int, view_h: f32) {
+	s_idx, _ := visual_pos(b, start)
+	if s_idx < 0 do return
+	e_idx := s_idx
+	if end > start {
+		e_idx, _ = visual_pos(b, end - 1)
+		if e_idx < s_idx do e_idx = s_idx
+	}
+	top := b.lines[s_idx]
+	bot := b.lines[e_idx]
+	margin := top.h * 2.5
+	y0 := top.y
+	y1 := bot.y + bot.h
+	if y1 - y0 + margin * 2 <= view_h {
+		if y0 - margin < b.scroll_y {
+			b.scroll_y = max(y0 - margin, 0)
+		} else if y1 + margin > b.scroll_y + view_h {
+			b.scroll_y = y1 + margin - view_h
+		}
+	} else {
+		if y0 - margin < b.scroll_y || y0 + top.h + margin > b.scroll_y + view_h {
+			b.scroll_y = max(y0 - margin, 0)
+		}
 	}
 	b.scroll_y = clamp(b.scroll_y, 0, max(b.total_height - view_h, 0))
+}
+
+buffer_ensure_cursor_visible :: proc(b: ^Doc_Buffer, view_h: f32) {
+	buffer_ensure_range_visible(b, b.cursor, b.cursor, view_h)
 }
 
 // --- motions ---
