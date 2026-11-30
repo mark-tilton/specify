@@ -44,4 +44,5 @@ foreign sqlite3_lib {
 	sqlite3_column_double  :: proc(stmt: ^Stmt, iCol: c.int) -> f64 ---
 	sqlite3_last_insert_rowid :: proc(db: ^DB) -> i64 ---
 	sqlite3_changes        :: proc(db: ^DB) -> c.int ---
+	sqlite3_busy_timeout   :: proc(db: ^DB, ms: c.int) -> c.int ---
 }

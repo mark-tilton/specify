@@ -3,12 +3,9 @@ package specify_editor
 import "core:math"
 import "core:strings"
 import ui "specify:ui"
-import vault "specify:vault"
 
 FLOWCHART_MAX_NODES :: 24
 FLOWCHART_MAX_EDGES :: 48
-VIZ_MAX_MEDIA_H     :: f32(260.0)
-VIZ_DEFAULT_VIDEO_H :: f32(180.0)
 
 Flowchart_Node :: struct {
 	label: string,
@@ -215,67 +212,15 @@ layout_flowchart :: proc(source: string, max_w: f32, m_small: ui.Font_Metrics, a
 	return out
 }
 
-// Compute consistent layout height for any visualization card (used by both buffer_relayout and render_page_buffer).
-viz_card_layout :: proc(
-	v: vault.Visualization_Record,
-	card_w: f32,
-	m_small: ui.Font_Metrics,
-	tex_w: i32,
-	tex_h: i32,
-) -> (card_h: f32, media_w: f32, media_h: f32, caption_lines: int) {
-	inner_w := max(card_w - 20.0, 140.0)
+// Height of the card that renders a vis fence's diagram (header + canvas + padding).
+vis_card_layout :: proc(source: string, card_w: f32, m_small: ui.Font_Metrics) -> (card_h: f32, canvas_w: f32, canvas_h: f32) {
+	canvas_w = max(card_w - 20.0, 140.0)
 	header_h := m_small.line_height + 10.0
-
-	switch v.kind {
-	case "flowchart":
-		fc := layout_flowchart(v.source, inner_w, m_small, context.temp_allocator)
-		media_w = inner_w
-		media_h = fc.canvas_h
-
-	case "screenshot":
-		if tex_w > 0 && tex_h > 0 {
-			aspect := f32(tex_w) / f32(tex_h)
-			mw := min(inner_w, f32(tex_w))
-			mh := mw / max(aspect, 0.1)
-			if mh > VIZ_MAX_MEDIA_H {
-				mh = VIZ_MAX_MEDIA_H
-				mw = mh * aspect
-			}
-			media_w = max(math.floor(mw), 64.0)
-			media_h = max(math.floor(mh), 48.0)
-		} else {
-			media_w = min(inner_w, 360.0)
-			media_h = 120.0
-		}
-
-	case "video":
-		if tex_w > 0 && tex_h > 0 {
-			aspect := f32(tex_w) / f32(tex_h)
-			mw := min(inner_w, f32(tex_w))
-			mh := mw / max(aspect, 0.1)
-			if mh > VIZ_MAX_MEDIA_H {
-				mh = VIZ_MAX_MEDIA_H
-				mw = mh * aspect
-			}
-			media_w = max(math.floor(mw), 120.0)
-			media_h = max(math.floor(mh), 80.0)
-		} else {
-			media_w = min(inner_w, 360.0)
-			media_h = min(media_w * 9.0 / 16.0, VIZ_DEFAULT_VIDEO_H)
-		}
-
-	case:
-		media_w = inner_w
-		media_h = 60.0
+	if len(strings.trim_space(source)) == 0 {
+		canvas_h = m_small.line_height + 12.0
+	} else {
+		canvas_h = layout_flowchart(source, canvas_w, m_small, context.temp_allocator).canvas_h
 	}
-
-	caption_h: f32 = 0
-	if len(strings.trim_space(v.caption)) > 0 {
-		cap_cols := max(int(math.floor(inner_w / max(m_small.cell_w, 1.0))), 20)
-		caption_lines = clamp(int(math.ceil(f32(len(v.caption)) / f32(cap_cols))), 1, 3)
-		caption_h = f32(caption_lines) * m_small.line_height + 6.0
-	}
-
-	card_h = header_h + media_h + caption_h + 12.0
+	card_h = header_h + canvas_h + 12.0
 	return
 }

@@ -11,8 +11,8 @@ Host_API :: struct {
 	gpu:             ^sdl.GPUDevice,
 
 	// Startup paths (passed via CLI/env to host, interpreted entirely by app.so)
-	vault_path:      [512]u8,
-	vault_path_len:  i32,
+	home_path:       [512]u8, // Specify home (pages/ + state.db); empty means the default
+	home_path_len:   i32,
 	shader_dir:      [512]u8,
 	shader_dir_len:  i32,
 

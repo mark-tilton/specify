@@ -10,7 +10,7 @@ import sdl "vendor:sdl3"
 
 import shared "specify:shared"
 
-// Ultra-thin permanent host executable (~160 LOC, zero vault/editor/agent imports).
+// Ultra-thin permanent host executable (~160 LOC, zero app imports).
 // Owns ONLY the SDL3 window, SDL_GPUDevice, an opaque 64KB reload buffer, and the
 // .so hot-reload watcher. Everything else (SQLite, agy worker, editor, UI, or even
 // a real-time 120fps game loop) lives in build/specify_app.so and reloads live!
@@ -162,10 +162,10 @@ main :: proc() {
 	shader_dir := fmt.tprintf("%s/shaders", exe_dir)
 	_ = os.make_directory_all(live_dir)
 
-	vault_path := os.get_env("SPECIFY_VAULT", context.temp_allocator)
+	home_path := os.get_env("SPECIFY_HOME", context.temp_allocator)
 	for i := 1; i < len(os.args); i += 1 {
-		if os.args[i] == "--vault" && i + 1 < len(os.args) {
-			vault_path = os.args[i + 1]
+		if os.args[i] == "--home" && i + 1 < len(os.args) {
+			home_path = os.args[i + 1]
 			i += 1
 		}
 	}
@@ -210,7 +210,7 @@ main :: proc() {
 		reload_buf      = raw_data(reload_mem),
 		reload_cap      = RELOAD_BUF_CAP,
 	}
-	shared.set_fixed_str(host.vault_path[:], &host.vault_path_len, vault_path)
+	shared.set_fixed_str(host.home_path[:], &host.home_path_len, home_path)
 	shared.set_fixed_str(host.shader_dir[:], &host.shader_dir_len, shader_dir)
 	update_metrics(&host)
 
