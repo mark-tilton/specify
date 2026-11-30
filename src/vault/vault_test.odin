@@ -251,6 +251,21 @@ test_bug_job_waits_for_questions :: proc(t: ^testing.T) {
 	bug_job, bug_ok := claim_job(db, "Iris", context.temp_allocator)
 	testing.expect(t, bug_ok)
 	testing.expect_value(t, bug_job.id, bug_jid)
+	finish_job(db, bug_jid, "landed", "done")
+
+	// An open question attached directly to the report also delays auto-start.
+	rep_q := add_comment(db, "p", "OtherSection", "quote", "question", "Clarify report detail?", author = "Clara")
+	rid2 := add_report(db, "edge case")
+	set_report(db, rid2, "bug", "needs clarification", "p", rep_q)
+	bug_jid2 := enqueue_job(db, "p", "S", "sec text", "", "fix edge case", "/repo", report_id = rid2)
+
+	_, blocked_by_rep := claim_job(db, "Iris", context.temp_allocator)
+	testing.expect(t, !blocked_by_rep)
+
+	set_comment_status(db, rep_q, "approved")
+	bug_job2, bug_ok2 := claim_job(db, "Iris", context.temp_allocator)
+	testing.expect(t, bug_ok2)
+	testing.expect_value(t, bug_job2.id, bug_jid2)
 }
 
 @(test)

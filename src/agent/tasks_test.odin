@@ -370,3 +370,32 @@ test_edit_request_schema_and_apply :: proc(t: ^testing.T) {
 	testing.expect_value(t, cm_edit.status, "open")
 	testing.expect(t, !cm_edit.awaiting_agent)
 }
+
+@(test)
+test_bug_job_uses_latest_section_text :: proc(t: ^testing.T) {
+	root := test_temp_root(t)
+	defer os.remove_all(root)
+
+	updated_page := "# Spec\n\n## Work\nUpdated section after question answered.\n"
+	testing.expect(t, vault.write_page(root, "spec", updated_page))
+
+	bug_job := vault.Job{
+		page         = "spec",
+		section      = "Spec > Work",
+		section_text = "## Work\nOld section before question answered.\n",
+		report_id    = 42,
+	}
+	title, bug_sec := job_section_text(root, bug_job, context.temp_allocator)
+	testing.expect_value(t, title, "Spec")
+	testing.expect_value(t, bug_sec, "## Work\nUpdated section after question answered.\n")
+
+	// Non-report jobs keep the section text snapshot captured at approval.
+	approved_job := vault.Job{
+		page         = "spec",
+		section      = "Spec > Work",
+		section_text = "## Work\nApproved snapshot.\n",
+		report_id    = 0,
+	}
+	_, approved_sec := job_section_text(root, approved_job, context.temp_allocator)
+	testing.expect_value(t, approved_sec, "## Work\nApproved snapshot.\n")
+}

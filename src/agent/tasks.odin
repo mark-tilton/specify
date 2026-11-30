@@ -1044,9 +1044,23 @@ draw_vis :: proc(slot: ^Agent_Slot, db: ^vault.DB, pg: vault.Page_File, sec_key,
 // --- work ---
 
 @(private)
+job_section_text :: proc(root: string, job: vault.Job, allocator := context.temp_allocator) -> (title: string, section_text: string) {
+	page_text, page_ok := vault.read_page(root, job.page, allocator)
+	title = vault.page_title(page_text, job.page)
+	section_text = job.section_text
+	if job.report_id > 0 && page_ok {
+		secs := vault.parse_sections(page_text, context.temp_allocator)
+		if i := vault.find_section(secs[:], job.section); i >= 0 {
+			section_text = page_text[secs[i].start:secs[i].end]
+		}
+	}
+	return title, section_text
+}
+
+@(private)
 run_job :: proc(slot: ^Work_Slot, db: ^vault.DB, job: vault.Job) {
 	p := slot.pool
-	title := vault.page_title(vault.read_page(p.root, job.page, context.temp_allocator) or_else "", job.page)
+	title, section_text := job_section_text(p.root, job, context.temp_allocator)
 	set_agent_busy(p, db, slot.name, .Work, "implementing", fmt.tprintf("implementing %s", title), job.page, job.section)
 	commit_pages(p, fmt.tprintf("%s: %s", title, job.section))
 
@@ -1079,8 +1093,8 @@ run_job :: proc(slot: ^Work_Slot, db: ^vault.DB, job: vault.Job) {
 			"This is Specify itself: `./build.sh app` must succeed, and `odin test src/vault -collection:specify=src` and `odin test src/editor -collection:specify=src` must pass. " +
 			"Never change `src/shared/host_api.odin`; the running host hot-reloads the app library.\n\n")
 	}
-	fmt.sbprintf(&sb, "## Page `%s` — section \"%s\"\n\n%s\n\n", page_ref(p, job.page), job.section, job.section_text)
-	if len(job.base_text) > 0 && job.base_text != job.section_text {
+	fmt.sbprintf(&sb, "## Page `%s` — section \"%s\"\n\n%s\n\n", page_ref(p, job.page), job.section, section_text)
+	if len(job.base_text) > 0 && job.base_text != section_text {
 		fmt.sbprintf(&sb, "## Version last implemented (what changed since)\n\n%s\n\n", job.base_text)
 	}
 	if job.report_id > 0 {
@@ -1133,7 +1147,7 @@ run_job :: proc(slot: ^Work_Slot, db: ^vault.DB, job: vault.Job) {
 
 	vault.finish_job(db, job.id, "landed", summary)
 	vault.resolve_job_comments(db, job.id)
-	vault.mark_worked(db, job.page, job.section, job.section_text)
+	vault.mark_worked(db, job.page, job.section, section_text)
 	vault.mark_page_vis_stale(db, job.page)
 	if job.report_id > 0 do vault.set_report_status(db, job.report_id, "resolved")
 	for v in decisions {
@@ -1143,7 +1157,7 @@ run_job :: proc(slot: ^Work_Slot, db: ^vault.DB, job: vault.Job) {
 			vault.add_comment(db, job.page, job.section, json_str(d, "quote"), "decision", body, author = slot.name, job_id = job.id)
 		}
 	}
-	reopen_if_changed(p, db, job)
+	reopen_if_changed(p, db, job.page, job.section, section_text)
 }
 
 @(private)
@@ -1156,13 +1170,13 @@ fail_job :: proc(db: ^vault.DB, job: vault.Job, agent: string, why: string) {
 
 // If the human edited the section while the job ran, review it again.
 @(private)
-reopen_if_changed :: proc(p: ^Pool, db: ^vault.DB, job: vault.Job) {
-	text, ok := vault.read_page(p.root, job.page, context.temp_allocator)
+reopen_if_changed :: proc(p: ^Pool, db: ^vault.DB, page, section, section_text: string) {
+	text, ok := vault.read_page(p.root, page, context.temp_allocator)
 	if !ok do return
 	secs := vault.parse_sections(text, context.temp_allocator)
-	i := vault.find_section(secs[:], job.section)
-	if i >= 0 && text[secs[i].start:secs[i].end] != job.section_text {
-		vault.mark_reviewed(db, job.page, job.section, "")
+	i := vault.find_section(secs[:], section)
+	if i >= 0 && text[secs[i].start:secs[i].end] != section_text {
+		vault.mark_reviewed(db, page, section, "")
 	}
 }
 
