@@ -9,8 +9,10 @@ import vault "specify:vault"
 // A page is one Markdown text buffer edited with a small modal keymap.
 
 Vim_Mode :: enum i32 {
-	Normal = 0,
-	Insert = 1,
+	Normal      = 0,
+	Insert      = 1,
+	Visual      = 2,
+	Visual_Line = 3,
 }
 
 Visual_Line :: struct {
@@ -44,6 +46,7 @@ Doc_Buffer :: struct {
 	slug:           string,
 	text:           [dynamic]u8,
 	cursor:         int,
+	visual_anchor:  int,
 	desired_col:    int,
 	mode:           Vim_Mode,
 	scroll_y:       f32,
@@ -54,6 +57,7 @@ Doc_Buffer :: struct {
 	redo:           [dynamic]Undo_State,
 	group_open:     bool, // an insert session shares one undo step
 	yank:           [dynamic]u8,
+	yank_linewise:  bool,
 
 	layout_width:   f32,
 	layout_version: u64,
@@ -93,6 +97,7 @@ buffer_load :: proc(b: ^Doc_Buffer, slug: string, text: string) {
 	append(&b.text, ..transmute([]u8)text)
 	clear_history(b)
 	b.cursor = 0
+	b.visual_anchor = 0
 	b.desired_col = 0
 	b.scroll_y = 0
 	b.mode = .Normal
@@ -108,6 +113,7 @@ buffer_replace_text :: proc(b: ^Doc_Buffer, text: string) {
 	clear(&b.text)
 	append(&b.text, ..transmute([]u8)text)
 	b.cursor = clamp_to_rune_boundary(text, min(b.cursor, len(text)))
+	b.visual_anchor = clamp_to_rune_boundary(text, min(b.visual_anchor, len(text)))
 	b.version += 1
 	b.layout_width = -1
 	clamp_normal(b)
@@ -283,12 +289,12 @@ buffer_ensure_cursor_visible :: proc(b: ^Doc_Buffer, view_h: f32) {
 
 // --- motions ---
 
-// In Normal mode the cursor sits on a character, never on a line's '\n' (unless the line is empty).
+// In Normal/Visual modes the cursor sits on a character, never on a line's '\n' (unless the line is empty).
 @(private)
 clamp_normal :: proc(b: ^Doc_Buffer) {
 	s := buffer_text(b)
 	b.cursor = clamp_to_rune_boundary(s, b.cursor)
-	if b.mode != .Normal do return
+	if b.mode == .Insert do return
 	ls, le := hard_line_range_at(s, b.cursor)
 	if b.cursor >= le && le > ls do b.cursor = prev_rune_offset(s, le)
 }
@@ -310,7 +316,7 @@ buffer_move_vertical :: proc(b: ^Doc_Buffer, delta: int) {
 	slice := s[vl.byte_start:vl.byte_end]
 	max_col := count_runes(slice)
 	next_cont := target + 1 < len(b.lines) && b.lines[target + 1].hard_start == vl.hard_start
-	if (b.mode == .Normal || next_cont) && max_col > 0 do max_col -= 1
+	if (b.mode != .Insert || next_cont) && max_col > 0 do max_col -= 1
 	b.cursor = vl.byte_start + byte_offset_for_col(slice, clamp(b.desired_col, 0, max_col))
 	clamp_normal(b)
 }
@@ -321,7 +327,7 @@ buffer_move_horizontal :: proc(b: ^Doc_Buffer, delta: int) {
 	if delta < 0 {
 		if b.cursor > ls do b.cursor = prev_rune_offset(s, b.cursor)
 	} else {
-		limit := b.mode == .Normal ? prev_rune_offset(s, le) : le
+		limit := b.mode != .Insert ? prev_rune_offset(s, le) : le
 		if le == ls do limit = ls
 		if b.cursor < limit do b.cursor = next_rune_offset(s, b.cursor)
 	}
@@ -704,6 +710,7 @@ buffer_yank_line :: proc(b: ^Doc_Buffer) {
 	clear(&b.yank)
 	append(&b.yank, ..transmute([]u8)s[ls:le])
 	append(&b.yank, '\n')
+	b.yank_linewise = true
 }
 
 buffer_delete_line :: proc(b: ^Doc_Buffer) {
@@ -744,6 +751,183 @@ buffer_paste_line :: proc(b: ^Doc_Buffer, above: bool) {
 	buffer_move_first_non_blank(b)
 }
 
+// `p` / `P`: put the yanked text after / before the cursor (or below / above if linewise).
+buffer_paste :: proc(b: ^Doc_Buffer, before: bool) {
+	if len(b.yank) == 0 do return
+	if b.yank_linewise {
+		buffer_paste_line(b, before)
+		return
+	}
+	s := buffer_text(b)
+	pos := clamp_to_rune_boundary(s, b.cursor)
+	if !before && pos < len(s) && s[pos] != '\n' {
+		pos = next_rune_offset(s, pos)
+	}
+	ins := string(b.yank[:])
+	snapshot(b)
+	replace_range(b, pos, pos, ins)
+	end_pos := pos + len(ins)
+	b.cursor = len(ins) > 0 ? prev_rune_offset(buffer_text(b), end_pos) : pos
+	clamp_normal(b)
+	remember_col(b)
+}
+
+buffer_is_visual :: proc(b: ^Doc_Buffer) -> bool {
+	return b.mode == .Visual || b.mode == .Visual_Line
+}
+
+buffer_enter_visual :: proc(b: ^Doc_Buffer, linewise: bool) {
+	if !buffer_is_visual(b) {
+		b.visual_anchor = b.cursor
+	}
+	b.mode = linewise ? .Visual_Line : .Visual
+	clamp_normal(b)
+}
+
+buffer_visual_swap_ends :: proc(b: ^Doc_Buffer) {
+	if !buffer_is_visual(b) do return
+	b.cursor, b.visual_anchor = b.visual_anchor, b.cursor
+	clamp_normal(b)
+	remember_col(b)
+}
+
+// Byte range [start, end) currently selected in Visual or Visual_Line mode.
+// For Visual_Line, end is the end of the last selected hard line (excluding its '\n').
+buffer_visual_range :: proc(b: ^Doc_Buffer) -> (start: int, end: int, ok: bool) {
+	if !buffer_is_visual(b) do return 0, 0, false
+	s := buffer_text(b)
+	a := clamp_to_rune_boundary(s, b.visual_anchor)
+	c := clamp_to_rune_boundary(s, b.cursor)
+	lo := min(a, c)
+	hi := max(a, c)
+	if b.mode == .Visual_Line {
+		start, _ = hard_line_range_at(s, lo)
+		_, end = hard_line_range_at(s, hi)
+		return start, end, true
+	}
+	start = lo
+	end = hi < len(s) ? next_rune_offset(s, hi) : len(s)
+	return start, end, true
+}
+
+// Yanks the current visual selection and returns to Normal mode.
+// Returns the line count (> 0) for linewise yanks, or 0 for characterwise yanks.
+buffer_visual_yank :: proc(b: ^Doc_Buffer) -> (lines: int, ok: bool) {
+	a, z, has := buffer_visual_range(b)
+	if !has do return 0, false
+	s := buffer_text(b)
+	linewise := b.mode == .Visual_Line
+	clear(&b.yank)
+	append(&b.yank, ..transmute([]u8)s[a:z])
+	if linewise {
+		append(&b.yank, '\n')
+		lines = strings.count(s[a:z], "\n") + 1
+	}
+	b.yank_linewise = linewise
+	b.mode = .Normal
+	b.cursor = a
+	clamp_normal(b)
+	remember_col(b)
+	return lines, true
+}
+
+// Deletes the current visual selection (storing it in the yank register) and returns to Normal mode.
+buffer_visual_delete :: proc(b: ^Doc_Buffer) -> bool {
+	a, z, has := buffer_visual_range(b)
+	if !has do return false
+	s := buffer_text(b)
+	linewise := b.mode == .Visual_Line
+	clear(&b.yank)
+	append(&b.yank, ..transmute([]u8)s[a:z])
+	if linewise do append(&b.yank, '\n')
+	b.yank_linewise = linewise
+
+	del_a, del_z := a, z
+	if linewise {
+		if len(s) == 0 {
+			b.mode = .Normal
+			return false
+		}
+		if del_z < len(s) {
+			del_z += 1
+		} else if del_a > 0 {
+			del_a -= 1
+		}
+	} else if del_a == del_z {
+		b.mode = .Normal
+		return false
+	}
+
+	b.mode = .Normal
+	snapshot(b)
+	replace_range(b, del_a, del_z, "")
+	if linewise {
+		b.cursor, _ = hard_line_range_at(buffer_text(b), min(del_a, len(b.text)))
+		buffer_move_first_non_blank(b)
+	} else {
+		b.cursor = min(del_a, len(b.text))
+		clamp_normal(b)
+		remember_col(b)
+	}
+	return true
+}
+
+// Deletes the current visual selection (storing it in the yank register) and enters Insert mode.
+buffer_visual_change :: proc(b: ^Doc_Buffer) -> bool {
+	a, z, has := buffer_visual_range(b)
+	if !has do return false
+	s := buffer_text(b)
+	linewise := b.mode == .Visual_Line
+	clear(&b.yank)
+	append(&b.yank, ..transmute([]u8)s[a:z])
+	if linewise do append(&b.yank, '\n')
+	b.yank_linewise = linewise
+	buffer_change_range(b, a, z)
+	return true
+}
+
+// Replaces the current visual selection with the yank register (saving the replaced text in the register)
+// and returns to Normal mode.
+buffer_visual_paste :: proc(b: ^Doc_Buffer) -> bool {
+	a, z, has := buffer_visual_range(b)
+	if !has do return false
+	if len(b.yank) == 0 {
+		b.mode = .Normal
+		clamp_normal(b)
+		remember_col(b)
+		return false
+	}
+	s := buffer_text(b)
+	linewise := b.mode == .Visual_Line
+	old_yank := clone_bytes(b.yank[:])
+	defer delete(old_yank)
+	old_linewise := b.yank_linewise
+
+	clear(&b.yank)
+	append(&b.yank, ..transmute([]u8)s[a:z])
+	if linewise do append(&b.yank, '\n')
+	b.yank_linewise = linewise
+
+	ins := string(old_yank)
+	if linewise && old_linewise && strings.has_suffix(ins, "\n") {
+		ins = ins[:len(ins) - 1]
+	}
+
+	b.mode = .Normal
+	snapshot(b)
+	replace_range(b, a, z, ins)
+	if linewise {
+		b.cursor = a
+		buffer_move_first_non_blank(b)
+	} else {
+		end_pos := a + len(ins)
+		b.cursor = len(ins) > 0 ? prev_rune_offset(buffer_text(b), end_pos) : a
+		clamp_normal(b)
+		remember_col(b)
+	}
+	return true
+}
+
 buffer_enter_insert :: proc(b: ^Doc_Buffer, append_after := false) {
 	if append_after {
 		s := buffer_text(b)
@@ -753,11 +937,14 @@ buffer_enter_insert :: proc(b: ^Doc_Buffer, append_after := false) {
 }
 
 buffer_enter_normal :: proc(b: ^Doc_Buffer) {
+	was_insert := b.mode == .Insert
 	b.mode = .Normal
 	b.group_open = false
-	s := buffer_text(b)
-	ls, _ := hard_line_range_at(s, b.cursor)
-	if b.cursor > ls do b.cursor = prev_rune_offset(s, b.cursor)
+	if was_insert {
+		s := buffer_text(b)
+		ls, _ := hard_line_range_at(s, b.cursor)
+		if b.cursor > ls do b.cursor = prev_rune_offset(s, b.cursor)
+	}
 	clamp_normal(b)
 	remember_col(b)
 }

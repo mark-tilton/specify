@@ -193,3 +193,168 @@ test_ensure_range_visible :: proc(t: ^testing.T) {
 	testing.expect(t, b.lines[25].y >= b.scroll_y)
 	testing.expect(t, b.lines[25].y + b.lines[25].h <= b.scroll_y + view_h)
 }
+
+@(test)
+test_visual_charwise_ops :: proc(t: ^testing.T) {
+	b := make_buf("hello world")
+	defer free_buf(b)
+
+	// Select "hello" forward and yank.
+	buffer_enter_visual(b, linewise = false)
+	buffer_move_horizontal(b, 1) // 'e'
+	buffer_move_horizontal(b, 1) // 'l'
+	buffer_move_horizontal(b, 1) // 'l'
+	buffer_move_horizontal(b, 1) // 'o'
+	s, e, ok := buffer_visual_range(b)
+	testing.expect(t, ok)
+	testing.expect_value(t, buffer_text(b)[s:e], "hello")
+
+	lines, y_ok := buffer_visual_yank(b)
+	testing.expect(t, y_ok)
+	testing.expect_value(t, lines, 0)
+	testing.expect_value(t, b.mode, Vim_Mode.Normal)
+	testing.expect_value(t, b.cursor, 0)
+	testing.expect_value(t, string(b.yank[:]), "hello")
+	testing.expect(t, !b.yank_linewise)
+
+	// Paste after end of line ('d' at 10) -> "hello worldhello"
+	buffer_move_line_end(b)
+	buffer_paste(b, before = false)
+	testing.expect_value(t, buffer_text(b), "hello worldhello")
+	testing.expect(t, buffer_undo(b))
+	testing.expect_value(t, buffer_text(b), "hello world")
+
+	// Paste before 'w' (offset 6) -> "hello helloworld"
+	buffer_jump_to(b, 6)
+	buffer_paste(b, before = true)
+	testing.expect_value(t, buffer_text(b), "hello helloworld")
+	testing.expect(t, buffer_undo(b))
+	testing.expect_value(t, buffer_text(b), "hello world")
+
+	// Backward selection of "world" and delete.
+	buffer_move_line_end(b) // 'd' (10)
+	buffer_enter_visual(b, linewise = false)
+	buffer_move_word_back(b) // 'w' (6)
+	s, e, ok = buffer_visual_range(b)
+	testing.expect(t, ok)
+	testing.expect_value(t, buffer_text(b)[s:e], "world")
+	testing.expect(t, buffer_visual_delete(b))
+	testing.expect_value(t, buffer_text(b), "hello ")
+	testing.expect_value(t, b.mode, Vim_Mode.Normal)
+	testing.expect_value(t, string(b.yank[:]), "world")
+	testing.expect(t, buffer_undo(b))
+	testing.expect_value(t, buffer_text(b), "hello world")
+
+	// Visual change is one undo step.
+	buffer_jump_to(b, 0)
+	buffer_enter_visual(b, linewise = false)
+	buffer_jump_to(b, 4)
+	testing.expect(t, buffer_visual_change(b))
+	testing.expect_value(t, b.mode, Vim_Mode.Insert)
+	buffer_insert_text(b, "hi")
+	buffer_enter_normal(b)
+	testing.expect_value(t, buffer_text(b), "hi world")
+	testing.expect(t, buffer_undo(b))
+	testing.expect_value(t, buffer_text(b), "hello world")
+
+	// Visual paste replaces selection and swaps replaced text into yank register.
+	buffer_jump_to(b, 0)
+	buffer_enter_visual(b, linewise = false)
+	buffer_jump_to(b, 4) // "hello"
+	_, _ = buffer_visual_yank(b)
+	buffer_jump_to(b, 6)
+	buffer_enter_visual(b, linewise = false)
+	buffer_move_line_end(b) // "world"
+	testing.expect(t, buffer_visual_paste(b))
+	testing.expect_value(t, buffer_text(b), "hello hello")
+	testing.expect_value(t, string(b.yank[:]), "world")
+	testing.expect_value(t, b.mode, Vim_Mode.Normal)
+}
+
+@(test)
+test_visual_linewise_ops :: proc(t: ^testing.T) {
+	b := make_buf("one\ntwo\nthree\nfour")
+	defer free_buf(b)
+
+	// Select lines 2 and 3 ("two\nthree") and yank.
+	buffer_move_vertical(b, 1) // "two"
+	buffer_enter_visual(b, linewise = true)
+	buffer_move_vertical(b, 1) // "three"
+	s, e, ok := buffer_visual_range(b)
+	testing.expect(t, ok)
+	testing.expect_value(t, buffer_text(b)[s:e], "two\nthree")
+
+	lines, y_ok := buffer_visual_yank(b)
+	testing.expect(t, y_ok)
+	testing.expect_value(t, lines, 2)
+	testing.expect(t, b.yank_linewise)
+	testing.expect_value(t, string(b.yank[:]), "two\nthree\n")
+
+	// Paste below last line.
+	buffer_jump_bottom(b)
+	buffer_paste(b, before = false)
+	testing.expect_value(t, buffer_text(b), "one\ntwo\nthree\nfour\ntwo\nthree")
+	testing.expect(t, buffer_undo(b))
+	testing.expect_value(t, buffer_text(b), "one\ntwo\nthree\nfour")
+
+	// Visual-line delete of last two lines.
+	buffer_jump_bottom(b) // "four"
+	buffer_enter_visual(b, linewise = true)
+	buffer_move_vertical(b, -1) // "three"
+	testing.expect(t, buffer_visual_delete(b))
+	testing.expect_value(t, buffer_text(b), "one\ntwo")
+	testing.expect_value(t, string(b.yank[:]), "three\nfour\n")
+	testing.expect(t, buffer_undo(b))
+	testing.expect_value(t, buffer_text(b), "one\ntwo\nthree\nfour")
+
+	// Visual-line change replaces selected lines with one empty line in Insert mode.
+	buffer_jump_to(b, 4) // "two"
+	buffer_enter_visual(b, linewise = true)
+	buffer_move_vertical(b, 1) // "three"
+	testing.expect(t, buffer_visual_change(b))
+	testing.expect_value(t, b.mode, Vim_Mode.Insert)
+	buffer_insert_text(b, "middle")
+	buffer_enter_normal(b)
+	testing.expect_value(t, buffer_text(b), "one\nmiddle\nfour")
+	testing.expect(t, buffer_undo(b))
+	testing.expect_value(t, buffer_text(b), "one\ntwo\nthree\nfour")
+
+	// Visual-line paste replaces selected line cleanly without extra newlines.
+	buffer_jump_top(b)
+	buffer_yank_line(b) // "one\n"
+	buffer_jump_bottom(b) // "four"
+	buffer_enter_visual(b, linewise = true)
+	testing.expect(t, buffer_visual_paste(b))
+	testing.expect_value(t, buffer_text(b), "one\ntwo\nthree\none")
+	testing.expect_value(t, string(b.yank[:]), "four\n")
+}
+
+@(test)
+test_visual_mode_transitions_and_swap :: proc(t: ^testing.T) {
+	b := make_buf("abc\ndef")
+	defer free_buf(b)
+
+	buffer_jump_to(b, 1) // 'b'
+	buffer_enter_visual(b, linewise = false)
+	buffer_move_vertical(b, 1) // 'e' (5)
+	testing.expect_value(t, b.cursor, 5)
+	testing.expect_value(t, b.visual_anchor, 1)
+
+	// Switch charwise -> linewise keeps anchor.
+	buffer_enter_visual(b, linewise = true)
+	testing.expect_value(t, b.mode, Vim_Mode.Visual_Line)
+	testing.expect_value(t, b.visual_anchor, 1)
+	s, e, ok := buffer_visual_range(b)
+	testing.expect(t, ok)
+	testing.expect_value(t, buffer_text(b)[s:e], "abc\ndef")
+
+	// Swap ends (`o`).
+	buffer_visual_swap_ends(b)
+	testing.expect_value(t, b.cursor, 1)
+	testing.expect_value(t, b.visual_anchor, 5)
+
+	// Exiting visual mode does NOT move cursor left (unlike Insert mode).
+	buffer_enter_normal(b)
+	testing.expect_value(t, b.mode, Vim_Mode.Normal)
+	testing.expect_value(t, b.cursor, 1)
+}

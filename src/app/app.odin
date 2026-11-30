@@ -100,6 +100,7 @@ Anchor :: struct {
 Session_Snapshot :: struct {
 	page:             string `json:"page"`,
 	cursor:           int    `json:"cursor"`,
+	visual_anchor:    int    `json:"visual_anchor"`,
 	mode:             int    `json:"mode"`,
 	scroll_y:         f32    `json:"scroll_y"`,
 	explorer_open:    bool   `json:"explorer_open"`,
@@ -223,6 +224,7 @@ app_init :: proc "c" (host: ^shared.Host_API) -> rawptr {
 	open_page(app, slug)
 	if has_snap {
 		editor.buffer_jump_to(&app.buf, snap.cursor)
+		app.buf.visual_anchor = editor.clamp_to_rune_boundary(editor.buffer_text(&app.buf), snap.visual_anchor)
 		app.buf.mode = editor.Vim_Mode(snap.mode)
 		app.buf.scroll_y = snap.scroll_y
 		app.explorer_open = snap.explorer_open
@@ -268,6 +270,7 @@ save_reload_snapshot :: proc(app: ^App_State, host: ^shared.Host_API) {
 	snap := Session_Snapshot{
 		page             = app.buf.slug,
 		cursor           = app.buf.cursor,
+		visual_anchor    = app.buf.visual_anchor,
 		mode             = int(app.buf.mode),
 		scroll_y         = app.buf.scroll_y,
 		explorer_open    = app.explorer_open,
@@ -776,7 +779,7 @@ start_compose :: proc(app: ^App_State, mode: Compose_Mode) {
 	app.compose_mode = mode
 	app.panel_open = true
 	app.suppress_next_text_input = true
-	if app.buf.mode == .Insert do set_mode(app, .Normal)
+	if app.buf.mode != .Normal do set_mode(app, .Normal)
 }
 
 @(private)
@@ -867,11 +870,16 @@ step_selection :: proc(app: ^App_State, host: ^shared.Host_API, delta: int) {
 
 @(private)
 set_mode :: proc(app: ^App_State, mode: editor.Vim_Mode) {
-	if mode == .Normal {
+	switch mode {
+	case .Normal:
 		editor.buffer_enter_normal(&app.buf)
 		save_page(app)
-	} else {
+	case .Insert:
 		app.buf.mode = .Insert
+	case .Visual:
+		editor.buffer_enter_visual(&app.buf, linewise = false)
+	case .Visual_Line:
+		editor.buffer_enter_visual(&app.buf, linewise = true)
 	}
 	agent.pool_set_editing(&app.pool, app.buf.slug, mode == .Insert)
 }
@@ -953,13 +961,13 @@ app_event :: proc "c" (state: rawptr, host: ^shared.Host_API, event: ^sdl.Event)
 					return
 				}
 			}
-			if app.buf.mode == .Insert do set_mode(app, .Normal)
+			if app.buf.mode != .Normal do set_mode(app, .Normal)
 			if app.focus != .Explorer do sync_explorer_sel(app)
 			app.focus = .Explorer
 			return
 		}
 		if app.panel_open && mx >= host.logical_w - ui.AUX_W {
-			if app.buf.mode == .Insert do set_mode(app, .Normal)
+			if app.buf.mode != .Normal do set_mode(app, .Normal)
 			app.focus = .Panel
 			for card in app.comment_cards {
 				if my >= card.y0 && my <= card.y1 {
@@ -982,10 +990,12 @@ app_event :: proc "c" (state: rawptr, host: ^shared.Host_API, event: ^sdl.Event)
 		}
 		for hit in app.vis_card_hits {
 			if point_in_rect(mx, my, hit.rect) {
+				if editor.buffer_is_visual(&app.buf) do set_mode(app, .Normal)
 				editor.buffer_jump_to(&app.buf, hit.fence_start)
 				return
 			}
 		}
+		if editor.buffer_is_visual(&app.buf) do set_mode(app, .Normal)
 		px, py, _, _ := editor_pane_bounds(app, host)
 		editor.buffer_click_at(&app.buf, &app.renderer, mx - px, my - py)
 
@@ -1295,6 +1305,95 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 		return
 	}
 
+	if editor.buffer_is_visual(b) {
+		edited := false
+		enter_insert := false
+		switch key {
+		case sdl.K_ESCAPE:
+			set_mode(app, .Normal)
+		case sdl.K_V:
+			if shift {
+				if b.mode == .Visual_Line do set_mode(app, .Normal)
+				else do set_mode(app, .Visual_Line)
+			} else {
+				if b.mode == .Visual do set_mode(app, .Normal)
+				else do set_mode(app, .Visual)
+			}
+		case sdl.K_O:
+			if !shift do editor.buffer_visual_swap_ends(b)
+		case sdl.K_SPACE:
+			app.pending_key = .Leader
+		case sdl.K_G:
+			if shift do editor.buffer_jump_bottom(b)
+			else do app.pending_key = .G
+		case sdl.K_RIGHTBRACKET:
+			app.pending_key = .RBrack
+		case sdl.K_LEFTBRACKET:
+			app.pending_key = .LBrack
+		case sdl.K_J, sdl.K_DOWN:
+			editor.buffer_move_vertical(b, 1)
+		case sdl.K_K, sdl.K_UP:
+			editor.buffer_move_vertical(b, -1)
+		case sdl.K_H, sdl.K_LEFT:
+			editor.buffer_move_horizontal(b, -1)
+		case sdl.K_L, sdl.K_RIGHT:
+			editor.buffer_move_horizontal(b, 1)
+		case sdl.K_0:
+			editor.buffer_move_line_start(b)
+		case sdl.K_6:
+			if shift do editor.buffer_move_first_non_blank(b)
+		case sdl.K_4:
+			if shift do editor.buffer_move_line_end(b)
+		case sdl.K_W:
+			editor.buffer_move_word_forward(b)
+		case sdl.K_B:
+			editor.buffer_move_word_back(b)
+		case sdl.K_D:
+			if ctrl {
+				b.scroll_y = clamp(b.scroll_y + ph * 0.5, 0, max(b.total_height - ph, 0))
+				editor.buffer_click_at(b, &app.renderer, 0, ph * 0.5)
+				return
+			}
+			edited = editor.buffer_visual_delete(b)
+		case sdl.K_U:
+			if ctrl {
+				b.scroll_y = max(b.scroll_y - ph * 0.5, 0)
+				editor.buffer_click_at(b, &app.renderer, 0, ph * 0.5)
+				return
+			}
+		case sdl.K_X:
+			edited = editor.buffer_visual_delete(b)
+		case sdl.K_Y:
+			if lines, ok := editor.buffer_visual_yank(b); ok {
+				if lines > 0 {
+					set_toast(app, lines == 1 ? "yanked 1 line" : fmt.tprintf("yanked %d lines", lines))
+				} else {
+					set_toast(app, "yanked selection")
+				}
+			}
+		case sdl.K_C:
+			if editor.buffer_visual_change(b) {
+				edited = true
+				enter_insert = true
+			}
+		case sdl.K_P:
+			edited = editor.buffer_visual_paste(b)
+		case sdl.K_S:
+			if !shift {
+				app.leap_active = true
+				app.leap_len = 0
+				clear(&app.leap_targets)
+				app.suppress_next_text_input = true
+			}
+		}
+		if enter_insert {
+			app.suppress_next_text_input = true
+			set_mode(app, .Insert)
+		}
+		if edited do after_edit(app, host)
+		return
+	}
+
 	edited := false
 	enter_insert := false
 	switch key {
@@ -1367,8 +1466,10 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 	case sdl.K_Y:
 		app.pending_key = .Y
 	case sdl.K_P:
-		editor.buffer_paste_line(b, above = shift)
+		editor.buffer_paste(b, before = shift)
 		edited = true
+	case sdl.K_V:
+		set_mode(app, shift ? .Visual_Line : .Visual)
 	case sdl.K_C:
 		if shift {
 			editor.buffer_change_to_line_end(b)
@@ -1420,6 +1521,7 @@ handle_pending :: proc(app: ^App_State, host: ^shared.Host_API, pk: Pending_Key,
 			app.suppress_next_text_input = true
 		case sdl.K_E:
 			if shift || !app.explorer_open {
+				if editor.buffer_is_visual(b) do set_mode(app, .Normal)
 				app.explorer_open = true
 				app.focus = .Explorer
 				sync_explorer_sel(app)
@@ -1429,6 +1531,7 @@ handle_pending :: proc(app: ^App_State, host: ^shared.Host_API, pk: Pending_Key,
 			}
 		case sdl.K_T:
 			if shift || !app.panel_open {
+				if editor.buffer_is_visual(b) do set_mode(app, .Normal)
 				app.panel_open = true
 				app.focus = .Panel
 			} else {
@@ -1769,6 +1872,7 @@ render_page :: proc(app: ^App_State, r: ^ui.Renderer, px, py, pw, ph: f32, secs:
 	m_small := r.atlas.metrics[.Small]
 	cur_vis, cur_col := editor.cursor_visual_pos(b)
 	cur_sec, has_cur_sec := cursor_section(app, secs)
+	vis_start, vis_end, has_vis := editor.buffer_visual_range(b)
 
 	if len(strings.trim_space(text)) == 0 {
 		ui.draw_text(r, px + ui.GUTTER_TOTAL_W, py + editor.PAD_TOP, "Empty page. Press i and write what you want.", ui.COL_FUJI_GRAY, .Regular)
@@ -1819,6 +1923,28 @@ render_page :: proc(app: ^App_State, r: ^ui.Renderer, px, py, pw, ph: f32, secs:
 		// and skip drawing the raw fence text and text caret.
 		if in_replaced_vis do continue
 
+		// Visual selection highlight.
+		if has_vis {
+			if b.mode == .Visual_Line {
+				if vl.hard_start >= vis_start && vl.hard_start <= vis_end {
+					ui.draw_rect(r, px + vl.text_x, sy, pw - vl.text_x, vl.h, ui.COL_SUMI5)
+				}
+			} else {
+				next_cont := vi + 1 < len(b.lines) && b.lines[vi + 1].hard_start == vl.hard_start
+				lo := max(vis_start, vl.byte_start)
+				hi := min(vis_end, vl.byte_end)
+				if hi > lo {
+					x0 := px + vl.text_x + f32(editor.count_runes(text[vl.byte_start:lo])) * m.cell_w
+					x1 := px + vl.text_x + f32(editor.count_runes(text[vl.byte_start:hi])) * m.cell_w
+					if !next_cont && vis_end > vl.byte_end do x1 += m.cell_w
+					ui.draw_rect(r, x0, sy, x1 - x0, vl.h, ui.COL_SUMI5)
+				} else if !next_cont && vis_start <= vl.byte_end && vis_end > vl.byte_end {
+					x0 := px + vl.text_x + f32(editor.count_runes(text[vl.byte_start:vl.byte_end])) * m.cell_w
+					ui.draw_rect(r, x0, sy, m.cell_w, vl.h, ui.COL_SUMI5)
+				}
+			}
+		}
+
 		// Comment signs and underlines.
 		sign_drawn := false
 		for a in anchors {
@@ -1860,7 +1986,8 @@ render_page :: proc(app: ^App_State, r: ^ui.Renderer, px, py, pw, ph: f32, secs:
 			if b.mode == .Insert {
 				ui.draw_rect(r, cx, sy + 1, 2, vl.h - 2, ui.COL_SPRING_GREEN)
 			} else {
-				ui.draw_rect(r, cx, sy + 1, m.cell_w, vl.h - 2, ui.COL_CRYSTAL_BLUE)
+				cur_bg := editor.buffer_is_visual(b) ? ui.COL_ONI_VIOLET : ui.COL_CRYSTAL_BLUE
+				ui.draw_rect(r, cx, sy + 1, m.cell_w, vl.h - 2, cur_bg)
 				if b.cursor < len(text) && text[b.cursor] != '\n' {
 					_, sz := utf8.decode_rune_in_string(text[b.cursor:])
 					ui.draw_text(r, cx, sy, text[b.cursor:b.cursor + max(sz, 1)], ui.COL_SUMI0, vl.style)
@@ -2255,11 +2382,13 @@ render_status_bar :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_A
 
 	mode_s, mode_c := "NORMAL", ui.COL_CRYSTAL_BLUE
 	switch {
-	case app.focus == .Compose:  mode_s, mode_c = "COMPOSE", ui.COL_SPRING_GREEN
-	case app.focus == .Panel:    mode_s, mode_c = "COMMENTS", ui.COL_SPRING_BLUE
-	case app.focus == .Explorer: mode_s, mode_c = "EXPLORER", ui.COL_SPRING_BLUE
-	case app.leap_active:        mode_s, mode_c = "LEAP", ui.COL_SURIMI_ORANGE
-	case app.buf.mode == .Insert: mode_s, mode_c = "INSERT", ui.COL_SPRING_GREEN
+	case app.focus == .Compose:        mode_s, mode_c = "COMPOSE", ui.COL_SPRING_GREEN
+	case app.focus == .Panel:          mode_s, mode_c = "COMMENTS", ui.COL_SPRING_BLUE
+	case app.focus == .Explorer:       mode_s, mode_c = "EXPLORER", ui.COL_SPRING_BLUE
+	case app.leap_active:              mode_s, mode_c = "LEAP", ui.COL_SURIMI_ORANGE
+	case app.buf.mode == .Insert:      mode_s, mode_c = "INSERT", ui.COL_SPRING_GREEN
+	case app.buf.mode == .Visual:      mode_s, mode_c = "VISUAL", ui.COL_ONI_VIOLET
+	case app.buf.mode == .Visual_Line: mode_s, mode_c = "V-LINE", ui.COL_ONI_VIOLET
 	}
 	lx += ui.draw_text(r, lx, ty, mode_s, mode_c, .Bold) + 12
 
@@ -2378,6 +2507,7 @@ render_help_float :: proc(r: ^ui.Renderer, host: ^shared.Host_API) {
 		{"gg / G  ]] / [[", "top / bottom, next / previous heading"},
 		{"s{2 chars}", "leap to a visible match"},
 		{"i a I A o O", "insert (Esc saves; agents wait until you stop)"},
+		{"v / V  (d x y c p o)", "visual / visual-line mode"},
 		{"c{w e b 0 $ l c iw aw} C D x", "change / delete"},
 		{"dd  yy  p P  u  Ctrl+r", "line delete / yank / put, undo / redo"},
 		{"```vis + a description", "ask agents for a diagram of it"},
