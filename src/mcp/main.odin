@@ -71,14 +71,14 @@ TOOLS_LIST_JSON :: `[
   },
   {
     "name": "page_compose",
-    "description": "Autonomously place an existing block onto a Page (creates Page if needed, supports prose or bullet style and optional section heading).",
+    "description": "Autonomously place an existing block onto a Page (creates Page if needed, supports prose style and optional section heading).",
     "inputSchema": {
       "type": "object",
       "properties": {
         "page_slug": { "type": "string" },
         "page_title": { "type": "string" },
         "block_id": { "type": "string" },
-        "style": { "type": "string", "enum": ["prose", "bullet"] },
+        "style": { "type": "string", "enum": ["prose"] },
         "heading": { "type": "string" },
         "agent": { "type": "string" }
       },

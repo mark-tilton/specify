@@ -232,3 +232,52 @@ test_parse_heading_and_styles :: proc(t: ^testing.T) {
 	testing.expect_value(t, s4, ui.Font_Style.Bold)
 	testing.expect_value(t, c4, ui.COL_ONI_VIOLET)
 }
+
+@(test)
+test_heading_blocks_indented_two_spaces_and_no_bullets :: proc(t: ^testing.T) {
+	db, db_path := open_test_vault(t, "heading_indent")
+	defer cleanup_test_vault(db, db_path)
+
+	b_top := vault.capture_crumb(db, "Unsectioned lead block")
+	defer delete(b_top)
+	b_sec1 := vault.capture_crumb(db, "Indented under heading")
+	defer delete(b_sec1)
+	b_sec2 := vault.capture_crumb(db, "Second block under heading")
+	defer delete(b_sec2)
+
+	testing.expect(t, vault.place_block_on_page(db, "layout-test", "Layout Test", b_top, "prose", "", "Marco"))
+	testing.expect(t, vault.place_block_on_page(db, "layout-test", "Layout Test", b_sec1, "bullet", "UI & Layout", "Marco"))
+	testing.expect(t, vault.place_block_on_page(db, "layout-test", "Layout Test", b_sec2, "prose", "UI & Layout", "Marco"))
+
+	buf: Page_Buffer
+	defer buffer_destroy(&buf)
+	testing.expect(t, buffer_load_page(&buf, db, "layout-test"), "load layout-test should succeed")
+
+	r: ui.Renderer
+	r.atlas.metrics[.Regular] = ui.Font_Metrics{ cell_w = 10.0, line_height = 20.0 }
+	r.atlas.metrics[.Title] = ui.Font_Metrics{ cell_w = 14.0, line_height = 28.0 }
+	r.atlas.metrics[.Heading] = ui.Font_Metrics{ cell_w = 12.0, line_height = 24.0 }
+	r.atlas.metrics[.Bold] = ui.Font_Metrics{ cell_w = 10.0, line_height = 20.0 }
+	r.atlas.metrics[.Small] = ui.Font_Metrics{ cell_w = 8.0, line_height = 16.0 }
+
+	buffer_relayout(&buf, &r, 800.0, false)
+
+	testing.expect_value(t, len(buf.block_layouts), 3)
+	if len(buf.block_layouts) == 3 {
+		// Block before any heading has indent_x == 0
+		bl0 := buf.block_layouts[0]
+		testing.expect_value(t, bl0.indent_x, f32(0.0))
+		testing.expect_value(t, buf.lines[bl0.first_vis_line].text_x, ui.GUTTER_TOTAL_W)
+
+		// Blocks under heading are indented by two spaces (2 * cell_w) with no bullet offset
+		expected_indent := r.atlas.metrics[.Regular].cell_w * 2.0
+		bl1 := buf.block_layouts[1]
+		testing.expect_value(t, bl1.indent_x, expected_indent)
+		testing.expect_value(t, buf.lines[bl1.first_vis_line].text_x, ui.GUTTER_TOTAL_W + expected_indent)
+		testing.expect_value(t, buf.page.items[bl1.item_idx].style, "prose")
+
+		bl2 := buf.block_layouts[2]
+		testing.expect_value(t, bl2.indent_x, expected_indent)
+		testing.expect_value(t, buf.lines[bl2.first_vis_line].text_x, ui.GUTTER_TOTAL_W + expected_indent)
+	}
+}

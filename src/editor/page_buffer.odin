@@ -20,7 +20,6 @@ Visual_Line :: struct {
 	h:               f32,
 	text_x:          f32, // relative to editor pane left
 	is_first_in_blk: bool,
-	is_bullet:       bool,
 }
 
 Block_Layout :: struct {
@@ -28,6 +27,7 @@ Block_Layout :: struct {
 	y_start:        f32,
 	y_meta:         f32,
 	y_end:          f32,
+	indent_x:       f32,
 	first_vis_line: int,
 	last_vis_line:  int, // inclusive
 }
@@ -452,8 +452,10 @@ buffer_relayout :: proc(b: ^Page_Buffer, r: ^ui.Renderer, pane_w: f32, show_meta
 	b.title_h = m_title.line_height + 6.0
 	y += b.title_h + 10.0
 
+	in_heading := false
 	for it, idx in b.page.items {
 		if it.item_kind == "heading" {
+			in_heading = true
 			level, _ := parse_heading(it.heading, 2)
 			style, _ := heading_style(level)
 			lh := r.atlas.metrics[style].line_height
@@ -467,8 +469,8 @@ buffer_relayout :: proc(b: ^Page_Buffer, r: ^ui.Renderer, pane_w: f32, show_meta
 			continue
 		}
 
-		is_bullet := it.style == "bullet"
-		text_x := ui.GUTTER_TOTAL_W + (is_bullet ? 18.0 : 0.0)
+		indent_x := in_heading ? (m_body.cell_w * 2.0) : f32(0.0)
+		text_x := ui.GUTTER_TOTAL_W + indent_x
 		avail_w := max(pane_w - text_x - pad_right, m_body.cell_w * 12.0)
 		max_cols := max(int(math.floor(avail_w / max(m_body.cell_w, 1.0))), 12)
 
@@ -476,6 +478,7 @@ buffer_relayout :: proc(b: ^Page_Buffer, r: ^ui.Renderer, pane_w: f32, show_meta
 		bl := Block_Layout{
 			item_idx       = idx,
 			y_start        = y,
+			indent_x       = indent_x,
 			first_vis_line = len(b.lines),
 		}
 
@@ -493,7 +496,6 @@ buffer_relayout :: proc(b: ^Page_Buffer, r: ^ui.Renderer, pane_w: f32, show_meta
 						h               = m_body.line_height,
 						text_x          = text_x,
 						is_first_in_blk = true,
-						is_bullet       = is_bullet,
 					})
 					y += m_body.line_height
 				}
@@ -545,7 +547,6 @@ buffer_relayout :: proc(b: ^Page_Buffer, r: ^ui.Renderer, pane_w: f32, show_meta
 				h               = m_body.line_height,
 				text_x          = text_x,
 				is_first_in_blk = first_line,
-				is_bullet       = is_bullet,
 			})
 			y += m_body.line_height
 			first_line = false
@@ -561,7 +562,6 @@ buffer_relayout :: proc(b: ^Page_Buffer, r: ^ui.Renderer, pane_w: f32, show_meta
 					h               = m_body.line_height,
 					text_x          = text_x,
 					is_first_in_blk = false,
-					is_bullet       = is_bullet,
 				})
 				y += m_body.line_height
 				break
@@ -579,7 +579,7 @@ buffer_relayout :: proc(b: ^Page_Buffer, r: ^ui.Renderer, pane_w: f32, show_meta
 
 		// Reserve space for any inline pending proposals on this block (wrapped cleanly)
 		if len(it.proposals) > 0 {
-			card_w := max(pane_w - ui.GUTTER_TOTAL_W - 28.0, 200.0)
+			card_w := max(pane_w - ui.GUTTER_TOTAL_W - indent_x - 28.0, 200.0)
 			prop_cols := max(int(math.floor((card_w - 20.0) / max(m_small.cell_w, 1.0))), 24)
 			for p in it.proposals {
 				_, detail := vault.format_proposal_preview(p, context.temp_allocator)

@@ -1916,10 +1916,6 @@ render_page_buffer :: proc(
 		num_x := px + ui.GUTTER_SIGN_W + ui.GUTTER_NUM_W - num_w
 		ui.draw_text(r, num_x, sy + (vl.h - m_small.line_height) * 0.5, num_str, num_col, .Small)
 
-		if vl.is_bullet && vl.is_first_in_blk {
-			ui.draw_text(r, px + ui.GUTTER_TOTAL_W + 2.0, sy, "•", ui.COL_CRYSTAL_BLUE, .Regular)
-		}
-
 		full_text := editor.block_text(&app.buf, vl.item_idx)
 		line_slice := full_text[vl.byte_start:vl.byte_end]
 		text_x := px + vl.text_x
@@ -1996,11 +1992,10 @@ render_page_buffer :: proc(
 		}
 	}
 
-	bar_x := px + ui.GUTTER_TOTAL_W - 8.0
-
 	for bl in app.buf.block_layouts {
 		it := app.buf.page.items[bl.item_idx]
 		is_focused := bl.item_idx == app.buf.cursor_item
+		bar_x := px + ui.GUTTER_TOTAL_W + bl.indent_x - 8.0
 
 		y0 := py + bl.y_start - scroll
 		y1 := py + bl.y_meta - scroll
@@ -2029,7 +2024,7 @@ render_page_buffer :: proc(
 		if app.show_block_metadata {
 			alpha := is_focused ? f32(0.95) : f32(0.55)
 
-			mx := px + ui.GUTTER_TOTAL_W
+			mx := px + ui.GUTTER_TOTAL_W + bl.indent_x
 			short_id := len(it.block_id) > 8 ? it.block_id[:8] : it.block_id
 			short_hash := len(it.blake3) > 7 ? it.blake3[:7] : it.blake3
 
@@ -2046,7 +2041,8 @@ render_page_buffer :: proc(
 			}
 			prop_y = meta_y + m_small.line_height + 4.0
 		}
-		card_w := max(pw - ui.GUTTER_TOTAL_W - 28.0, 200.0)
+		card_x := px + ui.GUTTER_TOTAL_W + bl.indent_x
+		card_w := max(pw - ui.GUTTER_TOTAL_W - bl.indent_x - 28.0, 200.0)
 		prop_cols := max(int(math.floor((card_w - 20.0) / max(m_small.cell_w, 1.0))), 24)
 
 		for p in it.proposals {
@@ -2078,14 +2074,14 @@ render_page_buffer :: proc(
 			}
 
 			border_col := is_focused ? accent : ui.COL_SUMI6
-			ui.draw_box(r, px + ui.GUTTER_TOTAL_W, prop_y, card_w, card_h, ui.COL_SUMI1, border_col, 1.0)
-			ui.draw_rect(r, px + ui.GUTTER_TOTAL_W, prop_y, 3.0, card_h, accent)
+			ui.draw_box(r, card_x, prop_y, card_w, card_h, ui.COL_SUMI1, border_col, 1.0)
+			ui.draw_rect(r, card_x, prop_y, 3.0, card_h, accent)
 
-			ui.draw_text(r, px + ui.GUTTER_TOTAL_W + 10, prop_y + 4, fmt.tprintf("%s · %s", p.agent, headline), accent, .Small)
+			ui.draw_text(r, card_x + 10, prop_y + 4, fmt.tprintf("%s · %s", p.agent, headline), accent, .Small)
 			hw := ui.measure_text(r, action_hint, .Small)
-			ui.draw_text(r, px + ui.GUTTER_TOTAL_W + card_w - hw - 10, prop_y + 4, action_hint, ui.COL_SPRING_GREEN, .Small)
+			ui.draw_text(r, card_x + card_w - hw - 10, prop_y + 4, action_hint, ui.COL_SPRING_GREEN, .Small)
 
-			_ = draw_wrapped_small(r, px + ui.GUTTER_TOTAL_W + 10, prop_y + 6 + m_small.line_height, card_w - 20.0, detail, ui.COL_OLD_WHITE, wrapped_lines)
+			_ = draw_wrapped_small(r, card_x + 10, prop_y + 6 + m_small.line_height, card_w - 20.0, detail, ui.COL_OLD_WHITE, wrapped_lines)
 			prop_y += card_h + 6.0
 		}
 	}

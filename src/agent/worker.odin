@@ -99,7 +99,7 @@ AUDIT_SCHEMA :: `{
           "page_slug": { "type": "string" },
           "page_title": { "type": "string" },
           "block_id": { "type": "string" },
-          "style": { "type": "string", "enum": ["prose", "bullet"] },
+          "style": { "type": "string", "enum": ["prose"] },
           "heading": { "type": "string" }
         },
         "required": ["page_slug", "page_title", "block_id", "style"]
@@ -1299,10 +1299,9 @@ apply_agent_response :: proc(db: ^vault.DB, agent_name: string, target_block_id:
 			slug, ok1 := pobj["page_slug"].(json.String)
 			title, _ := pobj["page_title"].(json.String)
 			bid, ok2 := pobj["block_id"].(json.String)
-			style, _ := pobj["style"].(json.String)
 			heading, _ := pobj["heading"].(json.String)
 			if ok1 && ok2 && len(slug) > 0 && len(bid) > 0 {
-				if vault.place_block_on_page(db, slug, title, bid, style, heading, agent_name) {
+				if vault.place_block_on_page(db, slug, title, bid, "prose", heading, agent_name) {
 					place_n += 1
 				}
 			}

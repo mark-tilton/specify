@@ -755,7 +755,7 @@ test_page_organization_sections_refiling_and_removal :: proc(t: ^testing.T) {
 		testing.expect_value(t, p1.items[1].block_id, b_font1)
 		testing.expect_value(t, p1.items[2].ord, i32(2))
 		testing.expect_value(t, p1.items[2].block_id, b_font2)
-		testing.expect_value(t, p1.items[2].style, "bullet")
+		testing.expect_value(t, p1.items[2].style, "prose")
 		testing.expect_value(t, p1.items[3].ord, i32(3))
 		testing.expect_value(t, p1.items[3].item_kind, "heading")
 		testing.expect_value(t, p1.items[3].heading, "Editor")
@@ -775,10 +775,10 @@ test_page_organization_sections_refiling_and_removal :: proc(t: ^testing.T) {
 	if len(usages_f2) == 1 {
 		testing.expect_value(t, usages_f2[0].page_slug, "specify")
 		testing.expect_value(t, usages_f2[0].heading, "Font Selection")
-		testing.expect_value(t, usages_f2[0].style, "bullet")
+		testing.expect_value(t, usages_f2[0].style, "prose")
 	}
 
-	// 2. Re-filing an already-placed block into an existing heading section + updating style
+	// 2. Re-filing an already-placed block into an existing heading section + normalizing style to prose
 	testing.expect(t, place_block_on_page(db, "specify", "Specify", b_unsec, "prose", "Temp Section", "Clara"))
 	// Re-file b_unsec from Temp Section -> Font Selection (Temp Section becomes orphaned and must be pruned!)
 	testing.expect(t, place_block_on_page(db, "specify", "Specify", b_unsec, "bullet", "Font Selection", "Marco"))
@@ -793,7 +793,7 @@ test_page_organization_sections_refiling_and_removal :: proc(t: ^testing.T) {
 		testing.expect_value(t, p2.items[1].block_id, b_font1)
 		testing.expect_value(t, p2.items[2].block_id, b_font2)
 		testing.expect_value(t, p2.items[3].block_id, b_unsec)
-		testing.expect_value(t, p2.items[3].style, "bullet")
+		testing.expect_value(t, p2.items[3].style, "prose")
 		testing.expect_value(t, p2.items[4].heading, "Editor")
 		testing.expect_value(t, p2.items[5].block_id, b_edit1)
 		for it, idx in p2.items {
@@ -998,4 +998,54 @@ test_provider_usage_recording_and_aggregation :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, found_agy, "should find agy usage summary")
 	testing.expect(t, found_claude, "should find claude usage summary")
+}
+
+@(test)
+test_bullet_migration_and_markdown_export_indent :: proc(t: ^testing.T) {
+	tmp_dir := "/tmp/specify_vault_test"
+	_ = os.make_directory_all(tmp_dir)
+	db_path := fmt.tprintf("%s/bullet_mig_%d.db", tmp_dir, now_ms())
+	out_dir := fmt.tprintf("%s/md_out_%d", tmp_dir, now_ms())
+	defer {
+		_ = os.remove(db_path)
+		_ = os.remove(fmt.tprintf("%s-wal", db_path))
+		_ = os.remove(fmt.tprintf("%s-shm", db_path))
+		_ = os.remove(fmt.tprintf("%s/specify.md", out_dir))
+		_ = os.remove(out_dir)
+	}
+
+	db, ok := open(db_path)
+	testing.expect(t, ok, "vault.open should succeed")
+
+	b_lead := capture_crumb(db, "Top-level summary", context.temp_allocator)
+	b_sec := capture_crumb(db, "Line one\nLine two", context.temp_allocator)
+	testing.expect(t, place_block_on_page(db, "specify", "Specify", b_lead, "prose", "", "Marco"))
+	testing.expect(t, place_block_on_page(db, "specify", "Specify", b_sec, "prose", "UI & Layout", "Marco"))
+
+	// Simulate legacy bullet row in DB and reopen to verify migration normalizes it to prose
+	testing.expect(t, exec_sql(db, "UPDATE page_items SET style = 'bullet' WHERE kind = 'block';"))
+	close(db)
+
+	db2, ok2 := open(db_path)
+	testing.expect(t, ok2, "vault reopen should succeed")
+	defer close(db2)
+
+	pg, loaded := load_page(db2, "specify")
+	testing.expect(t, loaded)
+	defer free_page_data(&pg)
+	for it in pg.items {
+		if it.item_kind == "block" {
+			testing.expect_value(t, it.style, "prose")
+		}
+	}
+
+	// Verify markdown export indents blocks under headings by two spaces without bullet markers
+	count, exp_ok := export_markdown(db2, out_dir)
+	testing.expect(t, exp_ok && count >= 1, "export_markdown should succeed")
+	md_bytes, rerr := os.read_entire_file_from_path(fmt.tprintf("%s/specify.md", out_dir), context.temp_allocator)
+	testing.expect(t, rerr == nil, "exported markdown should be readable")
+	md := string(md_bytes)
+	testing.expect(t, strings.contains(md, "Top-level summary\n\n"), "unsectioned block should not be indented")
+	testing.expect(t, strings.contains(md, "## UI & Layout\n\n  Line one\n  Line two\n\n"), "heading block should be indented by two spaces without bullets")
+	testing.expect(t, !strings.contains(md, "- Line one"), "exported markdown must not have bullet markers")
 }

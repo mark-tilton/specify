@@ -50,7 +50,7 @@ Page_Item :: struct {
 	ord:        i32,
 	item_kind:  string, // "block" | "heading"
 	heading:    string,
-	style:      string, // "prose" | "bullet"
+	style:      string, // "prose"
 	block_id:   string,
 	block_kind: string, // "prose" | "viz/diagram" | "viz/ui" | "viz/chart" | "asset/image"
 	title:      string,
@@ -449,6 +449,7 @@ migrate_schema :: proc(db: ^DB) {
 	if !has_column(db, "agents", "assigned_blocks") {
 		_ = exec_sql(db, "ALTER TABLE agents ADD COLUMN assigned_blocks TEXT NOT NULL DEFAULT '';")
 	}
+	_ = exec_sql(db, "UPDATE page_items SET style = 'prose' WHERE style = 'bullet';")
 }
 
 close :: proc(db: ^DB) {
@@ -1565,7 +1566,7 @@ place_block_on_page :: proc(
 
 	title := len(strings.trim_space(page_title)) > 0 ? strings.trim_space(page_title) : page_slug
 	page_id := ensure_page(db, page_slug, title, by_agent, context.temp_allocator)
-	clean_style := style == "bullet" ? "bullet" : "prose"
+	clean_style := "prose"
 	clean_heading := strings.trim_space(heading)
 
 	_ = exec_sql(db, "BEGIN IMMEDIATE;")
@@ -1934,7 +1935,7 @@ create_block_inline :: proc(
 		bind_str(stmt, 1, page_id)
 		sqlite3_bind_int(stmt, 2, c.int(insert_ord))
 		bind_str(stmt, 3, block_id)
-		bind_str(stmt, 4, style)
+		bind_str(stmt, 4, "prose")
 		_ = sqlite3_step(stmt)
 		sqlite3_finalize(stmt)
 	}
@@ -2973,15 +2974,18 @@ export_markdown :: proc(db: ^DB, out_dir: string) -> (exported_files: int, ok: b
 		}
 		sb := strings.builder_make(context.temp_allocator)
 		fmt.sbprintf(&sb, "# %s\n\n", page.title)
+		in_heading := false
 		for it in page.items {
 			if it.item_kind == "heading" {
+				in_heading = true
 				fmt.sbprintf(&sb, "## %s\n\n", it.heading)
-			} else {
-				if it.style == "bullet" {
-					fmt.sbprintf(&sb, "- %s\n", it.body)
-				} else {
-					fmt.sbprintf(&sb, "%s\n\n", it.body)
+			} else if in_heading {
+				for line in strings.split(it.body, "\n", context.temp_allocator) {
+					fmt.sbprintf(&sb, "  %s\n", line)
 				}
+				strings.write_byte(&sb, '\n')
+			} else {
+				fmt.sbprintf(&sb, "%s\n\n", it.body)
 			}
 		}
 		file_path := fmt.tprintf("%s/%s.md", out_dir, ps.slug)
