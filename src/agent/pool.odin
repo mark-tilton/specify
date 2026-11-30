@@ -18,15 +18,14 @@ import vault "specify:vault"
 // settled sections, and draw vis diagrams. Queued work jobs are dispatched to separate
 // work-agent threads spawned by spec agents, so spec agents are never blocked by pending work.
 
-MAX_AGENTS      :: 8
-MAX_WORK_AGENTS :: 4
-AGENT_MODEL     :: "gemini-4-neon-medium"
+MAX_AGENTS  :: 8
+AGENT_MODEL :: "gemini-4-neon-medium"
 
 // A section is reviewed once its page has been untouched this long.
 SETTLE_MS :: 15_000
 
 HUMAN_NAMES := [MAX_AGENTS]string{"Clara", "Marco", "Nadia", "Theo", "Sora", "Julian", "Elena", "Devon"}
-WORK_NAMES  := [MAX_WORK_AGENTS]string{"Iris", "Owen", "Maya", "Leo"}
+WORK_NAMES  := [4]string{"Iris", "Owen", "Maya", "Leo"}
 
 Agent_Backend :: enum {
 	Agy,
@@ -54,7 +53,6 @@ Agent_Slot :: struct {
 }
 
 Work_State :: enum {
-	Free,
 	Reserved,
 	Running,
 	Reaping,
@@ -62,7 +60,6 @@ Work_State :: enum {
 
 Work_Slot :: struct {
 	pool:      ^Pool,
-	idx:       int,
 	name:      string,
 	state:     Work_State,
 	stop_flag: bool,
@@ -80,7 +77,7 @@ Pool :: struct {
 	mu:            sync.Mutex,
 	backends:      [Agent_Role]Role_Backend,
 	slots:         [MAX_AGENTS]Agent_Slot,
-	work_slots:    [MAX_WORK_AGENTS]Work_Slot,
+	work_slots:    [dynamic]^Work_Slot,
 	count:         int,
 	tmp_seq:       int,
 
@@ -200,6 +197,7 @@ pool_start :: proc(p: ^Pool, root: string, shader_dir: string) {
 pool_stop :: proc(p: ^Pool) {
 	if len(p.root) == 0 do return
 	pool_scale(p, 0, persist = false)
+	delete(p.work_slots)
 	delete(p.root)
 	delete(p.db_path)
 	delete(p.repo_root)
@@ -340,66 +338,104 @@ free_job :: proc(job: vault.Job) {
 }
 
 @(private)
-reap_finished_workers :: proc(p: ^Pool) {
-	Reap_Item :: struct {
-		idx: int,
-		th:  ^thread.Thread,
+work_name_in_use_locked :: proc(p: ^Pool, name: string) -> bool {
+	for s in p.work_slots {
+		if s.name == name do return true
 	}
-	to_reap: [MAX_WORK_AGENTS]Reap_Item
-	reap_n := 0
+	return false
+}
+
+@(private)
+next_work_name_locked :: proc(p: ^Pool, allocator := context.allocator) -> string {
+	for base in WORK_NAMES {
+		if !work_name_in_use_locked(p, base) {
+			return strings.clone(base, allocator)
+		}
+	}
+	for suffix := 2; ; suffix += 1 {
+		for base in WORK_NAMES {
+			cand := fmt.tprintf("%s-%d", base, suffix)
+			if !work_name_in_use_locked(p, cand) {
+				return strings.clone(cand, allocator)
+			}
+		}
+	}
+}
+
+@(private)
+remove_work_slot_locked :: proc(p: ^Pool, target: ^Work_Slot) {
+	for s, i in p.work_slots {
+		if s == target {
+			unordered_remove(&p.work_slots, i)
+			return
+		}
+	}
+}
+
+@(private)
+destroy_work_slot :: proc(slot: ^Work_Slot) {
+	if slot == nil do return
+	delete(slot.name)
+	free(slot)
+}
+
+@(private)
+reap_finished_workers :: proc(p: ^Pool) {
+	to_reap: [dynamic]^Work_Slot
+	defer delete(to_reap)
 
 	sync.mutex_lock(&p.mu)
-	for i in 0 ..< MAX_WORK_AGENTS {
-		if p.work_slots[i].state == .Running && p.work_slots[i].th != nil && sync.atomic_load(&p.work_slots[i].done) {
-			p.work_slots[i].state = .Reaping
-			to_reap[reap_n] = {idx = i, th = p.work_slots[i].th}
-			reap_n += 1
+	for slot in p.work_slots {
+		if slot.state == .Running && slot.th != nil && sync.atomic_load(&slot.done) {
+			slot.state = .Reaping
+			append(&to_reap, slot)
 		}
 	}
 	sync.mutex_unlock(&p.mu)
 
-	if reap_n == 0 do return
-	for j in 0 ..< reap_n {
-		thread.join(to_reap[j].th)
-		thread.destroy(to_reap[j].th)
+	if len(to_reap) == 0 do return
+	for slot in to_reap {
+		thread.join(slot.th)
+		thread.destroy(slot.th)
 	}
 	sync.mutex_lock(&p.mu)
-	for j in 0 ..< reap_n {
-		p.work_slots[to_reap[j].idx] = {}
+	for slot in to_reap {
+		remove_work_slot_locked(p, slot)
 	}
 	sync.mutex_unlock(&p.mu)
+	for slot in to_reap {
+		destroy_work_slot(slot)
+	}
 }
 
 @(private)
 stop_work_agents :: proc(p: ^Pool) {
-	Reap_Item :: struct {
-		idx: int,
-		th:  ^thread.Thread,
-	}
-	to_reap: [MAX_WORK_AGENTS]Reap_Item
-	reap_n := 0
+	to_reap: [dynamic]^Work_Slot
+	defer delete(to_reap)
 
 	sync.mutex_lock(&p.mu)
-	for i in 0 ..< MAX_WORK_AGENTS {
-		if p.work_slots[i].state == .Running && p.work_slots[i].th != nil {
-			sync.atomic_store(&p.work_slots[i].stop_flag, true)
-			p.work_slots[i].state = .Reaping
-			to_reap[reap_n] = {idx = i, th = p.work_slots[i].th}
-			reap_n += 1
+	for slot in p.work_slots {
+		if slot.state == .Running && slot.th != nil {
+			sync.atomic_store(&slot.stop_flag, true)
+			slot.state = .Reaping
+			append(&to_reap, slot)
 		}
 	}
 	sync.mutex_unlock(&p.mu)
 
-	if reap_n == 0 do return
-	for j in 0 ..< reap_n {
-		thread.join(to_reap[j].th)
-		thread.destroy(to_reap[j].th)
+	if len(to_reap) == 0 do return
+	for slot in to_reap {
+		thread.join(slot.th)
+		thread.destroy(slot.th)
 	}
 	sync.mutex_lock(&p.mu)
-	for j in 0 ..< reap_n {
-		p.work_slots[to_reap[j].idx] = {}
+	for slot in to_reap {
+		remove_work_slot_locked(p, slot)
 	}
 	sync.mutex_unlock(&p.mu)
+	for slot in to_reap {
+		destroy_work_slot(slot)
+	}
 }
 
 // Claims the next queued job and spawns a dedicated work-agent thread for it without blocking the spec agent.
@@ -407,55 +443,49 @@ stop_work_agents :: proc(p: ^Pool) {
 spawn_next_job :: proc(p: ^Pool, db: ^vault.DB) -> bool {
 	reap_finished_workers(p)
 
-	idx := -1
-	name := ""
+	slot: ^Work_Slot
 	sync.mutex_lock(&p.mu)
 	if p.count > 0 {
-		for i in 0 ..< MAX_WORK_AGENTS {
-			if p.work_slots[i].state == .Free {
-				p.work_slots[i].state = .Reserved
-				idx = i
-				name = WORK_NAMES[i]
-				break
-			}
-		}
+		slot = new(Work_Slot)
+		slot.pool = p
+		slot.name = next_work_name_locked(p)
+		slot.state = .Reserved
+		append(&p.work_slots, slot)
 	}
 	sync.mutex_unlock(&p.mu)
-	if idx < 0 do return false
+	if slot == nil do return false
 
-	job, ok := vault.claim_job(db, name, context.allocator)
+	job, ok := vault.claim_job(db, slot.name, context.allocator)
 	if !ok {
 		sync.mutex_lock(&p.mu)
-		p.work_slots[idx] = {}
+		remove_work_slot_locked(p, slot)
 		sync.mutex_unlock(&p.mu)
+		destroy_work_slot(slot)
 		return false
 	}
 
 	sync.mutex_lock(&p.mu)
 	if p.count == 0 {
-		p.work_slots[idx] = {}
+		remove_work_slot_locked(p, slot)
 		sync.mutex_unlock(&p.mu)
 		vault.finish_job(db, job.id, "queued", "")
 		free_job(job)
+		destroy_work_slot(slot)
 		return false
 	}
-	p.work_slots[idx] = Work_Slot{
-		pool  = p,
-		idx   = idx,
-		name  = name,
-		state = .Running,
-		job   = job,
-	}
-	p.work_slots[idx].th = thread.create_and_start_with_poly_data(&p.work_slots[idx], work_agent_main)
-	spawned := p.work_slots[idx].th != nil
+	slot.state = .Running
+	slot.job = job
+	slot.th = thread.create_and_start_with_poly_data(slot, work_agent_main)
+	spawned := slot.th != nil
 	if !spawned {
-		p.work_slots[idx] = {}
+		remove_work_slot_locked(p, slot)
 	}
 	sync.mutex_unlock(&p.mu)
 
 	if !spawned {
 		vault.finish_job(db, job.id, "queued", "")
 		free_job(job)
+		destroy_work_slot(slot)
 		return false
 	}
 	return true

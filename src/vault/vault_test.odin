@@ -287,7 +287,10 @@ test_question_answer_edit_request_flow :: proc(t: ^testing.T) {
 	testing.expect_value(t, waiting[0].id, q)
 
 	// Agent turns the question into an edit request; awaiting_agent clears, but it still blocks work until y/n.
-	set_comment_edit_request(db, q, "old text", "Update section to use Option A.", "new text with Option A", "Clara")
+	page := "# S\nold text\n"
+	secs := parse_sections(page, context.temp_allocator)
+	conflict, _ := update_thread(db, page, secs[:], q, Thread{page = "p", section = "S", quote = "old text", kind = "edit", body = "Update section to use Option A.", options = "new text with Option A", author = "Clara"})
+	testing.expect_value(t, conflict, Thread_Conflict.None)
 	testing.expect_value(t, len(list_comments_awaiting_agent(db, context.temp_allocator)), 0)
 	cm, got := get_comment(db, q, context.temp_allocator)
 	testing.expect(t, got)
@@ -401,4 +404,53 @@ test_move_comment_fields_and_migration :: proc(t: ^testing.T) {
 	testing.expect_value(t, cm.target_page, "pages")
 	testing.expect_value(t, cm.target_content, "# Pages\n\nLong section.")
 	testing.expect_value(t, cm.options, "")
+}
+
+@(test)
+test_threads_never_overlap :: proc(t: ^testing.T) {
+	root := temp_root(t)
+	defer os.remove_all(root)
+	db, ok := open(state_db_path(root, context.temp_allocator))
+	testing.expect(t, ok)
+	defer close(db)
+
+	page := "# P\n\n## A\nThe quick brown fox jumps.\n\n## B\nThe quick brown fox sleeps.\n"
+	secs := parse_sections(page, context.temp_allocator)
+	th :: proc(section, quote, kind: string) -> Thread {
+		return Thread{page = "p", section = section, quote = quote, kind = kind, body = kind, author = "Clara"}
+	}
+
+	q, c1, _ := open_thread(db, page, secs[:], th("P > A", "quick brown", "question"))
+	testing.expect_value(t, c1, Thread_Conflict.None)
+	_, c2, other := open_thread(db, page, secs[:], th("P > A", "brown fox", "work"))
+	testing.expect_value(t, c2, Thread_Conflict.Overlap)
+	testing.expect_value(t, other.id, q)
+	// The same words in another section are other text.
+	_, c3, _ := open_thread(db, page, secs[:], th("P > B", "brown fox", "work"))
+	testing.expect_value(t, c3, Thread_Conflict.None)
+	_, c4, _ := open_thread(db, page, secs[:], th("P > A", "not there", "note"))
+	testing.expect_value(t, c4, Thread_Conflict.Unanchored)
+	// Whole-section threads conflict only with each other.
+	w, c5, _ := open_thread(db, page, secs[:], th("P > A", "", "structure"))
+	testing.expect_value(t, c5, Thread_Conflict.None)
+	_, c6, _ := open_thread(db, page, secs[:], th("P > A", "", "note"))
+	testing.expect_value(t, c6, Thread_Conflict.Overlap)
+
+	// A question becomes work by updating its thread; once its job runs, it is locked.
+	job := enqueue_job(db, "p", "P > A", "", "", "do it", "/r")
+	u := th("P > A", "quick brown", "work")
+	u.job_id = job
+	cu, _ := update_thread(db, page, secs[:], q, u)
+	testing.expect_value(t, cu, Thread_Conflict.None)
+	_, _ = claim_job(db, "Iris", context.temp_allocator)
+	cm, _ := get_comment(db, q, context.temp_allocator)
+	testing.expect(t, is_locked(cm))
+	cl, _ := update_thread(db, page, secs[:], q, th("P > A", "quick brown", "note"))
+	testing.expect_value(t, cl, Thread_Conflict.Locked)
+	_, c7, _ := open_thread(db, page, secs[:], th("P > A", "brown fox", "grammar"))
+	testing.expect_value(t, c7, Thread_Conflict.Locked)
+
+	set_comment_status(db, w, "resolved")
+	_, c8, _ := open_thread(db, page, secs[:], th("P > A", "", "note"))
+	testing.expect_value(t, c8, Thread_Conflict.None)
 }

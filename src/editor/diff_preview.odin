@@ -364,7 +364,7 @@ New_Page_Card_Layout :: struct {
 	total_h:     f32,
 }
 
-// Lays out a preview card showing the content of a proposed new page beneath an inline diff.
+// Lays out a preview card showing the content of a target page (new or existing) beneath an inline diff.
 layout_new_page_card :: proc(
 	target_page: string,
 	content: string,
@@ -372,6 +372,7 @@ layout_new_page_card :: proc(
 	m_body: ui.Font_Metrics,
 	m_header: ui.Font_Metrics,
 	allocator := context.temp_allocator,
+	existing_page := false,
 ) -> New_Page_Card_Layout {
 	slug := vault.slugify(target_page, allocator)
 	card_w := max(min(max_w, 760.0), 200.0)
@@ -379,9 +380,10 @@ layout_new_page_card :: proc(
 	max_cols := max(int(math.floor(inner_w / max(m_body.cell_w, 1.0))), 12)
 	header_h := m_header.line_height + 10.0
 
+	label := existing_page ? "existing page" : "new page"
 	out := New_Page_Card_Layout{
 		target_page = slug,
-		header      = fmt.aprintf("new page · %s.md", slug, allocator = allocator),
+		header      = fmt.aprintf("%s · %s.md", label, slug, allocator = allocator),
 		lines       = make([dynamic]New_Page_Card_Line, 0, 16, allocator),
 		card_w      = card_w,
 		header_h    = header_h,

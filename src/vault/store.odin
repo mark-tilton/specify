@@ -142,12 +142,13 @@ Comment :: struct {
 	quote:          string,
 	kind:           string, // grammar | structure | note | suggestion | edit | move | question | decision | duplicate | work | answer | contradiction
 	body:           string,
-	options:        string, // newline-separated choices, or exact replacement text for edit/move
+	options:        string, // newline-separated choices, or exact replacement text for edit
 	target_page:    string, // destination page slug for kind == "move"
-	target_content: string, // full Markdown content of the new page for kind == "move"
-	status:         string, // open | answered | approved | dismissed | resolved
+	target_content: string, // full Markdown content of the target page for kind == "move"
+	status:         string, // open | answered | merged | dismissed | resolved
 	author:         string,
 	job_id:         i64,
+	job_status:     string, // status of the job doing this thread's work, if any
 	awaiting_agent: bool,
 	created_at:     i64,
 	updated_at:     i64,
@@ -411,7 +412,8 @@ reset_transient_state :: proc(db: ^DB) {
 
 // --- comments ---
 
-COMMENT_COLS :: "id, page, section, quote, kind, body, options, target_page, target_content, status, author, job_id, awaiting_agent, created_at, updated_at"
+COMMENT_COLS :: "id, page, section, quote, kind, body, options, target_page, target_content, status, author, job_id, awaiting_agent, created_at, updated_at, " +
+	"COALESCE((SELECT j.status FROM jobs j WHERE j.id = comments.job_id), '')"
 
 @(private)
 read_comment :: proc(stmt: ^Stmt, allocator: runtime.Allocator) -> Comment {
@@ -431,6 +433,7 @@ read_comment :: proc(stmt: ^Stmt, allocator: runtime.Allocator) -> Comment {
 		awaiting_agent = col_i64(stmt, 12) != 0,
 		created_at     = col_i64(stmt, 13),
 		updated_at     = col_i64(stmt, 14),
+		job_status     = col_str(stmt, 15, allocator),
 	}
 }
 
@@ -558,13 +561,18 @@ set_comment_awaiting :: proc(db: ^DB, id: i64, awaiting: bool) {
 	_ = exec_args(db, "UPDATE comments SET awaiting_agent = ?2, updated_at = ?3 WHERE id = ?1;", id, awaiting, now_ms())
 }
 
-// Turns an open comment (typically an answered question) into an edit request for y/n approval.
-set_comment_edit_request :: proc(db: ^DB, id: i64, quote, body, replacement, author: string) {
-	_ = exec_args(
-		db,
-		"UPDATE comments SET kind = 'edit', quote = ?2, body = ?3, options = ?4, author = ?5, awaiting_agent = 0, updated_at = ?6 WHERE id = ?1 AND status = 'open';",
-		id, quote, body, replacement, author, now_ms(),
-	)
+set_comment_job :: proc(db: ^DB, id, job_id: i64) {
+	_ = exec_args(db, "UPDATE comments SET job_id = ?2, updated_at = ?3 WHERE id = ?1;", id, job_id, now_ms())
+}
+
+// The open thread a job does the work for, or 0.
+job_thread :: proc(db: ^DB, job_id: i64) -> i64 {
+	stmt := prepare(db, "SELECT id FROM comments WHERE job_id = ?1 AND kind = 'work' AND status = 'open' LIMIT 1;")
+	if stmt == nil do return 0
+	defer sqlite3_finalize(stmt)
+	sqlite3_bind_int64(stmt, 1, job_id)
+	if sqlite3_step(stmt) == SQLITE_ROW do return col_i64(stmt, 0)
+	return 0
 }
 
 // Re-anchors a comment after its quoted text moved to another section.
@@ -705,9 +713,14 @@ finish_job :: proc(db: ^DB, id: i64, status: string, result: string) {
 	_ = exec_args(db, "UPDATE jobs SET status = ?2, result = ?3, updated_at = ?4 WHERE id = ?1;", id, status, result, now_ms())
 }
 
-// Queues a proposed job against the section's current text.
+// Queues a proposed or failed job against the section's current text.
 approve_job :: proc(db: ^DB, id: i64, section_text: string) {
-	_ = exec_args(db, "UPDATE jobs SET status = 'queued', section_text = ?2, updated_at = ?3 WHERE id = ?1 AND status = 'proposed';", id, section_text, now_ms())
+	_ = exec_args(db, "UPDATE jobs SET status = 'queued', agent = '', result = '', section_text = ?2, updated_at = ?3 WHERE id = ?1 AND status IN ('proposed', 'failed');", id, section_text, now_ms())
+}
+
+// Revises a job still waiting for approval.
+set_job_plan :: proc(db: ^DB, id: i64, summary, section_text: string) {
+	_ = exec_args(db, "UPDATE jobs SET summary = ?2, section_text = ?3, updated_at = ?4 WHERE id = ?1 AND status = 'proposed';", id, summary, section_text, now_ms())
 }
 
 // Drops a proposed job the user denied or the page no longer calls for.

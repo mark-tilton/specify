@@ -198,6 +198,15 @@ App_State :: struct {
 	leap_len:                 i32,
 	leap_targets:             [dynamic]Leap_Target,
 
+	search_open:              bool,
+	search_active:            bool,
+	search_buf:               [256]u8,
+	search_len:               i32,
+	search_origin:            int,
+	search_origin_scroll:     f32,
+	search_matches:           [dynamic]editor.Search_Match,
+	search_match_version:     u64,
+
 	toast:                    [256]u8,
 	toast_len:                i32,
 
@@ -275,6 +284,7 @@ app_shutdown :: proc "c" (state: rawptr, host: ^shared.Host_API, for_reload: boo
 	video_manager_destroy(&app.videos)
 	editor.buffer_destroy(&app.buf)
 	delete(app.leap_targets)
+	delete(app.search_matches)
 	delete(app.page_rows)
 	delete(app.comment_cards)
 	delete(app.vis_card_hits)
@@ -350,6 +360,10 @@ open_page :: proc(app: ^App_State, slug: string, offset := -1) {
 	app.selected_comment = 0
 	app.panel_scroll = 0
 	clear(&app.comment_cards)
+	app.search_open = false
+	app.search_active = false
+	clear(&app.search_matches)
+	app.search_match_version = max(u64)
 	if offset >= 0 do editor.buffer_jump_to(&app.buf, offset)
 	agent.pool_set_editing(&app.pool, slug, false)
 	app.last_refresh_ms = 0
@@ -715,7 +729,7 @@ comment_options_for :: proc(cm: vault.Comment, allocator := context.temp_allocat
 	if cm.kind == "move" {
 		out := make([dynamic]string, 0, 1, allocator)
 		if len(strings.trim_space(cm.target_page)) > 0 && len(strings.trim_space(cm.target_content)) > 0 {
-			append(&out, cm.options)
+			append(&out, "")
 		}
 		return out
 	}
@@ -746,7 +760,7 @@ comment_option :: proc(options: string, opt_idx: int) -> (string, bool) {
 comment_option_for :: proc(cm: vault.Comment, opt_idx: int) -> (string, bool) {
 	if cm.kind == "move" {
 		if opt_idx == 0 && len(strings.trim_space(cm.target_page)) > 0 && len(strings.trim_space(cm.target_content)) > 0 {
-			return cm.options, true
+			return "", true
 		}
 		return "", false
 	}
@@ -839,6 +853,7 @@ active_diff_preview :: proc(app: ^App_State, r: ^ui.Renderer, pane_w: f32, text:
 	page_card: editor.New_Page_Card_Layout
 	if cm.kind == "move" && len(strings.trim_space(cm.target_page)) > 0 && len(strings.trim_space(cm.target_content)) > 0 {
 		has_page_card = true
+		target_slug := vault.slugify(cm.target_page, context.temp_allocator)
 		page_card = editor.layout_new_page_card(
 			cm.target_page,
 			cm.target_content,
@@ -846,6 +861,7 @@ active_diff_preview :: proc(app: ^App_State, r: ^ui.Renderer, pane_w: f32, text:
 			r.atlas.metrics[.Small],
 			r.atlas.metrics[.Small],
 			context.temp_allocator,
+			existing_page = vault.page_exists(app.root, target_slug),
 		)
 	}
 	return Active_Diff_Preview{
@@ -903,8 +919,8 @@ accept_suggestion :: proc(app: ^App_State, cm: vault.Comment, opt_idx := 0) -> b
 			set_toast(app, "move suggestion is missing target page content")
 			return false
 		}
-		if target_slug == app.buf.slug || vault.page_exists(app.root, target_slug) {
-			set_toast(app, fmt.tprintf("page '%s' already exists", target_slug))
+		if target_slug == app.buf.slug {
+			set_toast(app, "cannot move section to the same page")
 			return false
 		}
 		qs, qe, found := vault.find_quote(text, cm.quote, ss, se)
@@ -912,23 +928,21 @@ accept_suggestion :: proc(app: ^App_State, cm: vault.Comment, opt_idx := 0) -> b
 			set_toast(app, "quoted text not found in page")
 			return false
 		}
+		existed := vault.page_exists(app.root, target_slug)
 		new_text := cm.target_content
 		if !strings.has_suffix(new_text, "\n") {
 			new_text = fmt.tprintf("%s\n", new_text)
 		}
 		if !vault.write_page(app.root, target_slug, new_text) {
-			set_toast(app, fmt.tprintf("couldn't create %s.md", target_slug))
+			action := existed ? "update" : "create"
+			set_toast(app, fmt.tprintf("couldn't %s %s.md", action, target_slug))
 			return false
 		}
-		if len(replacement) == 0 {
-			rs, re := editor.move_removal_range(text, qs, qe)
-			editor.buffer_replace_at(&app.buf, rs, re, "")
-		} else {
-			editor.buffer_replace_at(&app.buf, qs, qe, replacement)
-		}
+		rs, re := editor.move_removal_range(text, qs, qe)
+		editor.buffer_replace_at(&app.buf, rs, re, "")
 		save_page(app)
 		vault.add_reply(app.db, cm.id, "You", "human", fmt.tprintf("Moved to %s.md", target_slug))
-		vault.set_comment_status(app.db, cm.id, "approved")
+		vault.set_comment_status(app.db, cm.id, "resolved")
 		vault.resolve_reports_for_comment(app.db, cm.id)
 		set_toast(app, fmt.tprintf("moved section to %s.md", target_slug))
 		return true
@@ -948,7 +962,7 @@ accept_suggestion :: proc(app: ^App_State, cm: vault.Comment, opt_idx := 0) -> b
 	}
 	save_page(app)
 	vault.add_reply(app.db, cm.id, "You", "human", fmt.tprintf("Accepted: %s", replacement))
-	vault.set_comment_status(app.db, cm.id, "approved")
+	vault.set_comment_status(app.db, cm.id, "resolved")
 	vault.resolve_reports_for_comment(app.db, cm.id)
 	switch cm.kind {
 	case "grammar": set_toast(app, "fixed in the page")
@@ -972,17 +986,24 @@ submit_answer :: proc(app: ^App_State, cm: vault.Comment, raw_answer: string) {
 @(private)
 approve_work :: proc(app: ^App_State, cm: vault.Comment) {
 	if cm.kind != "work" || cm.job_id == 0 do return
+	if cm.job_status != "proposed" && cm.job_status != "failed" {
+		set_toast(app, vault.is_locked(cm) ? "already being worked on" : "nothing to approve")
+		return
+	}
 	text := editor.buffer_text(&app.buf)
 	secs := vault.parse_sections(text, context.temp_allocator)
 	si := vault.find_section(secs[:], cm.section)
 	if si < 0 do return
 	vault.approve_job(app.db, cm.job_id, text[secs[si].start:secs[si].end])
-	vault.set_comment_status(app.db, cm.id, "approved")
-	set_toast(app, "work approved")
+	set_toast(app, cm.job_status == "failed" ? "work retried" : "work approved")
 }
 
 @(private)
 dismiss_comment :: proc(app: ^App_State, cm: vault.Comment) {
+	if vault.is_locked(cm) {
+		set_toast(app, "being worked on; it closes when the work lands")
+		return
+	}
 	vault.set_comment_status(app.db, cm.id, "dismissed")
 	if cm.kind == "work" && cm.job_id > 0 do vault.withdraw_job(app.db, cm.job_id, "denied")
 	vault.resolve_reports_for_comment(app.db, cm.id)
@@ -1169,6 +1190,7 @@ app_event :: proc "c" (state: rawptr, host: ^shared.Host_API, event: ^sdl.Event)
 
 	case .MOUSE_BUTTON_DOWN:
 		app.leap_active = false
+		app.search_open = false
 		if event.button.button != 1 do return
 		mx, my := event.button.x, event.button.y
 		host.needs_redraw = true
@@ -1246,6 +1268,9 @@ app_event :: proc "c" (state: rawptr, host: ^shared.Host_API, event: ^sdl.Event)
 		switch {
 		case app.cmd_open:
 			append_to_fixed_buf(app.cmd_buf[:], &app.cmd_len, txt)
+		case app.search_open:
+			append_to_fixed_buf(app.search_buf[:], &app.search_len, txt)
+			search_preview_update(app, host)
 		case app.picker_open:
 			append_to_fixed_buf(app.picker_buf[:], &app.picker_len, txt)
 			app.picker_sel = 0
@@ -1343,6 +1368,50 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 			cmd := strings.clone(shared.get_fixed_str(app.cmd_buf[:], app.cmd_len), context.temp_allocator)
 			app.cmd_open = false
 			execute_command(app, host, cmd)
+		}
+		return
+	}
+
+	if app.search_open {
+		switch key {
+		case sdl.K_ESCAPE:
+			app.search_open = false
+			app.search_active = false
+			editor.buffer_jump_to(b, app.search_origin)
+			b.scroll_y = app.search_origin_scroll
+		case sdl.K_BACKSPACE:
+			if app.search_len == 0 {
+				app.search_open = false
+				app.search_active = false
+				editor.buffer_jump_to(b, app.search_origin)
+				b.scroll_y = app.search_origin_scroll
+			} else {
+				backspace_fixed_buf(app.search_buf[:], &app.search_len)
+				search_preview_update(app, host)
+			}
+		case sdl.K_RETURN, sdl.K_KP_ENTER:
+			app.search_open = false
+			if app.search_len == 0 {
+				app.search_active = false
+				editor.buffer_jump_to(b, app.search_origin)
+				b.scroll_y = app.search_origin_scroll
+			} else {
+				refresh_search_matches(app, force = true)
+				if len(app.search_matches) > 0 {
+					idx := editor.next_search_match_index(app.search_matches[:], app.search_origin, include_cursor = true)
+					if idx >= 0 {
+						editor.buffer_jump_to(b, app.search_matches[idx].start)
+						_, _, pw, ph := editor_pane_bounds(app, host)
+						ensure_cursor_visible(app, pw, ph)
+					}
+					app.search_active = true
+				} else {
+					app.search_active = false
+					editor.buffer_jump_to(b, app.search_origin)
+					b.scroll_y = app.search_origin_scroll
+					set_toast(app, fmt.tprintf("pattern not found: %s", shared.get_fixed_str(app.search_buf[:], app.search_len)))
+				}
+			}
 		}
 		return
 	}
@@ -1647,6 +1716,10 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 				clear(&app.leap_targets)
 				app.suppress_next_text_input = true
 			}
+		case sdl.K_SLASH:
+			if !shift do search_open_prompt(app)
+		case sdl.K_N:
+			if !ctrl do search_step(app, host, shift)
 		}
 		if enter_insert {
 			app.suppress_next_text_input = true
@@ -1661,6 +1734,7 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 	switch key {
 	case sdl.K_ESCAPE:
 		app.leap_active = false
+		app.search_active = false
 	case sdl.K_SPACE:
 		app.pending_key = .Leader
 	case sdl.K_G:
@@ -1755,7 +1829,11 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 		if shift {
 			app.help_open = true
 			app.suppress_next_text_input = true
+		} else {
+			search_open_prompt(app)
 		}
+	case sdl.K_N:
+		if !ctrl do search_step(app, host, shift)
 	case sdl.K_TAB:
 		app.panel_open = true
 		app.focus = .Panel
@@ -2023,6 +2101,59 @@ leap_collect_targets :: proc(app: ^App_State, host: ^shared.Host_API) {
 	}
 }
 
+// --- current-page search (`/` + `n`/`N`) ---
+
+@(private)
+refresh_search_matches :: proc(app: ^App_State, force := false) {
+	if !force && app.search_match_version == app.buf.version do return
+	app.search_match_version = app.buf.version
+	query := shared.get_fixed_str(app.search_buf[:], app.search_len)
+	editor.find_search_matches(editor.buffer_text(&app.buf), query, &app.search_matches)
+}
+
+@(private)
+search_open_prompt :: proc(app: ^App_State) {
+	app.search_open = true
+	app.search_active = true
+	app.search_len = 0
+	app.search_origin = app.buf.cursor
+	app.search_origin_scroll = app.buf.scroll_y
+	clear(&app.search_matches)
+	app.search_match_version = max(u64)
+	app.suppress_next_text_input = true
+}
+
+@(private)
+search_preview_update :: proc(app: ^App_State, host: ^shared.Host_API) {
+	refresh_search_matches(app, force = true)
+	if app.search_len == 0 || len(app.search_matches) == 0 {
+		editor.buffer_jump_to(&app.buf, app.search_origin)
+		app.buf.scroll_y = app.search_origin_scroll
+		return
+	}
+	idx := editor.next_search_match_index(app.search_matches[:], app.search_origin, include_cursor = true)
+	if idx >= 0 {
+		editor.buffer_jump_to(&app.buf, app.search_matches[idx].start)
+		_, _, pw, ph := editor_pane_bounds(app, host)
+		ensure_cursor_visible(app, pw, ph)
+	}
+}
+
+@(private)
+search_step :: proc(app: ^App_State, host: ^shared.Host_API, backwards: bool) {
+	if app.search_len == 0 do return
+	app.search_active = true
+	refresh_search_matches(app)
+	if len(app.search_matches) == 0 {
+		set_toast(app, fmt.tprintf("pattern not found: %s", shared.get_fixed_str(app.search_buf[:], app.search_len)))
+		return
+	}
+	idx := backwards ? editor.prev_search_match_index(app.search_matches[:], app.buf.cursor) : editor.next_search_match_index(app.search_matches[:], app.buf.cursor, include_cursor = false)
+	if idx >= 0 {
+		editor.buffer_jump_to(&app.buf, app.search_matches[idx].start)
+	}
+}
+
 // ============================================================================
 // Rendering
 // ============================================================================
@@ -2059,6 +2190,7 @@ app_step :: proc "c" (state: rawptr, host: ^shared.Host_API) {
 	diff_gap_h := diff_extra_height(&app.buf, diff_preview, has_diff)
 	sync_buffer_gaps(app, has_diff, diff_preview.anchor_last_line, diff_gap_h)
 	if editor.buffer_needs_layout(&app.buf, pw) do editor.buffer_relayout(&app.buf, r, pw)
+	if app.search_active && app.search_len > 0 do refresh_search_matches(app)
 
 	if app.explorer_open do render_explorer(app, r, ph)
 	render_page(app, r, px, py, pw, ph, secs[:], anchors[:], diff_preview, has_diff)
@@ -2068,6 +2200,7 @@ app_step :: proc "c" (state: rawptr, host: ^shared.Host_API) {
 	switch {
 	case app.picker_open:  render_picker_float(app, r, host)
 	case app.cmd_open:     render_cmd_float(app, r, host)
+	case app.search_open:  render_search_float(app, r, host)
 	case app.capture_open: render_capture_float(app, r, host)
 	case app.usage_open:   render_usage_float(app, r, host)
 	case app.help_open:    render_help_float(r, host)
@@ -2151,6 +2284,7 @@ render_page :: proc(
 	cur_vis, cur_col := editor.cursor_visual_pos(b)
 	cur_sec, has_cur_sec := cursor_section(app, secs)
 	vis_start, vis_end, has_vis := editor.buffer_visual_range(b)
+	cur_search_match := app.search_active && len(app.search_matches) > 0 ? editor.active_search_match_index(app.search_matches[:], b.cursor) : -1
 
 	if len(strings.trim_space(text)) == 0 {
 		ui.draw_text(r, px + ui.GUTTER_TOTAL_W, py + editor.PAD_TOP, "Empty page. Press i and write what you want.", ui.COL_FUJI_GRAY, .Regular)
@@ -2221,6 +2355,26 @@ render_page :: proc(
 			!diff_preview.layout.insertion_only &&
 			vl.hard_start >= diff_preview.anchor_first_line &&
 			vl.hard_start <= diff_preview.anchor_last_line
+
+		// Search match highlights.
+		if app.search_active && len(app.search_matches) > 0 && !in_diff_replace {
+			for sm, smi in app.search_matches {
+				if sm.end <= vl.byte_start do continue
+				if sm.start >= vl.byte_end do break
+				lo := max(sm.start, vl.byte_start)
+				hi := min(sm.end, vl.byte_end)
+				if hi > lo {
+					x0 := px + vl.text_x + f32(editor.count_runes(text[vl.byte_start:lo])) * m.cell_w
+					x1 := px + vl.text_x + f32(editor.count_runes(text[vl.byte_start:hi])) * m.cell_w
+					if smi == cur_search_match {
+						ui.draw_rect(r, x0, sy, x1 - x0, vl.h, ui.with_alpha(ui.COL_SURIMI_ORANGE, 0.38))
+						ui.draw_rect(r, x0, sy + vl.h - 2, x1 - x0, 2, ui.COL_SURIMI_ORANGE)
+					} else {
+						ui.draw_rect(r, x0, sy, x1 - x0, vl.h, ui.with_alpha(ui.COL_CARP_YELLOW, 0.24))
+					}
+				}
+			}
+		}
 
 		// Comment signs and underlines.
 		sign_drawn := false
@@ -2663,9 +2817,13 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 		if sel_cm, _, ok := comment_by_id(app, app.selected_comment); ok && sel_cm.kind == "edit" {
 			hint = "j/k  y approve  n reject  a edit  r reply  Esc"
 		} else if ok && sel_cm.kind == "move" {
-			hint = "j/k  y move to new page  n reject  r reply  Esc"
+			hint = "j/k  y accept move  n reject  r reply  Esc"
 		} else if ok && is_text_suggestion(sel_cm.kind) {
 			hint = "j/k  y/1-9 apply  n/x dismiss  a edit  r reply  Esc"
+		} else if ok && vault.is_locked(sel_cm) {
+			hint = "j/k  r reply  Esc  (being worked on)"
+		} else if ok && sel_cm.kind == "work" && sel_cm.job_status == "failed" {
+			hint = "j/k  y retry  n/x drop  r reply  Esc"
 		} else if ok && sel_cm.kind == "work" {
 			hint = "j/k  y approve work  n/x deny  r reply  Esc"
 		} else {
@@ -2708,16 +2866,10 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 		card_h := m.line_height * f32(1 + shown) + 12
 		opt_lines := make([dynamic]string, 0, 4, context.temp_allocator)
 		if selected && cm.kind == "move" && len(strings.trim_space(cm.target_page)) > 0 {
-			for ln in wrap_input_lines(r, fmt.tprintf("→ new page: %s.md", cm.target_page), inner - 24, .Small) {
+			target_slug := vault.slugify(cm.target_page, context.temp_allocator)
+			label := vault.page_exists(app.root, target_slug) ? "existing page" : "new page"
+			for ln in wrap_input_lines(r, fmt.tprintf("→ %s: %s.md", label, target_slug), inner - 24, .Small) {
 				append(&opt_lines, ln)
-			}
-			if len(strings.trim_space(cm.options)) > 0 {
-				for raw_ln, idx in strings.split_lines(cm.options, context.temp_allocator) {
-					prefix := idx == 0 ? "→ " : "  "
-					for ln in wrap_input_lines(r, fmt.tprintf("%s%s", prefix, raw_ln), inner - 24, .Small) {
-						append(&opt_lines, ln)
-					}
-				}
 			}
 			if len(opt_lines) > 0 do card_h += f32(len(opt_lines)) * m.line_height + 4
 		} else if selected && len(cm.options) > 0 {
@@ -2758,7 +2910,14 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 		}
 		ui.draw_rect(r, x + pad, y, inner, card_h, selected ? ui.COL_SUMI3 : ui.COL_SUMI1)
 		ui.draw_rect(r, x + pad, y, selected ? 3 : 2, card_h, in_sec || selected ? col : ui.with_alpha(col, 0.4))
-		ui.draw_text(r, x + pad + 9, y + 5, fmt.tprintf("%s %s", sign, cm.kind), col, .Small)
+		header := fmt.tprintf("%s %s", sign, cm.kind)
+		switch cm.job_status {
+		case "proposed": header = fmt.tprintf("%s · awaiting approval", header)
+		case "queued":   header = fmt.tprintf("%s · queued", header)
+		case "running":  header = fmt.tprintf("%s · in progress", header)
+		case "failed":   header = fmt.tprintf("%s · failed", header)
+		}
+		ui.draw_text(r, x + pad + 9, y + 5, header, col, .Small)
 		au := cm.author
 		ui.draw_text(r, x + pad + inner - ui.measure_text(r, au, .Small) - 6, y + 5, au, ui.COL_FUJI_GRAY, .Small)
 		ly := y + 7 + m.line_height
@@ -2836,6 +2995,7 @@ render_status_bar :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_A
 	case app.focus == .Compose:        mode_s, mode_c = "COMPOSE", ui.COL_SPRING_GREEN
 	case app.focus == .Panel:          mode_s, mode_c = "COMMENTS", ui.COL_SPRING_BLUE
 	case app.focus == .Explorer:       mode_s, mode_c = "EXPLORER", ui.COL_SPRING_BLUE
+	case app.search_open:              mode_s, mode_c = "SEARCH", ui.COL_SURIMI_ORANGE
 	case app.leap_active:              mode_s, mode_c = "LEAP", ui.COL_SURIMI_ORANGE
 	case app.buf.mode == .Insert:      mode_s, mode_c = "INSERT", ui.COL_SPRING_GREEN
 	case app.buf.mode == .Visual:      mode_s, mode_c = "VISUAL", ui.COL_ONI_VIOLET
@@ -2864,6 +3024,14 @@ render_status_bar :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_A
 		case .Y:      pk = "y"
 		}
 		lx += ui.draw_text(r, lx, ty, pk, ui.COL_CARP_YELLOW, .Small) + 12
+	}
+	if app.search_active && !app.search_open && app.search_len > 0 {
+		q := shared.get_fixed_str(app.search_buf[:], app.search_len)
+		total := len(app.search_matches)
+		cur := editor.active_search_match_index(app.search_matches[:], app.buf.cursor)
+		badge := cur >= 0 ? fmt.tprintf("/%s [%d/%d]", q, cur + 1, total) : fmt.tprintf("/%s [%d]", q, total)
+		col := total > 0 ? ui.COL_CARP_YELLOW : ui.COL_PEACH_RED
+		lx += ui.draw_text(r, lx, ty, badge, col, .Small) + 12
 	}
 	if app.toast_len > 0 {
 		lx += ui.draw_text(r, lx, ty, shared.get_fixed_str(app.toast[:], app.toast_len), ui.COL_WAVE_AQUA, .Small) + 12
@@ -2903,6 +3071,43 @@ render_cmd_float :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_AP
 	tw := ui.draw_text(r, fx + 12, fy + 12, fmt.tprintf(":%s", shared.get_fixed_str(app.cmd_buf[:], app.cmd_len)), ui.COL_SURIMI_ORANGE, .Regular)
 	ui.draw_rect(r, fx + 13 + tw, fy + 13, 2, r.atlas.metrics[.Regular].line_height - 2, ui.COL_SURIMI_ORANGE)
 	ui.draw_text(r, fx + 12, fy + fh - 22, ":new <title>  :open <page>  :report <text>  :agents N  :backend  :reaudit  :font  :q", ui.COL_FUJI_GRAY, .Small)
+}
+
+@(private)
+render_search_float :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API) {
+	px, _, pw, _ := editor_pane_bounds(app, host)
+	fw := min(f32(460), max(pw - 24, f32(220)))
+	fh := f32(56)
+	fx := px + 12
+	fy := host.logical_h - ui.STATUS_BAR_H - fh - 8
+	ui.draw_box(r, fx, fy, fw, fh, ui.COL_SUMI0, ui.COL_SURIMI_ORANGE, 1)
+
+	q := shared.get_fixed_str(app.search_buf[:], app.search_len)
+	count_str := ""
+	count_col := ui.COL_FUJI_GRAY
+	if app.search_len > 0 {
+		total := len(app.search_matches)
+		if total == 0 {
+			count_str = "0/0"
+			count_col = ui.COL_PEACH_RED
+		} else {
+			cur := editor.active_search_match_index(app.search_matches[:], app.buf.cursor)
+			count_str = cur >= 0 ? fmt.tprintf("%d/%d", cur + 1, total) : fmt.tprintf("?/%d", total)
+			count_col = ui.COL_WAVE_AQUA
+		}
+	}
+	cw := len(count_str) > 0 ? ui.measure_text(r, count_str, .Small) + 16 : f32(0)
+
+	ui.push_clip(r, fx + 10, fy + 6, max(fw - cw - 20, f32(40)), r.atlas.metrics[.Regular].line_height + 4)
+	tw := ui.draw_text(r, fx + 12, fy + 8, fmt.tprintf("/%s", q), ui.COL_CARP_YELLOW, .Regular)
+	ui.draw_rect(r, fx + 13 + tw, fy + 9, 2, r.atlas.metrics[.Regular].line_height - 2, ui.COL_SURIMI_ORANGE)
+	ui.pop_clip(r)
+
+	if len(count_str) > 0 {
+		sw := ui.measure_text(r, count_str, .Small)
+		ui.draw_text(r, fx + fw - sw - 12, fy + 10, count_str, count_col, .Small)
+	}
+	ui.draw_text(r, fx + 12, fy + fh - 20, "Enter: jump   n / N: next / prev   Esc: cancel", ui.COL_FUJI_GRAY, .Small)
 }
 
 @(private)
@@ -2957,6 +3162,7 @@ render_help_float :: proc(r: ^ui.Renderer, host: ^shared.Host_API) {
 		{"h j k l  w b  0 ^ $", "move"},
 		{"gg / G  ]] / [[", "top / bottom, next / previous heading"},
 		{"s{2 chars}", "leap to a visible match"},
+		{"/  n / N", "search current page, next / previous match"},
 		{"i a I A o O", "insert (Esc saves; agents wait until you stop)"},
 		{"v / V  (d x y c p o)", "visual / visual-line mode"},
 		{"c{w e b 0 $ l c iw aw} C D x", "change / delete"},

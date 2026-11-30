@@ -161,6 +161,9 @@ test_layout_new_page_card_and_truncation :: proc(t: ^testing.T) {
 	testing.expect_value(t, card.lines[0].text, "# Pages")
 	testing.expect(t, card.total_h > card.header_h)
 
+	existing_card := layout_new_page_card("Pages Spec", content, 280, m_small, m_small, existing_page = true)
+	testing.expect_value(t, existing_card.header, "existing page · pages-spec.md")
+
 	// Content exceeding NEW_PAGE_CARD_MAX_LINES is capped with a summary footer line.
 	sb := strings.builder_make(context.temp_allocator)
 	for i in 0 ..< NEW_PAGE_CARD_MAX_LINES + 5 {
