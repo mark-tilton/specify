@@ -457,22 +457,62 @@ execute_command :: proc(app: ^App_State, host: ^shared.Host_API, raw_cmd: string
 		} else if strings.has_prefix(cmd, "provider ") {
 			arg = strings.trim_space(cmd[9:])
 		}
+		usage_msg := "usage: :backend [spec|review|work|all] <agy|claude|codex|default> [model]"
 		if len(arg) == 0 {
-			set_toast(app, fmt.tprintf("backend: %s  (usage: :backend <agy|claude|codex> [model])", agent.pool_backend_label(&app.agent_pool)))
+			set_toast(app, fmt.tprintf("backend: %s  (%s)", agent.pool_role_summary_label(&app.agent_pool), usage_msg))
 			return
 		}
-		backend_tok := arg
-		model_override := ""
+		first_tok := arg
+		rest := ""
 		if sp := strings.index_any(arg, " \t"); sp >= 0 {
-			backend_tok = arg[:sp]
-			model_override = strings.trim_space(arg[sp + 1:])
+			first_tok = arg[:sp]
+			rest = strings.trim_space(arg[sp + 1:])
 		}
-		if backend, ok := agent.parse_backend(backend_tok); ok {
-			agent.pool_set_backend(&app.agent_pool, backend, model_override, persist = true)
+		if role, is_all, is_role := agent.parse_role(first_tok); is_role {
+			if len(rest) == 0 {
+				set_toast(app, usage_msg)
+				return
+			}
+			backend_tok := rest
+			model_override := ""
+			if sp := strings.index_any(rest, " \t"); sp >= 0 {
+				backend_tok = rest[:sp]
+				model_override = strings.trim_space(rest[sp + 1:])
+			}
+			low_bt := strings.to_lower(backend_tok, context.temp_allocator)
+			if low_bt == "default" || low_bt == "reset" || low_bt == "clear" {
+				if is_all {
+					for r in agent.Agent_Role {
+						agent.pool_clear_role_backend(&app.agent_pool, r, persist = true)
+					}
+					refresh_sidebar_caches(app)
+					set_toast(app, fmt.tprintf("cleared role overrides -> %s", agent.pool_role_summary_label(&app.agent_pool)))
+				} else {
+					agent.pool_clear_role_backend(&app.agent_pool, role, persist = true)
+					refresh_sidebar_caches(app)
+					set_toast(app, fmt.tprintf("%s backend -> default (%s)", agent.role_to_string(role), agent.pool_role_summary_label(&app.agent_pool)))
+				}
+				return
+			}
+			if backend, ok := agent.parse_backend(backend_tok); ok {
+				if is_all {
+					agent.pool_set_backend(&app.agent_pool, backend, model_override, persist = true)
+				} else {
+					agent.pool_set_role_backend(&app.agent_pool, role, backend, model_override, persist = true)
+				}
+				refresh_sidebar_caches(app)
+				set_toast(app, fmt.tprintf("agent backend -> %s", agent.pool_role_summary_label(&app.agent_pool)))
+			} else {
+				set_toast(app, usage_msg)
+			}
+			return
+		}
+		if backend, ok := agent.parse_backend(first_tok); ok {
+			agent.pool_set_backend(&app.agent_pool, backend, rest, persist = true)
 			refresh_sidebar_caches(app)
-			set_toast(app, fmt.tprintf("agent backend -> %s", agent.pool_backend_label(&app.agent_pool)))
+			set_toast(app, fmt.tprintf("agent backend -> %s", agent.pool_role_summary_label(&app.agent_pool)))
 		} else {
-			set_toast(app, "usage: :backend <agy|claude|codex> [model]")
+			set_toast(app, usage_msg)
 		}
 		return
 	}
@@ -481,7 +521,7 @@ execute_command :: proc(app: ^App_State, host: ^shared.Host_API, raw_cmd: string
 		if n, parsed := strconv.parse_int(n_str); parsed {
 			agent.pool_scale(&app.agent_pool, n, persist = true)
 			refresh_sidebar_caches(app)
-			set_toast(app, fmt.tprintf("scaled spec agents -> %d (%s)", agent.pool_count(&app.agent_pool), agent.pool_backend_label(&app.agent_pool)))
+			set_toast(app, fmt.tprintf("scaled spec agents -> %d (%s)", agent.pool_count(&app.agent_pool), agent.pool_role_summary_label(&app.agent_pool)))
 		}
 		return
 	}
@@ -2137,7 +2177,7 @@ render_status_bar :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_A
 		}
 	} else if (spec_total > 0 || work_total > 0) && app.status_toast_len == 0 {
 		lx += 12.0
-		backend_lbl := agent.pool_backend_label(&app.agent_pool)
+		backend_lbl := agent.pool_role_summary_label(&app.agent_pool)
 		if work_total > 0 {
 			lx += ui.draw_text(r, lx, ty, fmt.tprintf("○ %d spec, %d work (%s)", spec_total, work_total, backend_lbl), ui.COL_FUJI_GRAY, .Small)
 		} else {
@@ -2546,7 +2586,7 @@ render_usage_float :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_
 
 	// Header
 	ui.draw_text(r, fx + 14, fy + 10, "AI Provider Usage (Esc / q / u to close)", ui.COL_SPRING_BLUE, .Small)
-	backend_lbl := fmt.tprintf("active: %s", agent.pool_backend_label(&app.agent_pool))
+	backend_lbl := fmt.tprintf("active: %s", agent.pool_role_summary_label(&app.agent_pool))
 	bw := ui.measure_text(r, backend_lbl, .Small)
 	ui.draw_text(r, fx + fw - bw - 14, fy + 10, backend_lbl, ui.COL_CARP_YELLOW, .Small)
 	ui.draw_rect(r, fx + 1, fy + 32, fw - 2, 1, ui.COL_SUMI4)
@@ -2640,5 +2680,5 @@ render_usage_float :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_
 	ui.draw_text(r, col_avg, y, format_duration_compact(tot_avg_ms), tot_avg_ms > 0 ? ui.COL_OLD_WHITE : ui.COL_FUJI_GRAY, .Small)
 
 	// Footer hint
-	ui.draw_text(r, fx + 14, fy + fh - 22, "Switch provider: :backend <agy|claude|codex> [model]   ·   Toggle: <Space>u or :usage", ui.COL_FUJI_GRAY, .Small)
+	ui.draw_text(r, fx + 14, fy + fh - 22, "Switch: :backend [spec|review|work|all] <agy|claude|codex|default> [model]  ·  Toggle: <Space>u", ui.COL_FUJI_GRAY, .Small)
 }

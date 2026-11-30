@@ -1049,3 +1049,100 @@ test_bullet_migration_and_markdown_export_indent :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(md, "## UI & Layout\n\n  Line one\n  Line two\n\n"), "heading block should be indented by two spaces without bullets")
 	testing.expect(t, !strings.contains(md, "- Line one"), "exported markdown must not have bullet markers")
 }
+
+@(test)
+test_proposal_author_model_persistence_and_migration :: proc(t: ^testing.T) {
+	tmp_dir := "/tmp/specify_vault_test"
+	_ = os.make_directory_all(tmp_dir)
+	db_path := fmt.tprintf("%s/author_model_%d.db", tmp_dir, now_ms())
+	defer {
+		_ = os.remove(db_path)
+		_ = os.remove(fmt.tprintf("%s-wal", db_path))
+		_ = os.remove(fmt.tprintf("%s-shm", db_path))
+	}
+
+	// Simulate a legacy database whose proposals table predates author_model
+	{
+		cpath := strings.clone_to_cstring(db_path, context.temp_allocator)
+		legacy_db: ^DB
+		rc := sqlite3_open_v2(cpath, &legacy_db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nil)
+		testing.expect(t, rc == SQLITE_OK && legacy_db != nil, "legacy sqlite open should succeed")
+		defer sqlite3_close(legacy_db)
+
+		ok := exec_sql(
+			legacy_db,
+			`CREATE TABLE proposals (
+				id         TEXT PRIMARY KEY,
+				kind       TEXT NOT NULL,
+				agent      TEXT NOT NULL,
+				block_id   TEXT NOT NULL,
+				payload    TEXT NOT NULL DEFAULT '',
+				status     TEXT NOT NULL DEFAULT 'pending',
+				created_at INTEGER NOT NULL
+			);
+			INSERT INTO proposals (id, kind, agent, block_id, payload, status, created_at)
+			VALUES ('01LEGACYPROP', 'propose_edit', 'Clara', '01LEGACYBLK', '{"summary":"old"}', 'draft', 1);`,
+		)
+		testing.expect(t, ok, "legacy proposals schema setup should succeed")
+	}
+
+	db, ok := open(db_path)
+	testing.expect(t, ok, "vault.open should migrate legacy proposals table")
+	defer close(db)
+
+	blk_id := capture_crumb(db, "Assign agents by role and prefer cross-family peer review", context.temp_allocator)
+	draft_id := create_proposal(
+		db,
+		"propose_action",
+		"Nadia",
+		blk_id,
+		`{"summary":"add role backends","detail":"details"}`,
+		initial_status = "draft",
+		allocator = context.temp_allocator,
+		author_model = "claude:sonnet",
+	)
+	testing.expect(t, len(draft_id) > 0, "create_proposal should return an id")
+
+	drafts := list_draft_proposals(db, "Marco", context.temp_allocator)
+	found_new := false
+	found_legacy := false
+	for d in drafts {
+		if d.id == draft_id {
+			found_new = true
+			testing.expect_value(t, d.author_model, "claude:sonnet")
+		} else if d.id == "01LEGACYPROP" {
+			found_legacy = true
+			testing.expect_value(t, d.author_model, "")
+		}
+	}
+	testing.expect(t, found_new, "list_draft_proposals should include new draft with author_model")
+	testing.expect(t, found_legacy, "list_draft_proposals should include migrated legacy draft with empty author_model")
+
+	pend_id := create_proposal(
+		db,
+		"propose_edit",
+		"Clara",
+		blk_id,
+		`{"summary":"tighten spec","proposed_body":"Roles support per-role backends."}`,
+		initial_status = "pending",
+		allocator = context.temp_allocator,
+		author_model = "agy:gemini-4-neon-medium",
+	)
+	testing.expect(t, len(pend_id) > 0, "pending proposal should be created")
+
+	stream, s_ok := load_page(db, "stream")
+	testing.expect(t, s_ok, "stream should load")
+	defer free_page_data(&stream)
+	found_pend := false
+	for it in stream.items {
+		if it.block_id == blk_id {
+			for p in it.proposals {
+				if p.id == pend_id {
+					found_pend = true
+					testing.expect_value(t, p.author_model, "agy:gemini-4-neon-medium")
+				}
+			}
+		}
+	}
+	testing.expect(t, found_pend, "load_page should populate author_model on pending proposals")
+}

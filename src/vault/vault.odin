@@ -12,12 +12,13 @@ import "core:strings"
 import "core:time"
 
 Proposal_Record :: struct {
-	id:       string,
-	kind:     string, // ask_questions | propose_edit | propose_split | propose_merge | propose_action | propose_delete
-	agent:    string,
-	block_id: string,
-	payload:  string, // JSON string
-	status:   string, // draft | pending | accepted | rejected | commented | rejected_by_peer | superseded
+	id:           string,
+	kind:         string, // ask_questions | propose_edit | propose_split | propose_merge | propose_action | propose_delete
+	agent:        string,
+	author_model: string, // effective backend/model of the author agent (for cross-family peer review)
+	block_id:     string,
+	payload:      string, // JSON string
+	status:       string, // draft | pending | accepted | rejected | commented | rejected_by_peer | superseded
 }
 
 Human_Action :: struct {
@@ -217,13 +218,14 @@ CREATE TABLE IF NOT EXISTS page_items (
 );
 
 CREATE TABLE IF NOT EXISTS proposals (
-	id         TEXT PRIMARY KEY,
-	kind       TEXT NOT NULL,
-	agent      TEXT NOT NULL,
-	block_id   TEXT NOT NULL,
-	payload    TEXT NOT NULL DEFAULT '',
-	status     TEXT NOT NULL DEFAULT 'pending',
-	created_at INTEGER NOT NULL
+	id           TEXT PRIMARY KEY,
+	kind         TEXT NOT NULL,
+	agent        TEXT NOT NULL,
+	author_model TEXT NOT NULL DEFAULT '',
+	block_id     TEXT NOT NULL,
+	payload      TEXT NOT NULL DEFAULT '',
+	status       TEXT NOT NULL DEFAULT 'pending',
+	created_at   INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS assets (
@@ -448,6 +450,9 @@ migrate_schema :: proc(db: ^DB) {
 	}
 	if !has_column(db, "agents", "assigned_blocks") {
 		_ = exec_sql(db, "ALTER TABLE agents ADD COLUMN assigned_blocks TEXT NOT NULL DEFAULT '';")
+	}
+	if !has_column(db, "proposals", "author_model") {
+		_ = exec_sql(db, "ALTER TABLE proposals ADD COLUMN author_model TEXT NOT NULL DEFAULT '';")
 	}
 	_ = exec_sql(db, "UPDATE page_items SET style = 'prose' WHERE style = 'bullet';")
 }
@@ -1180,7 +1185,7 @@ list_draft_proposals :: proc(db: ^DB, exclude_agent: string, allocator := contex
 	stmt: ^Stmt
 	if sqlite3_prepare_v2(
 		db,
-		"SELECT id, kind, agent, block_id, payload, status FROM proposals WHERE status = 'draft' AND agent != ?1 ORDER BY created_at ASC LIMIT 8;",
+		"SELECT id, kind, agent, author_model, block_id, payload, status FROM proposals WHERE status = 'draft' AND agent != ?1 ORDER BY created_at ASC LIMIT 8;",
 		-1,
 		&stmt,
 		nil,
@@ -1189,12 +1194,13 @@ list_draft_proposals :: proc(db: ^DB, exclude_agent: string, allocator := contex
 		bind_str(stmt, 1, exclude_agent)
 		for sqlite3_step(stmt) == SQLITE_ROW {
 			append(&out, Proposal_Record{
-				id       = col_str(stmt, 0, allocator),
-				kind     = col_str(stmt, 1, allocator),
-				agent    = col_str(stmt, 2, allocator),
-				block_id = col_str(stmt, 3, allocator),
-				payload  = col_str(stmt, 4, allocator),
-				status   = col_str(stmt, 5, allocator),
+				id           = col_str(stmt, 0, allocator),
+				kind         = col_str(stmt, 1, allocator),
+				agent        = col_str(stmt, 2, allocator),
+				author_model = col_str(stmt, 3, allocator),
+				block_id     = col_str(stmt, 4, allocator),
+				payload      = col_str(stmt, 5, allocator),
+				status       = col_str(stmt, 6, allocator),
 			})
 		}
 	}
@@ -1750,6 +1756,7 @@ create_proposal :: proc(
 	payload_json: string,
 	initial_status := "pending",
 	allocator := context.allocator,
+	author_model := "",
 ) -> string {
 	if len(block_id) == 0 || len(kind) == 0 do return ""
 
@@ -1771,7 +1778,7 @@ create_proposal :: proc(
 	id := generate_ulid(allocator)
 	if sqlite3_prepare_v2(
 		db,
-		"INSERT INTO proposals (id, kind, agent, block_id, payload, status, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);",
+		"INSERT INTO proposals (id, kind, agent, author_model, block_id, payload, status, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8);",
 		-1,
 		&stmt,
 		nil,
@@ -1779,10 +1786,11 @@ create_proposal :: proc(
 		bind_str(stmt, 1, id)
 		bind_str(stmt, 2, kind)
 		bind_str(stmt, 3, agent)
-		bind_str(stmt, 4, block_id)
-		bind_str(stmt, 5, payload_json)
-		bind_str(stmt, 6, initial_status)
-		sqlite3_bind_int64(stmt, 7, now_ms())
+		bind_str(stmt, 4, author_model)
+		bind_str(stmt, 5, block_id)
+		bind_str(stmt, 6, payload_json)
+		bind_str(stmt, 7, initial_status)
+		sqlite3_bind_int64(stmt, 8, now_ms())
 		_ = sqlite3_step(stmt)
 		sqlite3_finalize(stmt)
 	}
@@ -2312,7 +2320,7 @@ load_proposals_for_block :: proc(db: ^DB, block_id: string, out: ^[dynamic]Propo
 	stmt: ^Stmt
 	if sqlite3_prepare_v2(
 		db,
-		"SELECT id, kind, agent, block_id, payload, status FROM proposals WHERE block_id = ?1 AND status = 'pending' ORDER BY created_at;",
+		"SELECT id, kind, agent, author_model, block_id, payload, status FROM proposals WHERE block_id = ?1 AND status = 'pending' ORDER BY created_at;",
 		-1,
 		&stmt,
 		nil,
@@ -2323,12 +2331,13 @@ load_proposals_for_block :: proc(db: ^DB, block_id: string, out: ^[dynamic]Propo
 	bind_str(stmt, 1, block_id)
 	for sqlite3_step(stmt) == SQLITE_ROW {
 		append(out, Proposal_Record{
-			id       = col_str(stmt, 0, allocator),
-			kind     = col_str(stmt, 1, allocator),
-			agent    = col_str(stmt, 2, allocator),
-			block_id = col_str(stmt, 3, allocator),
-			payload  = col_str(stmt, 4, allocator),
-			status   = col_str(stmt, 5, allocator),
+			id           = col_str(stmt, 0, allocator),
+			kind         = col_str(stmt, 1, allocator),
+			agent        = col_str(stmt, 2, allocator),
+			author_model = col_str(stmt, 3, allocator),
+			block_id     = col_str(stmt, 4, allocator),
+			payload      = col_str(stmt, 5, allocator),
+			status       = col_str(stmt, 6, allocator),
 		})
 	}
 }
@@ -2358,6 +2367,7 @@ free_page_data :: proc(page: ^Page_Data) {
 			delete(p.id)
 			delete(p.kind)
 			delete(p.agent)
+			delete(p.author_model)
 			delete(p.block_id)
 			delete(p.payload)
 			delete(p.status)
@@ -2709,7 +2719,7 @@ resolve_proposal :: proc(db: ^DB, proposal_id: string, accept: bool) -> (applied
 	found := false
 	if sqlite3_prepare_v2(
 		db,
-		"SELECT id, kind, agent, block_id, payload, status FROM proposals WHERE id = ?1;",
+		"SELECT id, kind, agent, author_model, block_id, payload, status FROM proposals WHERE id = ?1;",
 		-1,
 		&stmt,
 		nil,
@@ -2717,12 +2727,13 @@ resolve_proposal :: proc(db: ^DB, proposal_id: string, accept: bool) -> (applied
 		bind_str(stmt, 1, proposal_id)
 		if sqlite3_step(stmt) == SQLITE_ROW {
 			prop = Proposal_Record{
-				id       = col_str(stmt, 0, context.temp_allocator),
-				kind     = col_str(stmt, 1, context.temp_allocator),
-				agent    = col_str(stmt, 2, context.temp_allocator),
-				block_id = col_str(stmt, 3, context.temp_allocator),
-				payload  = col_str(stmt, 4, context.temp_allocator),
-				status   = col_str(stmt, 5, context.temp_allocator),
+				id           = col_str(stmt, 0, context.temp_allocator),
+				kind         = col_str(stmt, 1, context.temp_allocator),
+				agent        = col_str(stmt, 2, context.temp_allocator),
+				author_model = col_str(stmt, 3, context.temp_allocator),
+				block_id     = col_str(stmt, 4, context.temp_allocator),
+				payload      = col_str(stmt, 5, context.temp_allocator),
+				status       = col_str(stmt, 6, context.temp_allocator),
 			}
 			found = true
 		}
