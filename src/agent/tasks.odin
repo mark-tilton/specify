@@ -514,18 +514,11 @@ draw_vis :: proc(slot: ^Agent_Slot, db: ^vault.DB, pg: vault.Page_File, sec_key,
 
 // --- work ---
 
-run_next_job :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
-	job, ok := vault.claim_job(db, slot.name, context.temp_allocator)
-	if !ok do return false
-	run_job(slot, db, job)
-	return true
-}
-
 @(private)
-run_job :: proc(slot: ^Agent_Slot, db: ^vault.DB, job: vault.Job) {
+run_job :: proc(slot: ^Work_Slot, db: ^vault.DB, job: vault.Job) {
 	p := slot.pool
 	title := vault.page_title(vault.read_page(p.root, job.page, context.temp_allocator) or_else "", job.page)
-	set_busy(slot, db, .Work, "implementing", fmt.tprintf("implementing %s", title), job.page, job.section)
+	set_agent_busy(p, db, slot.name, .Work, "implementing", fmt.tprintf("implementing %s", title), job.page, job.section)
 	commit_pages(p, fmt.tprintf("%s: %s", title, job.section))
 
 	is_specify := job.target_repo == p.repo_root
@@ -617,7 +610,7 @@ run_job :: proc(slot: ^Agent_Slot, db: ^vault.DB, job: vault.Job) {
 			vault.add_comment(db, job.page, job.section, json_str(d, "quote"), "decision", body, author = slot.name, job_id = job.id)
 		}
 	}
-	reopen_if_changed(slot, db, job)
+	reopen_if_changed(p, db, job)
 }
 
 @(private)
@@ -630,8 +623,8 @@ fail_job :: proc(db: ^vault.DB, job: vault.Job, agent: string, why: string) {
 
 // If the human edited the section while the job ran, review it again.
 @(private)
-reopen_if_changed :: proc(slot: ^Agent_Slot, db: ^vault.DB, job: vault.Job) {
-	text, ok := vault.read_page(slot.pool.root, job.page, context.temp_allocator)
+reopen_if_changed :: proc(p: ^Pool, db: ^vault.DB, job: vault.Job) {
+	text, ok := vault.read_page(p.root, job.page, context.temp_allocator)
 	if !ok do return
 	secs := vault.parse_sections(text, context.temp_allocator)
 	i := vault.find_section(secs[:], job.section)

@@ -13,17 +13,20 @@ import sdl "vendor:sdl3"
 
 import vault "specify:vault"
 
-// A pool of named agents. Each agent loops over the work the vault needs, in priority order:
-// answer comment replies, triage raw reports, review settled sections, draw vis diagrams, and
-// (when not the pool's first agent) implement queued work jobs.
+// A pool of named spec agents. Each spec agent loops over the spec work the vault needs,
+// in priority order: answer comment replies, triage raw reports, answer ask blocks, review
+// settled sections, and draw vis diagrams. Queued work jobs are dispatched to separate
+// work-agent threads spawned by spec agents, so spec agents are never blocked by pending work.
 
-MAX_AGENTS  :: 8
-AGENT_MODEL :: "gemini-4-neon-medium"
+MAX_AGENTS      :: 8
+MAX_WORK_AGENTS :: 4
+AGENT_MODEL     :: "gemini-4-neon-medium"
 
 // A section is reviewed once its page has been untouched this long.
 SETTLE_MS :: 15_000
 
 HUMAN_NAMES := [MAX_AGENTS]string{"Clara", "Marco", "Nadia", "Theo", "Sora", "Julian", "Elena", "Devon"}
+WORK_NAMES  := [MAX_WORK_AGENTS]string{"Iris", "Owen", "Maya", "Leo"}
 
 Agent_Backend :: enum {
 	Agy,
@@ -50,6 +53,24 @@ Agent_Slot :: struct {
 	th:        ^thread.Thread,
 }
 
+Work_State :: enum {
+	Free,
+	Reserved,
+	Running,
+	Reaping,
+}
+
+Work_Slot :: struct {
+	pool:      ^Pool,
+	idx:       int,
+	name:      string,
+	state:     Work_State,
+	stop_flag: bool,
+	done:      bool,
+	th:        ^thread.Thread,
+	job:       vault.Job,
+}
+
 Pool :: struct {
 	root:          string, // specify home: pages/ + state.db
 	db_path:       string,
@@ -59,6 +80,7 @@ Pool :: struct {
 	mu:            sync.Mutex,
 	backends:      [Agent_Role]Role_Backend,
 	slots:         [MAX_AGENTS]Agent_Slot,
+	work_slots:    [MAX_WORK_AGENTS]Work_Slot,
 	count:         int,
 	tmp_seq:       int,
 
@@ -220,6 +242,11 @@ pool_scale :: proc(p: ^Pool, new_count: int, persist := true) {
 		thread.join(to_join[j])
 		thread.destroy(to_join[j])
 	}
+	if n == 0 {
+		stop_work_agents(p)
+	} else {
+		reap_finished_workers(p)
+	}
 	if persist {
 		if db, ok := vault.open(p.db_path); ok {
 			vault.kv_set(db, "agents", fmt.tprintf("%d", n))
@@ -282,12 +309,12 @@ agent_main :: proc(slot: ^Agent_Slot) {
 
 	for !sync.atomic_load(&slot.stop_flag) {
 		free_all(context.temp_allocator)
+		for !sync.atomic_load(&slot.stop_flag) && spawn_next_job(p, db) {}
 		did := reply_to_comment(slot, db) ||
 			triage_report(slot, db) ||
 			answer_next_ask(slot, db) ||
 			review_next_section(slot, db) ||
-			draw_next_vis(slot, db) ||
-			((slot.idx > 0 || pool_count(p) == 1) && run_next_job(slot, db))
+			draw_next_vis(slot, db)
 		if did {
 			set_idle(slot, db)
 			push_ui_wakeup()
@@ -300,14 +327,177 @@ agent_main :: proc(slot: ^Agent_Slot) {
 }
 
 @(private)
+free_job :: proc(job: vault.Job) {
+	delete(job.page)
+	delete(job.section)
+	delete(job.section_text)
+	delete(job.base_text)
+	delete(job.summary)
+	delete(job.target_repo)
+	delete(job.status)
+	delete(job.agent)
+	delete(job.result)
+}
+
+@(private)
+reap_finished_workers :: proc(p: ^Pool) {
+	Reap_Item :: struct {
+		idx: int,
+		th:  ^thread.Thread,
+	}
+	to_reap: [MAX_WORK_AGENTS]Reap_Item
+	reap_n := 0
+
+	sync.mutex_lock(&p.mu)
+	for i in 0 ..< MAX_WORK_AGENTS {
+		if p.work_slots[i].state == .Running && p.work_slots[i].th != nil && sync.atomic_load(&p.work_slots[i].done) {
+			p.work_slots[i].state = .Reaping
+			to_reap[reap_n] = {idx = i, th = p.work_slots[i].th}
+			reap_n += 1
+		}
+	}
+	sync.mutex_unlock(&p.mu)
+
+	if reap_n == 0 do return
+	for j in 0 ..< reap_n {
+		thread.join(to_reap[j].th)
+		thread.destroy(to_reap[j].th)
+	}
+	sync.mutex_lock(&p.mu)
+	for j in 0 ..< reap_n {
+		p.work_slots[to_reap[j].idx] = {}
+	}
+	sync.mutex_unlock(&p.mu)
+}
+
+@(private)
+stop_work_agents :: proc(p: ^Pool) {
+	Reap_Item :: struct {
+		idx: int,
+		th:  ^thread.Thread,
+	}
+	to_reap: [MAX_WORK_AGENTS]Reap_Item
+	reap_n := 0
+
+	sync.mutex_lock(&p.mu)
+	for i in 0 ..< MAX_WORK_AGENTS {
+		if p.work_slots[i].state == .Running && p.work_slots[i].th != nil {
+			sync.atomic_store(&p.work_slots[i].stop_flag, true)
+			p.work_slots[i].state = .Reaping
+			to_reap[reap_n] = {idx = i, th = p.work_slots[i].th}
+			reap_n += 1
+		}
+	}
+	sync.mutex_unlock(&p.mu)
+
+	if reap_n == 0 do return
+	for j in 0 ..< reap_n {
+		thread.join(to_reap[j].th)
+		thread.destroy(to_reap[j].th)
+	}
+	sync.mutex_lock(&p.mu)
+	for j in 0 ..< reap_n {
+		p.work_slots[to_reap[j].idx] = {}
+	}
+	sync.mutex_unlock(&p.mu)
+}
+
+// Claims the next queued job and spawns a dedicated work-agent thread for it without blocking the spec agent.
+@(private)
+spawn_next_job :: proc(p: ^Pool, db: ^vault.DB) -> bool {
+	reap_finished_workers(p)
+
+	idx := -1
+	name := ""
+	sync.mutex_lock(&p.mu)
+	if p.count > 0 {
+		for i in 0 ..< MAX_WORK_AGENTS {
+			if p.work_slots[i].state == .Free {
+				p.work_slots[i].state = .Reserved
+				idx = i
+				name = WORK_NAMES[i]
+				break
+			}
+		}
+	}
+	sync.mutex_unlock(&p.mu)
+	if idx < 0 do return false
+
+	job, ok := vault.claim_job(db, name, context.allocator)
+	if !ok {
+		sync.mutex_lock(&p.mu)
+		p.work_slots[idx] = {}
+		sync.mutex_unlock(&p.mu)
+		return false
+	}
+
+	sync.mutex_lock(&p.mu)
+	if p.count == 0 {
+		p.work_slots[idx] = {}
+		sync.mutex_unlock(&p.mu)
+		vault.finish_job(db, job.id, "queued", "")
+		free_job(job)
+		return false
+	}
+	p.work_slots[idx] = Work_Slot{
+		pool  = p,
+		idx   = idx,
+		name  = name,
+		state = .Running,
+		job   = job,
+	}
+	p.work_slots[idx].th = thread.create_and_start_with_poly_data(&p.work_slots[idx], work_agent_main)
+	spawned := p.work_slots[idx].th != nil
+	if !spawned {
+		p.work_slots[idx] = {}
+	}
+	sync.mutex_unlock(&p.mu)
+
+	if !spawned {
+		vault.finish_job(db, job.id, "queued", "")
+		free_job(job)
+		return false
+	}
+	return true
+}
+
+@(private)
+work_agent_main :: proc(slot: ^Work_Slot) {
+	context = runtime.default_context()
+	p := slot.pool
+	job := slot.job
+	defer {
+		free_job(job)
+		free_all(context.temp_allocator)
+		sync.atomic_store(&slot.done, true)
+	}
+	db, ok := vault.open(p.db_path)
+	if !ok {
+		log_agent_error(slot.name, "failed to open state.db")
+		return
+	}
+	defer {
+		vault.unregister_agent(db, slot.name)
+		vault.close(db)
+		push_ui_wakeup()
+	}
+	run_job(slot, db, job)
+}
+
+@(private)
 set_idle :: proc(slot: ^Agent_Slot, db: ^vault.DB) {
 	vault.register_agent(db, slot.name, "review", backend_label(pool_get_backend(slot.pool, .Review)), "idle", "")
 }
 
 @(private)
-set_busy :: proc(slot: ^Agent_Slot, db: ^vault.DB, role: Agent_Role, state, status: string, page := "", section := "") {
-	vault.register_agent(db, slot.name, role_to_string(role), backend_label(pool_get_backend(slot.pool, role)), state, status, page, section)
+set_agent_busy :: proc(p: ^Pool, db: ^vault.DB, name: string, role: Agent_Role, state, status: string, page := "", section := "") {
+	vault.register_agent(db, name, role_to_string(role), backend_label(pool_get_backend(p, role)), state, status, page, section)
 	push_ui_wakeup()
+}
+
+@(private)
+set_busy :: proc(slot: ^Agent_Slot, db: ^vault.DB, role: Agent_Role, state, status: string, page := "", section := "") {
+	set_agent_busy(slot.pool, db, slot.name, role, state, status, page, section)
 }
 
 // --- pages repo ---
