@@ -20,6 +20,34 @@ DEFAULT_AGENTS :: 3
 AGENT_MODEL    :: "gemini-4-neon-medium"
 REVIEW_MODEL   :: "gemini-4-neon-low"
 
+Agent_Backend :: enum {
+	Agy,
+	Claude,
+	Codex,
+}
+
+backend_to_string :: proc(b: Agent_Backend) -> string {
+	switch b {
+	case .Agy:    return "agy"
+	case .Claude: return "claude"
+	case .Codex:  return "codex"
+	}
+	return "agy"
+}
+
+parse_backend :: proc(s: string) -> (Agent_Backend, bool) {
+	trimmed := strings.to_lower(strings.trim_space(s), context.temp_allocator)
+	switch trimmed {
+	case "agy":
+		return .Agy, true
+	case "claude", "claude-code":
+		return .Claude, true
+	case "codex":
+		return .Codex, true
+	}
+	return .Agy, false
+}
+
 HUMAN_NAMES := [MAX_AGENTS]string{
 	"Clara",
 	"Marco",
@@ -34,12 +62,14 @@ HUMAN_NAMES := [MAX_AGENTS]string{
 // Strict JSON schema enforced on read-only Spec↔Code audit turns.
 AUDIT_SCHEMA :: `{
   "type": "object",
+  "additionalProperties": false,
   "properties": {
     "classification": { "type": "string", "enum": ["question", "request", "statement"] },
     "tags": {
       "type": "array",
       "items": {
         "type": "object",
+        "additionalProperties": false,
         "properties": {
           "block_id": { "type": "string" },
           "tag": { "type": "string" }
@@ -51,6 +81,7 @@ AUDIT_SCHEMA :: `{
       "type": "array",
       "items": {
         "type": "object",
+        "additionalProperties": false,
         "properties": {
           "src_id": { "type": "string" },
           "dst_id": { "type": "string" },
@@ -63,6 +94,7 @@ AUDIT_SCHEMA :: `{
       "type": "array",
       "items": {
         "type": "object",
+        "additionalProperties": false,
         "properties": {
           "page_slug": { "type": "string" },
           "page_title": { "type": "string" },
@@ -77,6 +109,7 @@ AUDIT_SCHEMA :: `{
       "type": "array",
       "items": {
         "type": "object",
+        "additionalProperties": false,
         "properties": {
           "page_slug": { "type": "string" },
           "block_id": { "type": "string" }
@@ -88,6 +121,7 @@ AUDIT_SCHEMA :: `{
       "type": "array",
       "items": {
         "type": "object",
+        "additionalProperties": false,
         "properties": {
           "kind": { "type": "string", "enum": ["ask_questions", "propose_edit", "propose_split", "propose_merge", "propose_action", "propose_delete"] },
           "block_id": { "type": "string" },
@@ -107,6 +141,7 @@ AUDIT_SCHEMA :: `{
       "type": "array",
       "items": {
         "type": "object",
+        "additionalProperties": false,
         "properties": {
           "to": { "type": "string" },
           "block_id": { "type": "string" },
@@ -122,6 +157,7 @@ AUDIT_SCHEMA :: `{
 // Strict JSON schema for peer agent sign-off review (per spec 01M8PG7W).
 REVIEW_SCHEMA :: `{
   "type": "object",
+  "additionalProperties": false,
   "properties": {
     "approved": { "type": "boolean" },
     "reason": { "type": "string" }
@@ -132,6 +168,7 @@ REVIEW_SCHEMA :: `{
 // Strict JSON schema for post-fix block resolution after an approved action succeeds.
 RESOLVE_SCHEMA :: `{
   "type": "object",
+  "additionalProperties": false,
   "properties": {
     "decision": { "type": "string", "enum": ["delete", "rewrite", "keep"] },
     "new_body": { "type": "string" },
@@ -176,6 +213,8 @@ Pool :: struct {
 	resolve_schema_path: string,
 
 	mu:                sync.Mutex,
+	backend:           Agent_Backend,
+	model_override:    string,
 	target_count:      int,
 	slots:             [MAX_AGENTS]Agent_Slot,
 
@@ -187,6 +226,9 @@ Pool :: struct {
 
 	// Serializes landing worktree changes back into repo_root and hot-reloading
 	land_mu:           sync.Mutex,
+
+	// Unique sequence for temporary output files (e.g. Codex -o)
+	tmp_seq:           u64,
 
 	// Manual trigger from UI (<Space>a / :agent)
 	trigger_flag:      bool,
@@ -229,6 +271,111 @@ load_saved_agent_count :: proc(vault_path: string) -> int {
 	return DEFAULT_AGENTS
 }
 
+@(private)
+load_saved_backend :: proc(vault_path: string, allocator := context.temp_allocator) -> (backend: Agent_Backend, model_override: string) {
+	backend = .Agy
+	model_override = ""
+
+	if db, ok := vault.open(vault_path); ok {
+		defer vault.close(db)
+		if b_str, found := vault.get_agent_state(db, "agent_backend", context.temp_allocator); found {
+			if parsed, valid := parse_backend(b_str); valid {
+				backend = parsed
+			}
+		}
+		if m_str, found := vault.get_agent_state(db, "agent_model", context.temp_allocator); found {
+			trimmed := strings.trim_space(m_str)
+			if len(trimmed) > 0 {
+				model_override = strings.clone(trimmed, allocator)
+			}
+		}
+	}
+
+	if env_b := strings.trim_space(os.get_env("SPECIFY_AGENT_BACKEND", context.temp_allocator)); len(env_b) > 0 {
+		if parsed, valid := parse_backend(env_b); valid {
+			backend = parsed
+		}
+	}
+	if env_m := strings.trim_space(os.get_env("SPECIFY_AGENT_MODEL", context.temp_allocator)); len(env_m) > 0 {
+		model_override = strings.clone(env_m, allocator)
+	}
+	return backend, model_override
+}
+
+pool_set_backend :: proc(p: ^Pool, backend: Agent_Backend, model_override := "", persist := true) {
+	trimmed := strings.trim_space(model_override)
+
+	sync.mutex_lock(&p.mu)
+	p.backend = backend
+	delete(p.model_override)
+	p.model_override = len(trimmed) > 0 ? strings.clone(trimmed) : ""
+	vault_path := p.vault_path
+	sync.mutex_unlock(&p.mu)
+
+	if persist && len(vault_path) > 0 {
+		if db, ok := vault.open(vault_path); ok {
+			vault.set_agent_state(db, "agent_backend", backend_to_string(backend))
+			vault.set_agent_state(db, "agent_model", trimmed)
+			vault.close(db)
+		}
+	}
+	push_ui_wakeup()
+}
+
+@(private)
+pool_get_backend :: proc(p: ^Pool, allocator := context.temp_allocator) -> (backend: Agent_Backend, model_override: string) {
+	sync.mutex_lock(&p.mu)
+	backend = p.backend
+	model_override = len(p.model_override) > 0 ? strings.clone(p.model_override, allocator) : ""
+	sync.mutex_unlock(&p.mu)
+	return
+}
+
+@(private)
+pool_registered_model :: proc(p: ^Pool, allocator := context.temp_allocator) -> string {
+	backend, model_override := pool_get_backend(p, context.temp_allocator)
+	switch backend {
+	case .Agy:
+		if len(model_override) > 0 {
+			return fmt.aprintf("agy:%s", model_override, allocator = allocator)
+		}
+		return strings.clone(AGENT_MODEL, allocator)
+	case .Claude:
+		if len(model_override) > 0 {
+			return fmt.aprintf("claude:%s", model_override, allocator = allocator)
+		}
+		return strings.clone("claude", allocator)
+	case .Codex:
+		if len(model_override) > 0 {
+			return fmt.aprintf("codex:%s", model_override, allocator = allocator)
+		}
+		return strings.clone("codex", allocator)
+	}
+	return strings.clone(AGENT_MODEL, allocator)
+}
+
+pool_backend_label :: proc(p: ^Pool, allocator := context.temp_allocator) -> string {
+	backend, model_override := pool_get_backend(p, context.temp_allocator)
+	switch backend {
+	case .Agy:
+		if len(model_override) > 0 {
+			return fmt.aprintf("agy:%s", model_override, allocator = allocator)
+		}
+		return strings.clone("neon-m", allocator)
+	case .Claude:
+		if len(model_override) > 0 {
+			return fmt.aprintf("claude:%s", model_override, allocator = allocator)
+		}
+		return strings.clone("claude", allocator)
+	case .Codex:
+		if len(model_override) > 0 {
+			return fmt.aprintf("codex:%s", model_override, allocator = allocator)
+		}
+		return strings.clone("codex", allocator)
+	}
+	return strings.clone("neon-m", allocator)
+}
+
 pool_start :: proc(p: ^Pool, vault_path: string, shader_dir: string) {
 	p^ = {}
 	if os.get_env("SPECIFY_NO_AGENT", context.temp_allocator) == "1" {
@@ -242,6 +389,10 @@ pool_start :: proc(p: ^Pool, vault_path: string, shader_dir: string) {
 	_ = os.write_entire_file(p.audit_schema_path, AUDIT_SCHEMA)
 	_ = os.write_entire_file(p.review_schema_path, REVIEW_SCHEMA)
 	_ = os.write_entire_file(p.resolve_schema_path, RESOLVE_SCHEMA)
+
+	// Load saved backend/model (honoring SPECIFY_AGENT_BACKEND / SPECIFY_AGENT_MODEL overrides)
+	saved_backend, saved_model := load_saved_backend(vault_path, context.temp_allocator)
+	pool_set_backend(p, saved_backend, saved_model, persist = false)
 
 	// Clear stale registrations/locks from previous run/reload before spawning fresh pool
 	if db, ok := vault.open(vault_path); ok {
@@ -536,6 +687,7 @@ pool_stop :: proc(p: ^Pool) {
 	delete(p.audit_schema_path)
 	delete(p.review_schema_path)
 	delete(p.resolve_schema_path)
+	delete(p.model_override)
 	p^ = {}
 }
 
@@ -640,6 +792,122 @@ run_cmd_cancelable :: proc(repo_root: string, stop_flag: ^bool, cmd: []string, a
 			return "", "", -1, false, false
 		}
 	}
+}
+
+@(private)
+run_agent_structured :: proc(pool: ^Pool, stop_flag: ^bool, schema_path: string, schema_json: string, prompt: string, is_review: bool, allocator := context.temp_allocator) -> (stdout_str: string, stderr_str: string, exit_code: int, cancelled: bool, ok: bool) {
+	backend, model_override := pool_get_backend(pool, context.temp_allocator)
+
+	switch backend {
+	case .Agy:
+		model := len(model_override) > 0 ? model_override : (is_review ? REVIEW_MODEL : AGENT_MODEL)
+		return run_cmd_cancelable(
+			pool.repo_root,
+			stop_flag,
+			[]string{
+				"agy",
+				"--model", model,
+				"--disable-slash-commands",
+				"--output-format", "json",
+				"--json-schema", schema_path,
+				fmt.tprintf("--print=%s", prompt),
+			},
+			allocator,
+		)
+
+	case .Claude:
+		cmd := make([dynamic]string, 0, 12, context.temp_allocator)
+		append(&cmd,
+			"claude",
+			"-p", prompt,
+			"--output-format", "json",
+			"--json-schema", schema_json,
+			"--permission-mode", "plan",
+		)
+		if len(model_override) > 0 {
+			append(&cmd, "--model", model_override)
+		}
+		return run_cmd_cancelable(pool.repo_root, stop_flag, cmd[:], allocator)
+
+	case .Codex:
+		seq := sync.atomic_add(&pool.tmp_seq, 1)
+		tmp_out := fmt.tprintf("/tmp/specify_codex_out_%d_%d.json", time.now()._nsec, seq)
+		defer _ = os.remove(tmp_out)
+
+		cmd := make([dynamic]string, 0, 16, context.temp_allocator)
+		append(&cmd,
+			"codex", "exec",
+			"--ephemeral",
+			"--color", "never",
+			"-s", "read-only",
+			"--output-schema", schema_path,
+			"-o", tmp_out,
+		)
+		if len(model_override) > 0 {
+			append(&cmd, "-m", model_override)
+		}
+		append(&cmd, prompt)
+
+		out_s, err_s, code, was_cancelled, ran_ok := run_cmd_cancelable(pool.repo_root, stop_flag, cmd[:], allocator)
+		if was_cancelled || !ran_ok || code != 0 {
+			return out_s, err_s, code, was_cancelled, ran_ok
+		}
+		if data, rerr := os.read_entire_file(tmp_out, allocator); rerr == nil && len(strings.trim_space(string(data))) > 0 {
+			return string(data), err_s, code, false, true
+		}
+		return out_s, err_s, code, false, true
+	}
+	return "", "", -1, false, false
+}
+
+@(private)
+run_agent_work :: proc(pool: ^Pool, wt_path: string, stop_flag: ^bool, prompt: string, allocator := context.temp_allocator) -> (stdout_str: string, stderr_str: string, exit_code: int, cancelled: bool, ok: bool) {
+	backend, model_override := pool_get_backend(pool, context.temp_allocator)
+
+	switch backend {
+	case .Agy:
+		model := len(model_override) > 0 ? model_override : AGENT_MODEL
+		return run_cmd_cancelable(
+			wt_path,
+			stop_flag,
+			[]string{
+				"agy",
+				"--model", model,
+				"--dangerously-skip-permissions",
+				"--disable-slash-commands",
+				fmt.tprintf("--print=%s", prompt),
+			},
+			allocator,
+		)
+
+	case .Claude:
+		cmd := make([dynamic]string, 0, 10, context.temp_allocator)
+		append(&cmd,
+			"claude",
+			"-p", prompt,
+			"--dangerously-skip-permissions",
+		)
+		if len(model_override) > 0 {
+			append(&cmd, "--model", model_override)
+		}
+		return run_cmd_cancelable(wt_path, stop_flag, cmd[:], allocator)
+
+	case .Codex:
+		cmd := make([dynamic]string, 0, 14, context.temp_allocator)
+		append(&cmd,
+			"codex", "exec",
+			"--ephemeral",
+			"--color", "never",
+			"--dangerously-bypass-approvals-and-sandbox",
+			"-C", wt_path,
+		)
+		if len(model_override) > 0 {
+			append(&cmd, "-m", model_override)
+		}
+		append(&cmd, prompt)
+		return run_cmd_cancelable(wt_path, stop_flag, cmd[:], allocator)
+	}
+	return "", "", -1, false, false
 }
 
 @(private)
@@ -895,27 +1163,24 @@ apply_agent_response :: proc(db: ^vault.DB, agent_name: string, target_block_id:
 @(private)
 audit_block :: proc(slot: ^Agent_Slot, db: ^vault.DB, reason: string, blk: vault.Block_Record, extra_context := "") -> (completed: bool, keep_lock: bool) {
 	short_id := len(blk.id) > 8 ? blk.id[:8] : blk.id
-	vault.register_agent(db, slot.name, AGENT_MODEL, "auditing", fmt.tprintf("auditing %s", short_id), blk.id, role = "spec")
+	model_label := pool_registered_model(slot.pool, context.temp_allocator)
+	vault.register_agent(db, slot.name, model_label, "auditing", fmt.tprintf("auditing %s", short_id), blk.id, role = "spec")
 	push_ui_wakeup()
 
 	prompt := build_audit_prompt(db, slot.name, slot.pool.repo_root, reason, blk, extra_context, context.temp_allocator)
-	stdout_str, stderr_str, exit_code, cancelled, ran_ok := run_cmd_cancelable(
-		slot.pool.repo_root,
+	stdout_str, stderr_str, exit_code, cancelled, ran_ok := run_agent_structured(
+		slot.pool,
 		&slot.stop_flag,
-		[]string{
-			"agy",
-			"--model", AGENT_MODEL,
-			"--disable-slash-commands",
-			"--output-format", "json",
-			"--json-schema", slot.pool.audit_schema_path,
-			fmt.tprintf("--print=%s", prompt),
-		},
-		context.temp_allocator,
+		slot.pool.audit_schema_path,
+		AUDIT_SCHEMA,
+		prompt,
+		is_review = false,
+		allocator = context.temp_allocator,
 	)
 	if cancelled do return false, false
 	if !ran_ok || exit_code != 0 {
 		log_agent_error(slot.name, fmt.tprintf("audit failed (exit=%d): %s", exit_code, strings.trim_space(stderr_str)))
-		vault.register_agent(db, slot.name, AGENT_MODEL, "idle", "audit error (see log)", "", role = "spec")
+		vault.register_agent(db, slot.name, model_label, "idle", "audit error (see log)", "", role = "spec")
 		push_ui_wakeup()
 		return true, false
 	}
@@ -923,7 +1188,7 @@ audit_block :: proc(slot: ^Agent_Slot, db: ^vault.DB, reason: string, blk: vault
 	obj, parsed := extract_structured_object(stdout_str, context.temp_allocator)
 	if !parsed {
 		log_agent_error(slot.name, fmt.tprintf("audit JSON parse failed; stdout len=%d", len(stdout_str)))
-		vault.register_agent(db, slot.name, AGENT_MODEL, "idle", "parse error", "", role = "spec")
+		vault.register_agent(db, slot.name, model_label, "idle", "parse error", "", role = "spec")
 		push_ui_wakeup()
 		return true, false
 	}
@@ -931,7 +1196,7 @@ audit_block :: proc(slot: ^Agent_Slot, db: ^vault.DB, reason: string, blk: vault
 	// Only write results if human didn't edit the block out from under us while we were auditing
 	latest_blk, still_exists := vault.read_block(db, blk.id, context.temp_allocator)
 	if !still_exists || latest_blk.blake3 != blk.blake3 {
-		vault.register_agent(db, slot.name, AGENT_MODEL, "idle", "human override (skipped)", "", role = "spec")
+		vault.register_agent(db, slot.name, model_label, "idle", "human override (skipped)", "", role = "spec")
 		push_ui_wakeup()
 		return true, false
 	}
@@ -942,7 +1207,7 @@ audit_block :: proc(slot: ^Agent_Slot, db: ^vault.DB, reason: string, blk: vault
 	vault.set_agent_state(db, curation_key(blk.id), blk.blake3)
 
 	done_msg := fmt.tprintf("%s: %dt %dp %dprop", short_id, tags_n, place_n, props_n)
-	vault.register_agent(db, slot.name, AGENT_MODEL, "idle", done_msg, "", role = "spec")
+	vault.register_agent(db, slot.name, model_label, "idle", done_msg, "", role = "spec")
 	push_ui_wakeup()
 	return true, has_action_prop
 }
@@ -950,7 +1215,8 @@ audit_block :: proc(slot: ^Agent_Slot, db: ^vault.DB, reason: string, blk: vault
 @(private)
 review_draft_proposal :: proc(slot: ^Agent_Slot, db: ^vault.DB, prop: vault.Proposal_Record) {
 	short_id := len(prop.block_id) > 8 ? prop.block_id[:8] : prop.block_id
-	vault.register_agent(db, slot.name, AGENT_MODEL, "reviewing", fmt.tprintf("reviewing %s (%s)", prop.agent, short_id), prop.block_id, role = "spec")
+	model_label := pool_registered_model(slot.pool, context.temp_allocator)
+	vault.register_agent(db, slot.name, model_label, "reviewing", fmt.tprintf("reviewing %s (%s)", prop.agent, short_id), prop.block_id, role = "spec")
 	push_ui_wakeup()
 
 	blk, ok := vault.read_block(db, prop.block_id, context.temp_allocator)
@@ -974,24 +1240,20 @@ review_draft_proposal :: proc(slot: ^Agent_Slot, db: ^vault.DB, prop: vault.Prop
 	)
 	review_prompt := strings.to_string(sb)
 
-	stdout_str, stderr_str, exit_code, cancelled, ran_ok := run_cmd_cancelable(
-		slot.pool.repo_root,
+	stdout_str, stderr_str, exit_code, cancelled, ran_ok := run_agent_structured(
+		slot.pool,
 		&slot.stop_flag,
-		[]string{
-			"agy",
-			"--model", REVIEW_MODEL,
-			"--disable-slash-commands",
-			"--output-format", "json",
-			"--json-schema", slot.pool.review_schema_path,
-			fmt.tprintf("--print=%s", review_prompt),
-		},
-		context.temp_allocator,
+		slot.pool.review_schema_path,
+		REVIEW_SCHEMA,
+		review_prompt,
+		is_review = true,
+		allocator = context.temp_allocator,
 	)
 	if cancelled do return
 
 	if !ran_ok || exit_code != 0 {
 		log_agent_error(slot.name, fmt.tprintf("review failed (exit=%d): %s", exit_code, strings.trim_space(stderr_str)))
-		vault.register_agent(db, slot.name, AGENT_MODEL, "idle", "review error (see log)", "", role = "spec")
+		vault.register_agent(db, slot.name, model_label, "idle", "review error (see log)", "", role = "spec")
 		push_ui_wakeup()
 		return
 	}
@@ -999,7 +1261,7 @@ review_draft_proposal :: proc(slot: ^Agent_Slot, db: ^vault.DB, prop: vault.Prop
 	obj, parsed := extract_structured_object(stdout_str, context.temp_allocator)
 	if !parsed {
 		log_agent_error(slot.name, fmt.tprintf("review JSON parse failed; stdout len=%d", len(stdout_str)))
-		vault.register_agent(db, slot.name, AGENT_MODEL, "idle", "review parse error", "", role = "spec")
+		vault.register_agent(db, slot.name, model_label, "idle", "review parse error", "", role = "spec")
 		push_ui_wakeup()
 		return
 	}
@@ -1007,7 +1269,7 @@ review_draft_proposal :: proc(slot: ^Agent_Slot, db: ^vault.DB, prop: vault.Prop
 	b, is_b := obj["approved"].(json.Boolean)
 	if !is_b {
 		log_agent_error(slot.name, "review JSON missing boolean 'approved' field")
-		vault.register_agent(db, slot.name, AGENT_MODEL, "idle", "review parse error", "", role = "spec")
+		vault.register_agent(db, slot.name, model_label, "idle", "review parse error", "", role = "spec")
 		push_ui_wakeup()
 		return
 	}
@@ -1024,7 +1286,7 @@ review_draft_proposal :: proc(slot: ^Agent_Slot, db: ^vault.DB, prop: vault.Prop
 		msg_body := fmt.tprintf("Peer review %s (%s): %s", verdict, prop.kind, reason_str)
 		_ = vault.post_agent_message(db, slot.name, prop.agent, prop.block_id, topic, msg_body)
 	}
-	vault.register_agent(db, slot.name, AGENT_MODEL, "idle", approved ? fmt.tprintf("signed off %s", prop.agent) : fmt.tprintf("flagged %s", prop.agent), "", role = "spec")
+	vault.register_agent(db, slot.name, model_label, "idle", approved ? fmt.tprintf("signed off %s", prop.agent) : fmt.tprintf("flagged %s", prop.agent), "", role = "spec")
 	push_ui_wakeup()
 }
 
@@ -1120,7 +1382,8 @@ resolve_fixed_block :: proc(wa: ^Work_Agent, db: ^vault.DB, block_id: string, ex
 	}
 
 	short_id := len(block_id) > 8 ? block_id[:8] : block_id
-	vault.register_agent(db, wa.name, AGENT_MODEL, "implementing", fmt.tprintf("proposing update %s", short_id), block_id, role = "work", parent_agent = wa.parent_agent, assigned_blocks = wa.assigned_csv)
+	model_label := pool_registered_model(wa.pool, context.temp_allocator)
+	vault.register_agent(db, wa.name, model_label, "implementing", fmt.tprintf("proposing update %s", short_id), block_id, role = "work", parent_agent = wa.parent_agent, assigned_blocks = wa.assigned_csv)
 	push_ui_wakeup()
 
 	sb := strings.builder_make(context.temp_allocator)
@@ -1148,18 +1411,14 @@ resolve_fixed_block :: proc(wa: ^Work_Agent, db: ^vault.DB, block_id: string, ex
 
 	fmt.sbprintf(&sb, "## Assigned Spec Block (%s)\n%s\n\n## Implemented Proposal\n%s\n\nReturn ONLY the JSON object matching the schema.", block_id, blk.body, proposal_payload)
 
-	stdout_str, stderr_str, exit_code, cancelled, ran_ok := run_cmd_cancelable(
-		wa.pool.repo_root,
+	stdout_str, stderr_str, exit_code, cancelled, ran_ok := run_agent_structured(
+		wa.pool,
 		&wa.stop_flag,
-		[]string{
-			"agy",
-			"--model", REVIEW_MODEL,
-			"--disable-slash-commands",
-			"--output-format", "json",
-			"--json-schema", wa.pool.resolve_schema_path,
-			fmt.tprintf("--print=%s", strings.to_string(sb)),
-		},
-		context.temp_allocator,
+		wa.pool.resolve_schema_path,
+		RESOLVE_SCHEMA,
+		strings.to_string(sb),
+		is_review = true,
+		allocator = context.temp_allocator,
 	)
 	if cancelled do return false
 	if !ran_ok || exit_code != 0 {
@@ -1481,7 +1740,8 @@ execute_approved_action :: proc(wa: ^Work_Agent, db: ^vault.DB) -> (completed: b
 	act := wa.action
 	blk, _ := vault.read_block(db, act.block_id, context.temp_allocator)
 	short_id := len(act.block_id) > 8 ? act.block_id[:8] : act.block_id
-	vault.register_agent(db, wa.name, AGENT_MODEL, "implementing", fmt.tprintf("implementing %s", short_id), act.block_id, role = "work", parent_agent = wa.parent_agent, assigned_blocks = wa.assigned_csv)
+	model_label := pool_registered_model(wa.pool, context.temp_allocator)
+	vault.register_agent(db, wa.name, model_label, "implementing", fmt.tprintf("implementing %s", short_id), act.block_id, role = "work", parent_agent = wa.parent_agent, assigned_blocks = wa.assigned_csv)
 	push_ui_wakeup()
 
 	wt_path, branch_name, wt_err, wt_cancelled, wt_ok := create_work_worktree(
@@ -1531,21 +1791,16 @@ execute_approved_action :: proc(wa: ^Work_Agent, db: ^vault.DB) -> (completed: b
 	)
 	exec_prompt := strings.to_string(sb)
 
-	_, stderr_str, exit_code, cancelled, ran_ok := run_cmd_cancelable(
+	_, stderr_str, exit_code, cancelled, ran_ok := run_agent_work(
+		wa.pool,
 		wt_path,
 		&wa.stop_flag,
-		[]string{
-			"agy",
-			"--model", AGENT_MODEL,
-			"--dangerously-skip-permissions",
-			"--disable-slash-commands",
-			fmt.tprintf("--print=%s", exec_prompt),
-		},
+		exec_prompt,
 		context.temp_allocator,
 	)
 	if cancelled do return false
 	if ran_ok && exit_code == 0 {
-		vault.register_agent(db, wa.name, AGENT_MODEL, "implementing", fmt.tprintf("landing %s", short_id), act.block_id, role = "work", parent_agent = wa.parent_agent, assigned_blocks = wa.assigned_csv)
+		vault.register_agent(db, wa.name, model_label, "implementing", fmt.tprintf("landing %s", short_id), act.block_id, role = "work", parent_agent = wa.parent_agent, assigned_blocks = wa.assigned_csv)
 		push_ui_wakeup()
 
 		landed, keep_branch, land_cancelled := land_work_worktree(wa.pool, wa, wt_path, branch_name, short_id)
@@ -1596,7 +1851,7 @@ work_agent_thread_main :: proc(wa: ^Work_Agent) {
 
 	primary_bid := wa.job_kind == .Execute_Action ? wa.action.block_id : wa.pending_res.block_id
 	short_id := len(primary_bid) > 8 ? primary_bid[:8] : primary_bid
-	vault.register_agent(db, wa.name, AGENT_MODEL, "implementing", fmt.tprintf("queued %s", short_id), primary_bid, role = "work", parent_agent = wa.parent_agent, assigned_blocks = wa.assigned_csv)
+	vault.register_agent(db, wa.name, pool_registered_model(wa.pool, context.temp_allocator), "implementing", fmt.tprintf("queued %s", short_id), primary_bid, role = "work", parent_agent = wa.parent_agent, assigned_blocks = wa.assigned_csv)
 	push_ui_wakeup()
 
 	// Acquire scoped write-proposal locks on assigned blocks (taking over __fix_pending__ if present)
@@ -1658,7 +1913,9 @@ agent_thread_main :: proc(slot: ^Agent_Slot) {
 		push_ui_wakeup()
 	}
 
-	vault.register_agent(db, slot.name, AGENT_MODEL, "idle", "ready", "", role = "spec")
+	last_model := pool_registered_model(slot.pool)
+	defer delete(last_model)
+	vault.register_agent(db, slot.name, last_model, "idle", "ready", "", role = "spec")
 	push_ui_wakeup()
 
 	// Slight stagger per slot so agents don't stampede SQLite simultaneously on startup
@@ -1666,6 +1923,14 @@ agent_thread_main :: proc(slot: ^Agent_Slot) {
 
 	for !sync.atomic_load(&slot.stop_flag) {
 		free_all(context.temp_allocator)
+
+		// Refresh idle registration if the user switched backend/model at runtime
+		if cur_model := pool_registered_model(slot.pool, context.temp_allocator); cur_model != last_model {
+			delete(last_model)
+			last_model = strings.clone(cur_model)
+			vault.register_agent(db, slot.name, last_model, "idle", "ready", "", role = "spec")
+			push_ui_wakeup()
+		}
 
 		// 1. Coordinator spec agent (slot 0) reaps finished work agents, restores persisted work_jobs once per reload, and dispatches new work agents
 		if slot.slot_idx == 0 {
@@ -1751,7 +2016,7 @@ agent_thread_main :: proc(slot: ^Agent_Slot) {
 						spawn_work_agent_action(slot.pool, slot.name, act, job_id, assigned_csv)
 					}
 					short_id := len(act.block_id) > 8 ? act.block_id[:8] : act.block_id
-					vault.register_agent(db, slot.name, AGENT_MODEL, "idle", fmt.tprintf("spawned work (%s)", short_id), "", role = "spec")
+					vault.register_agent(db, slot.name, pool_registered_model(slot.pool, context.temp_allocator), "idle", fmt.tprintf("spawned work (%s)", short_id), "", role = "spec")
 					push_ui_wakeup()
 					handled = true
 					break
