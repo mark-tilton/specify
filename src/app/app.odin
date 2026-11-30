@@ -1715,18 +1715,36 @@ render_explorer :: proc(app: ^App_State, r: ^ui.Renderer, h: f32) {
 	ui.draw_rect(r, 12, y, w - 24, 1, ui.COL_SUMI4)
 	y += 10.0
 
-	ui.draw_text(r, 12, y, "TAGS", ui.COL_FUJI_GRAY, .Small)
+	MAX_EXPLORER_TAGS :: 10
+	ui.draw_text(r, 12, y, fmt.tprintf("TAGS (%d)", len(app.tags_cache)), ui.COL_FUJI_GRAY, .Small)
 	y += m_sm.line_height + 6.0
 	if len(app.tags_cache) == 0 {
 		ui.draw_text(r, 12, y, "(none yet)", ui.COL_FUJI_GRAY, .Small)
 		y += m_sm.line_height
 	} else {
-		for ts in app.tags_cache {
+		row_step := m_sm.line_height + 2.0
+		// Reserve space below TAGS for divider, BLOCKS ON PAGE header, and a few block rows.
+		min_blocks_reserve := 14.0 + 10.0 + m_sm.line_height + 6.0 + (m_sm.line_height + 1.0) * 3.0 + 16.0
+		tags_limit := min(len(app.tags_cache), MAX_EXPLORER_TAGS)
+		shown := 0
+		for i := 0; i < tags_limit; i += 1 {
+			if y > h - 16 do break
+			remaining_after := len(app.tags_cache) - (shown + 1)
+			overflow_h := remaining_after > 0 ? row_step : 0.0
+			if shown > 0 && y + row_step + overflow_h > h - min_blocks_reserve {
+				break
+			}
+			ts := app.tags_cache[i]
 			ui.draw_text(r, 12, y, fmt.tprintf("#%s", ts.tag), ui.COL_WAVE_AQUA, .Small)
 			cnt_s := fmt.tprintf("%d", ts.count)
 			cnt_w := ui.measure_text(r, cnt_s, .Small)
 			ui.draw_text(r, w - cnt_w - 12, y, cnt_s, ui.COL_FUJI_GRAY, .Small)
-			y += m_sm.line_height + 2.0
+			y += row_step
+			shown += 1
+		}
+		if hidden := len(app.tags_cache) - shown; hidden > 0 {
+			ui.draw_text(r, 12, y, fmt.tprintf("+%d more", hidden), ui.COL_FUJI_GRAY, .Small)
+			y += row_step
 		}
 	}
 

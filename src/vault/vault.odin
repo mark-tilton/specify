@@ -1258,8 +1258,9 @@ ensure_page :: proc(db: ^DB, slug: string, title: string, by_agent := "human", a
 // --- Autonomous Agent Organization APIs (meta_tags, meta_links, pages, page_items ONLY) ---
 
 add_tag :: proc(db: ^DB, block_id: string, tag: string, by_agent := "human") {
-	clean := strings.trim_left(strings.trim_space(tag), "#")
+	clean := strings.trim_space(strings.trim_left(strings.trim_space(tag), "#"))
 	if len(clean) == 0 || len(block_id) == 0 do return
+	normalized := strings.to_lower(clean, context.temp_allocator)
 	stmt: ^Stmt
 	if sqlite3_prepare_v2(
 		db,
@@ -1269,7 +1270,7 @@ add_tag :: proc(db: ^DB, block_id: string, tag: string, by_agent := "human") {
 		nil,
 	) == SQLITE_OK {
 		bind_str(stmt, 1, block_id)
-		bind_str(stmt, 2, clean)
+		bind_str(stmt, 2, normalized)
 		bind_str(stmt, 3, by_agent)
 		_ = sqlite3_step(stmt)
 		sqlite3_finalize(stmt)
@@ -2233,17 +2234,24 @@ list_pages :: proc(db: ^DB, allocator := context.allocator) -> [dynamic]Page_Sum
 	return out
 }
 
-list_tags :: proc(db: ^DB, allocator := context.allocator) -> [dynamic]Tag_Summary {
+list_tags :: proc(db: ^DB, allocator := context.allocator, limit: int = 0) -> [dynamic]Tag_Summary {
 	out := make([dynamic]Tag_Summary, allocator)
 	stmt: ^Stmt
+	sql: cstring = "SELECT tag, COUNT(*) AS c FROM meta_tags GROUP BY tag ORDER BY c DESC, tag ASC;"
+	if limit > 0 {
+		sql = "SELECT tag, COUNT(*) AS c FROM meta_tags GROUP BY tag ORDER BY c DESC, tag ASC LIMIT ?1;"
+	}
 	if sqlite3_prepare_v2(
 		db,
-		"SELECT tag, COUNT(*) AS c FROM meta_tags GROUP BY tag ORDER BY c DESC, tag ASC;",
+		sql,
 		-1,
 		&stmt,
 		nil,
 	) == SQLITE_OK {
 		defer sqlite3_finalize(stmt)
+		if limit > 0 {
+			sqlite3_bind_int(stmt, 1, c.int(limit))
+		}
 		for sqlite3_step(stmt) == SQLITE_ROW {
 			append(&out, Tag_Summary{
 				tag   = col_str(stmt, 0, allocator),

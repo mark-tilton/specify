@@ -700,7 +700,7 @@ build_audit_prompt :: proc(db: ^vault.DB, agent_name: string, repo_root: string,
 		"  * If it's a **statement**: verify it against the actual Odin source files (`src/app/app.odin`, `src/editor/page_buffer.odin`, `src/ui/glyph_atlas.odin`, `src/ui/renderer.odin`, `src/ui/theme.odin`, `src/vault/vault.odin`, `src/agent/worker.odin`, `src/host/main.odin`). Whenever the code does NOT match the statement, emit a `propose_action` citing the exact file(s) and changes needed to make the code match—OR a `propose_edit` if the block itself is stale and should be updated to match the code, OR `propose_delete` if the block is a stale one-off note with no durable spec value.\n" +
 		"- For every `propose_action`: `summary` MUST be a concise, plain-language high-level description of what you intend to do (shown directly to the user on the work request card—do NOT include low-level file paths, symbol names, or code details in `summary`), while `detail` holds the internal technical plan (exact files and code changes) for the executing work agent.\n" +
 		"- AVOID ACCRETIVE EDITS: NEVER propose edits that leave behind useless status/changelog statements like \"The blocks are now named.\" or \"Fixed: ...\". Every kept or edited block must be a concise, timeless, declarative spec statement describing desired behavior; if a block was just a one-off complaint that is already resolved, emit `propose_delete` instead.\n" +
-		"- Also autonomously add 1-3 concise lowercase `tags`, relevant `links`, and `placements` onto the right topic Page (e.g. `specify`, `editor`, `ui`, `agents`) if unplaced.\n" +
+		"- Also autonomously add 1-2 broad, canonical lowercase `tags` (REUSE tags from `## Existing Tags` below whenever possible; avoid creating one-off or overly specific tags unless none of the existing tags fit), relevant `links`, and `placements` onto the right topic Page (e.g. `specify`, `editor`, `ui`, `agents`) if unplaced.\n" +
 		"- Check Other Vault Blocks for duplicates: if another block overlaps heavily, emit `propose_merge` with zero information loss in the user's voice.\n" +
 		"- If reason is `answer_questions`, weave the user's answer into a voice-matched `propose_edit` AND emit a `propose_action` if the clarified spec diverges from the code.\n" +
 		"- If reason is `comment_proposal`, carefully read the user's comment and the prior proposal, and emit a revised proposal that directly incorporates the user's feedback (or omit the proposal if the user asked not to make the change).\n" +
@@ -724,6 +724,15 @@ build_audit_prompt :: proc(db: ^vault.DB, agent_name: string, repo_root: string,
 		fmt.sbprintf(&sb, "- slug=%s title=\"%s\" (%d blocks)\n", pg.slug, pg.title, pg.block_count)
 	}
 	strings.write_byte(&sb, '\n')
+
+	existing_tags := vault.list_tags(db, allocator)
+	if len(existing_tags) > 0 {
+		strings.write_string(&sb, "## Existing Tags\n")
+		for ts in existing_tags {
+			fmt.sbprintf(&sb, "- #%s (%d)\n", ts.tag, ts.count)
+		}
+		strings.write_byte(&sb, '\n')
+	}
 
 	all_blocks := vault.list_all_blocks(db, 35, allocator)
 	strings.write_string(&sb, "## Other Vault Blocks\n")
