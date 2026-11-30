@@ -399,6 +399,35 @@ byte_offset_for_col :: proc(s: string, col: int) -> int {
 	return i
 }
 
+// Parse optional leading markdown '#' prefix from a title or section heading.
+// Returns the heading level (defaulting to `default_level` when no '#' prefix is present)
+// and the display text with any leading '#' markers and surrounding whitespace stripped.
+parse_heading :: proc(raw: string, default_level: int = 2) -> (level: int, text: string) {
+	s := strings.trim_left_space(raw)
+	hashes := 0
+	for hashes < len(s) && s[hashes] == '#' {
+		hashes += 1
+	}
+	if hashes > 0 && hashes <= 6 && (hashes == len(s) || s[hashes] == ' ' || s[hashes] == '\t') {
+		return hashes, strings.trim_space(s[hashes:])
+	}
+	return default_level, strings.trim_space(s)
+}
+
+// Map a heading level to its Font_Style and Kanagawa Wave theme color.
+heading_style :: proc(level: int) -> (ui.Font_Style, ui.Color) {
+	switch {
+	case level <= 1:
+		return .Title, ui.COL_CRYSTAL_BLUE
+	case level == 2:
+		return .Heading, ui.COL_CARP_YELLOW
+	case level == 3:
+		return .Bold, ui.COL_WAVE_AQUA
+	case:
+		return .Bold, ui.COL_ONI_VIOLET
+	}
+}
+
 // Recompute soft-wrapped visual lines for the entire Page.
 // Called whenever viewport width changes or block text changes.
 buffer_relayout :: proc(b: ^Page_Buffer, r: ^ui.Renderer, pane_w: f32, show_metadata: bool = false) {
@@ -413,7 +442,6 @@ buffer_relayout :: proc(b: ^Page_Buffer, r: ^ui.Renderer, pane_w: f32, show_meta
 
 	m_body := r.atlas.metrics[.Regular]
 	m_title := r.atlas.metrics[.Title]
-	m_head := r.atlas.metrics[.Heading]
 	m_small := r.atlas.metrics[.Small]
 
 	pad_right := f32(28.0)
@@ -426,13 +454,16 @@ buffer_relayout :: proc(b: ^Page_Buffer, r: ^ui.Renderer, pane_w: f32, show_meta
 
 	for it, idx in b.page.items {
 		if it.item_kind == "heading" {
+			level, _ := parse_heading(it.heading, 2)
+			style, _ := heading_style(level)
+			lh := r.atlas.metrics[style].line_height
 			y += 8.0
 			append(&b.heading_ys, struct{ item_idx: int, y: f32, h: f32 }{
 				item_idx = idx,
 				y        = y,
-				h        = m_head.line_height,
+				h        = lh,
 			})
-			y += m_head.line_height + 6.0
+			y += lh + 6.0
 			continue
 		}
 

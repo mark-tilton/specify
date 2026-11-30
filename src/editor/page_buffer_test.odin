@@ -4,6 +4,7 @@ import "core:fmt"
 import "core:os"
 import "core:testing"
 import "core:time"
+import ui "specify:ui"
 import vault "specify:vault"
 
 @(private)
@@ -179,4 +180,55 @@ test_load_and_reload_prune_unlocked_empty_blocks_only :: proc(t: ^testing.T) {
 	testing.expect_value(t, current_block_id(&buf), b_keep)
 	_, locked_still_exists := vault.read_block(db, b_empty_locked, context.temp_allocator)
 	testing.expect(t, !locked_still_exists, "cursor empty block should be deleted on Insert-mode exit even if locked")
+}
+
+@(test)
+test_parse_heading_and_styles :: proc(t: ^testing.T) {
+	// Default level when no '#' prefix is present
+	lvl, txt := parse_heading("Specify", 1)
+	testing.expect_value(t, lvl, 1)
+	testing.expect_value(t, txt, "Specify")
+
+	lvl, txt = parse_heading("Font Selection", 2)
+	testing.expect_value(t, lvl, 2)
+	testing.expect_value(t, txt, "Font Selection")
+
+	// Strip leading '#' prefixes + whitespace and detect heading level
+	lvl, txt = parse_heading("# Specify", 1)
+	testing.expect_value(t, lvl, 1)
+	testing.expect_value(t, txt, "Specify")
+
+	lvl, txt = parse_heading("  ## Overview  ", 2)
+	testing.expect_value(t, lvl, 2)
+	testing.expect_value(t, txt, "Overview")
+
+	lvl, txt = parse_heading("### Details", 2)
+	testing.expect_value(t, lvl, 3)
+	testing.expect_value(t, txt, "Details")
+
+	lvl, txt = parse_heading("#### Deep Section", 2)
+	testing.expect_value(t, lvl, 4)
+	testing.expect_value(t, txt, "Deep Section")
+
+	// Non-heading '#' tokens (no following whitespace) are preserved verbatim
+	lvl, txt = parse_heading("#1 Issue", 2)
+	testing.expect_value(t, lvl, 2)
+	testing.expect_value(t, txt, "#1 Issue")
+
+	// Heading level -> Font_Style + Kanagawa Wave theme color mapping
+	s1, c1 := heading_style(1)
+	testing.expect_value(t, s1, ui.Font_Style.Title)
+	testing.expect_value(t, c1, ui.COL_CRYSTAL_BLUE)
+
+	s2, c2 := heading_style(2)
+	testing.expect_value(t, s2, ui.Font_Style.Heading)
+	testing.expect_value(t, c2, ui.COL_CARP_YELLOW)
+
+	s3, c3 := heading_style(3)
+	testing.expect_value(t, s3, ui.Font_Style.Bold)
+	testing.expect_value(t, c3, ui.COL_WAVE_AQUA)
+
+	s4, c4 := heading_style(4)
+	testing.expect_value(t, s4, ui.Font_Style.Bold)
+	testing.expect_value(t, c4, ui.COL_ONI_VIOLET)
 }

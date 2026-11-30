@@ -1787,14 +1787,18 @@ render_page_buffer :: proc(
 
 	title_screen_y := py + app.buf.title_y - scroll
 	if title_screen_y + app.buf.title_h >= py && title_screen_y <= py + ph {
-		ui.draw_text(r, px + ui.GUTTER_TOTAL_W, title_screen_y, fmt.tprintf("# %s", app.buf.page.title), ui.COL_CRYSTAL_BLUE, .Title)
+		_, title_text := editor.parse_heading(app.buf.page.title, 1)
+		title_style, title_col := editor.heading_style(1)
+		ui.draw_text(r, px + ui.GUTTER_TOTAL_W, title_screen_y, title_text, title_col, title_style)
 	}
 
 	for h_item in app.buf.heading_ys {
 		hy := py + h_item.y - scroll
 		if hy + h_item.h < py || hy > py + ph do continue
 		it := app.buf.page.items[h_item.item_idx]
-		ui.draw_text(r, px + ui.GUTTER_TOTAL_W, hy, fmt.tprintf("## %s", it.heading), ui.COL_OLD_WHITE, .Heading)
+		level, heading_text := editor.parse_heading(it.heading, 2)
+		h_style, h_col := editor.heading_style(level)
+		ui.draw_text(r, px + ui.GUTTER_TOTAL_W, hy, heading_text, h_col, h_style)
 	}
 
 	if len(app.buf.block_layouts) == 0 {
