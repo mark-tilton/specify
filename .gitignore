@@ -1,0 +1,8 @@
+build/
+.worktrees/
+*.spv
+*.so
+*.so.tmp
+*.db
+*.db-wal
+*.db-shm

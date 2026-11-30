@@ -1,0 +1,1785 @@
+package specify_agent
+
+import "base:runtime"
+import "core:encoding/json"
+import "core:fmt"
+import "core:os"
+import "core:path/filepath"
+import "core:strconv"
+import "core:strings"
+import "core:sync"
+import "core:thread"
+import "core:time"
+import sdl "vendor:sdl3"
+
+import shared "specify:shared"
+import vault "specify:vault"
+
+MAX_AGENTS     :: 8
+DEFAULT_AGENTS :: 3
+AGENT_MODEL    :: "gemini-4-neon-medium"
+REVIEW_MODEL   :: "gemini-4-neon-low"
+
+HUMAN_NAMES := [MAX_AGENTS]string{
+	"Clara",
+	"Marco",
+	"Nadia",
+	"Theo",
+	"Sora",
+	"Julian",
+	"Elena",
+	"Devon",
+}
+
+// Strict JSON schema enforced on read-only Spec↔Code audit turns.
+AUDIT_SCHEMA :: `{
+  "type": "object",
+  "properties": {
+    "classification": { "type": "string", "enum": ["question", "request", "statement"] },
+    "tags": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "block_id": { "type": "string" },
+          "tag": { "type": "string" }
+        },
+        "required": ["block_id", "tag"]
+      }
+    },
+    "links": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "src_id": { "type": "string" },
+          "dst_id": { "type": "string" },
+          "rel": { "type": "string" }
+        },
+        "required": ["src_id", "dst_id", "rel"]
+      }
+    },
+    "placements": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "page_slug": { "type": "string" },
+          "page_title": { "type": "string" },
+          "block_id": { "type": "string" },
+          "style": { "type": "string", "enum": ["prose", "bullet"] },
+          "heading": { "type": "string" }
+        },
+        "required": ["page_slug", "page_title", "block_id", "style"]
+      }
+    },
+    "proposals": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "kind": { "type": "string", "enum": ["ask_questions", "propose_edit", "propose_split", "propose_merge", "propose_action", "propose_delete"] },
+          "block_id": { "type": "string" },
+          "summary": { "type": "string" },
+          "questions": { "type": "array", "items": { "type": "string" } },
+          "proposed_body": { "type": "string" },
+          "parts": { "type": "array", "items": { "type": "string" } },
+          "target_block_id": { "type": "string" },
+          "merged_body": { "type": "string" },
+          "detail": { "type": "string" },
+          "reason": { "type": "string" }
+        },
+        "required": ["kind", "block_id", "summary"]
+      }
+    },
+    "messages": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "to": { "type": "string" },
+          "block_id": { "type": "string" },
+          "body": { "type": "string" }
+        },
+        "required": ["to", "body"]
+      }
+    }
+  },
+  "required": ["classification", "tags", "links", "placements", "proposals"]
+}`
+
+// Strict JSON schema for peer agent sign-off review (per spec 01M8PG7W).
+REVIEW_SCHEMA :: `{
+  "type": "object",
+  "properties": {
+    "approved": { "type": "boolean" },
+    "reason": { "type": "string" }
+  },
+  "required": ["approved", "reason"]
+}`
+
+// Strict JSON schema for post-fix block resolution after an approved action succeeds.
+RESOLVE_SCHEMA :: `{
+  "type": "object",
+  "properties": {
+    "decision": { "type": "string", "enum": ["delete", "rewrite", "keep"] },
+    "new_body": { "type": "string" },
+    "reason": { "type": "string" }
+  },
+  "required": ["decision", "reason"]
+}`
+
+Agent_Slot :: struct {
+	pool:      ^Pool,
+	slot_idx:  int,
+	name:      string,
+	stop_flag: bool,
+	th:        ^thread.Thread,
+}
+
+Work_Job_Kind :: enum {
+	Execute_Action,
+	Resolve_Pending_Fix,
+}
+
+Work_Agent :: struct {
+	pool:            ^Pool,
+	job_id:          i64,
+	name:            string,
+	parent_agent:    string,
+	assigned_blocks: [dynamic]string,
+	assigned_csv:    string,
+	job_kind:        Work_Job_Kind,
+	action:          vault.Human_Action,
+	pending_res:     Pending_Fix_Resolve,
+	stop_flag:       bool,
+	finished:        bool,
+	th:              ^thread.Thread,
+}
+
+Pool :: struct {
+	vault_path:          string,
+	repo_root:           string,
+	audit_schema_path:   string,
+	review_schema_path:  string,
+	resolve_schema_path: string,
+
+	mu:                sync.Mutex,
+	target_count:      int,
+	slots:             [MAX_AGENTS]Agent_Slot,
+
+	// Dynamically spawned work agents (no hard cap tied to spec-agent pool count)
+	work_mu:            sync.Mutex,
+	work_seq:           u64,
+	work_agents:        [dynamic]^Work_Agent,
+	restored_work_jobs: bool,
+
+	// Serializes landing worktree changes back into repo_root and hot-reloading
+	land_mu:           sync.Mutex,
+
+	// Manual trigger from UI (<Space>a / :agent)
+	trigger_flag:      bool,
+	trigger_block_buf: [64]u8,
+	trigger_block_len: i32,
+}
+
+@(private)
+push_ui_wakeup :: proc() {
+	ev := sdl.Event{type = .USER}
+	_ = sdl.PushEvent(&ev)
+}
+
+@(private)
+detect_repo_root :: proc(shader_dir: string, allocator := context.allocator) -> string {
+	if len(shader_dir) > 0 {
+		build_dir := filepath.dir(shader_dir)
+		repo := filepath.dir(build_dir)
+		if len(repo) > 0 && os.exists(fmt.tprintf("%s/build.sh", repo)) {
+			return strings.clone(repo, allocator)
+		}
+	}
+	if cwd, err := os.get_working_directory(context.temp_allocator); err == nil && len(cwd) > 0 {
+		return strings.clone(cwd, allocator)
+	}
+	return strings.clone(".", allocator)
+}
+
+@(private)
+load_saved_agent_count :: proc(vault_path: string) -> int {
+	db, ok := vault.open(vault_path)
+	if !ok do return DEFAULT_AGENTS
+	defer vault.close(db)
+
+	if s, found := vault.get_agent_state(db, "agent_count", context.temp_allocator); found {
+		if v, parsed := strconv.parse_int(s); parsed {
+			return clamp(v, 0, MAX_AGENTS)
+		}
+	}
+	return DEFAULT_AGENTS
+}
+
+pool_start :: proc(p: ^Pool, vault_path: string, shader_dir: string) {
+	p^ = {}
+	if os.get_env("SPECIFY_NO_AGENT", context.temp_allocator) == "1" {
+		return
+	}
+	p.vault_path = strings.clone(vault_path)
+	p.repo_root = detect_repo_root(shader_dir)
+	p.audit_schema_path = strings.clone("/tmp/specify_agy_audit_schema.json")
+	p.review_schema_path = strings.clone("/tmp/specify_agy_review_schema.json")
+	p.resolve_schema_path = strings.clone("/tmp/specify_agy_resolve_schema.json")
+	_ = os.write_entire_file(p.audit_schema_path, AUDIT_SCHEMA)
+	_ = os.write_entire_file(p.review_schema_path, REVIEW_SCHEMA)
+	_ = os.write_entire_file(p.resolve_schema_path, RESOLVE_SCHEMA)
+
+	// Clear stale registrations/locks from previous run/reload before spawning fresh pool
+	if db, ok := vault.open(vault_path); ok {
+		vault.clear_stale_agents(db)
+		vault.close(db)
+	}
+
+	// Best-effort cleanup of stale worktree metadata from crashes or reloads
+	no_stop := false
+	_, _, _, _, _ = run_cmd_cancelable(p.repo_root, &no_stop, []string{"git", "worktree", "prune"}, context.temp_allocator)
+
+	desired := load_saved_agent_count(vault_path)
+	pool_scale(p, desired, persist = false)
+}
+
+pool_scale :: proc(p: ^Pool, new_count: int, persist := true) {
+	if len(p.vault_path) == 0 do return
+	n := clamp(new_count, 0, MAX_AGENTS)
+
+	sync.mutex_lock(&p.mu)
+	p.target_count = n
+
+	// Spawn missing slots up to n
+	for i in 0 ..< n {
+		if p.slots[i].th == nil {
+			p.slots[i] = Agent_Slot{
+				pool      = p,
+				slot_idx  = i,
+				name      = HUMAN_NAMES[i],
+				stop_flag = false,
+			}
+			p.slots[i].th = thread.create_and_start_with_poly_data(
+				&p.slots[i],
+				agent_thread_main,
+				name = fmt.tprintf("specify-%s", HUMAN_NAMES[i]),
+			)
+		}
+	}
+
+	// Signal excess slots >= n to stop
+	to_join: [MAX_AGENTS]^thread.Thread
+	join_n := 0
+	for i in n ..< MAX_AGENTS {
+		if p.slots[i].th != nil {
+			sync.atomic_store(&p.slots[i].stop_flag, true)
+			to_join[join_n] = p.slots[i].th
+			join_n += 1
+			p.slots[i].th = nil
+		}
+	}
+	sync.mutex_unlock(&p.mu)
+
+	for j in 0 ..< join_n {
+		thread.join(to_join[j])
+		thread.destroy(to_join[j])
+	}
+
+	if persist {
+		if db, ok := vault.open(p.vault_path); ok {
+			vault.set_agent_state(db, "agent_count", fmt.tprintf("%d", n))
+			vault.close(db)
+		}
+	}
+	push_ui_wakeup()
+}
+
+pool_count :: proc(p: ^Pool) -> int {
+	sync.mutex_lock(&p.mu)
+	c := p.target_count
+	sync.mutex_unlock(&p.mu)
+	return c
+}
+
+pool_work_count :: proc(p: ^Pool) -> int {
+	sync.mutex_lock(&p.work_mu)
+	c := 0
+	for wa in p.work_agents {
+		if !sync.atomic_load(&wa.finished) {
+			c += 1
+		}
+	}
+	sync.mutex_unlock(&p.work_mu)
+	return c
+}
+
+@(private)
+free_work_agent :: proc(wa: ^Work_Agent) {
+	if wa == nil do return
+	delete(wa.name)
+	delete(wa.parent_agent)
+	for bid in wa.assigned_blocks {
+		delete(bid)
+	}
+	delete(wa.assigned_blocks)
+	delete(wa.assigned_csv)
+	delete(wa.action.kind)
+	delete(wa.action.block_id)
+	delete(wa.action.human_text)
+	delete(wa.action.payload_json)
+	delete(wa.pending_res.block_id)
+	delete(wa.pending_res.blake3)
+	delete(wa.pending_res.payload)
+	free(wa)
+}
+
+@(private)
+reap_finished_work_agents :: proc(p: ^Pool) {
+	done_list := make([dynamic]^Work_Agent, context.temp_allocator)
+
+	sync.mutex_lock(&p.work_mu)
+	for i := len(p.work_agents) - 1; i >= 0; i -= 1 {
+		wa := p.work_agents[i]
+		if sync.atomic_load(&wa.finished) {
+			append(&done_list, wa)
+			ordered_remove(&p.work_agents, i)
+		}
+	}
+	sync.mutex_unlock(&p.work_mu)
+
+	for wa in done_list {
+		if wa.th != nil {
+			thread.join(wa.th)
+			thread.destroy(wa.th)
+		}
+		free_work_agent(wa)
+	}
+}
+
+@(private)
+collect_assigned_blocks :: proc(primary_block_id: string, payload_json: string, allocator := context.allocator) -> [dynamic]string {
+	out := make([dynamic]string, allocator)
+	add_unique :: proc(list: ^[dynamic]string, id: string, alloc: runtime.Allocator) {
+		trimmed := strings.trim_space(id)
+		if len(trimmed) == 0 do return
+		for existing in list^ {
+			if existing == trimmed do return
+		}
+		append(list, strings.clone(trimmed, alloc))
+	}
+
+	add_unique(&out, primary_block_id, allocator)
+	if len(payload_json) > 0 {
+		if val, err := json.parse_string(payload_json, allocator = context.temp_allocator); err == .None {
+			if obj, is_obj := val.(json.Object); is_obj {
+				if bid, ok := obj["block_id"].(json.String); ok {
+					add_unique(&out, bid, allocator)
+				}
+				if tbid, ok := obj["target_block_id"].(json.String); ok {
+					add_unique(&out, tbid, allocator)
+				}
+				if arr, ok := obj["block_ids"].(json.Array); ok {
+					for elem in arr {
+						if s, is_s := elem.(json.String); is_s {
+							add_unique(&out, s, allocator)
+						}
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+@(private)
+parse_assigned_csv :: proc(primary_block_id: string, csv: string, payload_json: string, allocator := context.allocator) -> [dynamic]string {
+	out := collect_assigned_blocks(primary_block_id, payload_json, allocator)
+	if len(csv) > 0 {
+		parts := strings.split(csv, ",", context.temp_allocator)
+		for part in parts {
+			trimmed := strings.trim_space(part)
+			if len(trimmed) == 0 do continue
+			found := false
+			for existing in out {
+				if existing == trimmed {
+					found = true
+					break
+				}
+			}
+			if !found {
+				append(&out, strings.clone(trimmed, allocator))
+			}
+		}
+	}
+	return out
+}
+
+@(private)
+spawn_work_agent_action :: proc(p: ^Pool, parent_agent: string, act: vault.Human_Action, job_id: i64, assigned_csv_hint := "") {
+	reap_finished_work_agents(p)
+
+	assigned := parse_assigned_csv(act.block_id, assigned_csv_hint, act.payload_json)
+	csv := strings.join(assigned[:], ",")
+
+	sync.mutex_lock(&p.work_mu)
+	p.work_seq += 1
+	seq := p.work_seq
+	wa := new(Work_Agent)
+	wa^ = Work_Agent{
+		pool            = p,
+		job_id          = job_id,
+		name            = fmt.aprintf("Work-%d", seq),
+		parent_agent    = strings.clone(parent_agent),
+		assigned_blocks = assigned,
+		assigned_csv    = csv,
+		job_kind        = .Execute_Action,
+		action          = vault.Human_Action{
+			seq          = act.seq,
+			ts           = act.ts,
+			kind         = strings.clone(act.kind),
+			block_id     = strings.clone(act.block_id),
+			human_text   = strings.clone(act.human_text),
+			payload_json = strings.clone(act.payload_json),
+		},
+	}
+	wa.th = thread.create_and_start_with_poly_data(
+		wa,
+		work_agent_thread_main,
+		name = fmt.tprintf("specify-%s", wa.name),
+	)
+	append(&p.work_agents, wa)
+	sync.mutex_unlock(&p.work_mu)
+	push_ui_wakeup()
+}
+
+@(private)
+spawn_work_agent_resolve :: proc(p: ^Pool, parent_agent: string, pending: Pending_Fix_Resolve, job_id: i64, assigned_csv_hint := "") {
+	reap_finished_work_agents(p)
+
+	assigned := parse_assigned_csv(pending.block_id, assigned_csv_hint, pending.payload)
+	csv := strings.join(assigned[:], ",")
+
+	sync.mutex_lock(&p.work_mu)
+	p.work_seq += 1
+	seq := p.work_seq
+	wa := new(Work_Agent)
+	wa^ = Work_Agent{
+		pool            = p,
+		job_id          = job_id,
+		name            = fmt.aprintf("Work-%d", seq),
+		parent_agent    = strings.clone(parent_agent),
+		assigned_blocks = assigned,
+		assigned_csv    = csv,
+		job_kind        = .Resolve_Pending_Fix,
+		pending_res     = Pending_Fix_Resolve{
+			block_id = strings.clone(pending.block_id),
+			blake3   = strings.clone(pending.blake3),
+			payload  = strings.clone(pending.payload),
+		},
+	}
+	wa.th = thread.create_and_start_with_poly_data(
+		wa,
+		work_agent_thread_main,
+		name = fmt.tprintf("specify-%s", wa.name),
+	)
+	append(&p.work_agents, wa)
+	sync.mutex_unlock(&p.work_mu)
+	push_ui_wakeup()
+}
+
+pool_trigger :: proc(p: ^Pool, block_id: string) {
+	sync.mutex_lock(&p.mu)
+	shared.set_fixed_str(p.trigger_block_buf[:], &p.trigger_block_len, block_id)
+	sync.mutex_unlock(&p.mu)
+	sync.atomic_store(&p.trigger_flag, true)
+}
+
+pool_stop :: proc(p: ^Pool) {
+	if len(p.vault_path) == 0 do return
+	pool_scale(p, 0, persist = false)
+
+	// Cancel and join all dynamically spawned work agents
+	sync.mutex_lock(&p.work_mu)
+	active_work := make([dynamic]^Work_Agent, 0, len(p.work_agents), context.temp_allocator)
+	for wa in p.work_agents {
+		sync.atomic_store(&wa.stop_flag, true)
+		append(&active_work, wa)
+	}
+	clear(&p.work_agents)
+	sync.mutex_unlock(&p.work_mu)
+
+	for wa in active_work {
+		if wa.th != nil {
+			thread.join(wa.th)
+			thread.destroy(wa.th)
+		}
+		free_work_agent(wa)
+	}
+	delete(p.work_agents)
+
+	delete(p.vault_path)
+	delete(p.repo_root)
+	delete(p.audit_schema_path)
+	delete(p.review_schema_path)
+	delete(p.resolve_schema_path)
+	p^ = {}
+}
+
+@(private)
+audit_key :: proc(block_id: string, allocator := context.temp_allocator) -> string {
+	return fmt.aprintf("audited:%s", block_id, allocator = allocator)
+}
+
+@(private)
+parse_last_seq :: proc(db: ^vault.DB) -> i64 {
+	if s, ok := vault.get_agent_state(db, "agy_last_seq", context.temp_allocator); ok {
+		if v, parsed := strconv.parse_i64(s); parsed {
+			return v
+		}
+	}
+	return 0
+}
+
+@(private)
+save_last_seq :: proc(db: ^vault.DB, seq: i64) {
+	vault.set_agent_state(db, "agy_last_seq", fmt.tprintf("%d", seq))
+}
+
+@(private)
+log_agent_error :: proc(agent_name: string, msg: string) {
+	line := fmt.tprintf("[%s] %s\n", agent_name, msg)
+	fmt.eprint(line)
+	if f, err := os.open("/tmp/specify_agent.log", {.Write, .Create, .Append}); err == nil {
+		_, _ = os.write_string(f, line)
+		_ = os.close(f)
+	}
+}
+
+@(private)
+run_cmd_cancelable :: proc(repo_root: string, stop_flag: ^bool, cmd: []string, allocator := context.temp_allocator) -> (stdout_str: string, stderr_str: string, exit_code: int, cancelled: bool, ok: bool) {
+	out_r, out_w, err1 := os.pipe()
+	if err1 != nil do return "", "", -1, false, false
+	defer os.close(out_r)
+
+	err_r, err_w, err2 := os.pipe()
+	if err2 != nil {
+		_ = os.close(out_w)
+		return "", "", -1, false, false
+	}
+	defer os.close(err_r)
+
+	p, start_err := os.process_start({
+		working_dir = repo_root,
+		command     = cmd,
+		stdout      = out_w,
+		stderr      = err_w,
+	})
+	_ = os.close(out_w)
+	_ = os.close(err_w)
+	if start_err != nil do return "", "", -1, false, false
+
+	out_buf := make([dynamic]u8, 0, 8192, allocator)
+	err_buf := make([dynamic]u8, 0, 2048, allocator)
+	chunk: [4096]u8
+
+	drain :: proc(f: ^os.File, dst: ^[dynamic]u8, chunk: []u8) {
+		for {
+			has, _ := os.pipe_has_data(f)
+			if !has do break
+			n, rerr := os.read(f, chunk)
+			if n > 0 do append(dst, ..chunk[:n])
+			if rerr != nil || n == 0 do break
+		}
+	}
+
+	for {
+		drain(out_r, &out_buf, chunk[:])
+		drain(err_r, &err_buf, chunk[:])
+
+		if sync.atomic_load(stop_flag) {
+			_ = os.process_kill(p)
+			_, _ = os.process_wait(p, 500 * time.Millisecond)
+			return "", "", -1, true, false
+		}
+
+		st, werr := os.process_wait(p, 50 * time.Millisecond)
+		if werr == nil {
+			for {
+				n, rerr := os.read(out_r, chunk[:])
+				if n > 0 do append(&out_buf, ..chunk[:n])
+				if rerr != nil || n == 0 do break
+			}
+			for {
+				n, rerr := os.read(err_r, chunk[:])
+				if n > 0 do append(&err_buf, ..chunk[:n])
+				if rerr != nil || n == 0 do break
+			}
+			return string(out_buf[:]), string(err_buf[:]), st.exit_code, false, true
+		}
+		if werr != .Timeout {
+			_ = os.process_kill(p)
+			return "", "", -1, false, false
+		}
+	}
+}
+
+@(private)
+extract_json_from_text :: proc(s: string, allocator := context.temp_allocator) -> (json.Object, bool) {
+	start := strings.index_byte(s, '{')
+	end := strings.last_index_byte(s, '}')
+	if start < 0 || end <= start do return nil, false
+	val, err := json.parse_string(s[start : end + 1], allocator = allocator)
+	if err != .None do return nil, false
+	obj, is_obj := val.(json.Object)
+	return obj, is_obj
+}
+
+@(private)
+extract_structured_object :: proc(raw_stdout: string, allocator := context.temp_allocator) -> (json.Object, bool) {
+	trimmed := strings.trim_space(raw_stdout)
+	if len(trimmed) == 0 do return nil, false
+
+	val, err := json.parse_string(trimmed, allocator = allocator)
+	if err == .None {
+		if root, is_obj := val.(json.Object); is_obj {
+			if so, has_so := root["structured_output"].(json.Object); has_so {
+				return so, true
+			}
+			if _, has_p := root["proposals"]; has_p {
+				return root, true
+			}
+			if _, has_a := root["approved"]; has_a {
+				return root, true
+			}
+			if _, has_d := root["decision"]; has_d {
+				return root, true
+			}
+			for key in ([?]string{"response", "result", "text"}) {
+				if resp_s, is_s := root[key].(json.String); is_s {
+					if inner, ok := extract_json_from_text(resp_s, allocator); ok {
+						return inner, true
+					}
+				}
+			}
+		}
+	}
+	return extract_json_from_text(trimmed, allocator)
+}
+
+@(private)
+append_peer_messages :: proc(sb: ^strings.Builder, db: ^vault.DB, recipient: string, block_id: string, limit := 12, allocator := context.temp_allocator) {
+	msgs := vault.list_agent_messages(db, recipient, block_id, limit, allocator)
+	if len(msgs) == 0 do return
+	strings.write_string(sb, "## Peer Agent Messages\n")
+	for m in msgs {
+		if len(m.block_id) > 0 {
+			short_b := len(m.block_id) > 8 ? m.block_id[:8] : m.block_id
+			fmt.sbprintf(sb, "- [%s] %s -> %s (block %s): %s\n", m.topic, m.from_agent, m.to_agent, short_b, m.body)
+		} else {
+			fmt.sbprintf(sb, "- [%s] %s -> %s: %s\n", m.topic, m.from_agent, m.to_agent, m.body)
+		}
+	}
+	strings.write_byte(sb, '\n')
+}
+
+@(private)
+build_audit_prompt :: proc(db: ^vault.DB, agent_name: string, repo_root: string, reason: string, blk: vault.Block_Record, extra_context := "", allocator := context.temp_allocator) -> string {
+	sb := strings.builder_make(allocator)
+
+	fmt.sbprintf(&sb,
+		"You are %s, one of Specify's background **spec agents** working inside repo `%s` (organizing notes, auditing specs against code, peer reviewing, and dispatching work agents when the user approves work proposals).\n" +
+		"CRITICAL RULES:\n" +
+		"- DO NOT modify any files on disk during this turn — read files in `%s/src/` and use read-only internet/web lookups whenever helpful to verify accuracy.\n" +
+		"- The human ONLY writes blocks and approves proposals (`[ga]`); spec agents autonomously compose Pages.\n" +
+		"- Do NOT rely on `@` syntax — use your own judgment to classify whether this block is a **question**, a **request**, or a **statement**. The goal is to converge every block into a clear, verified **statement**:\n" +
+		"  * If it's a **question**: inspect the real code in `%s/src/`, answer it accurately, and emit a `propose_edit` replacing the question with a crisp declarative statement of fact (or `ask_questions` only if it's a product preference only the human can decide).\n" +
+		"  * If it's a **request** (bug report, complaint, or feature change): inspect the real code. If the code does not yet fulfill it, emit a `propose_action` specifying the exact file(s) and code change to fulfill it (do NOT emit a premature `propose_edit` claiming it is done—the block stays locked until the fix lands and is resolved afterward). If the complaint or bug report is ALREADY fixed in the code and has no durable spec value, emit `propose_delete` (with `summary` and `reason`).\n" +
+		"  * If it's a **statement**: verify it against the actual Odin source files (`src/app/app.odin`, `src/editor/page_buffer.odin`, `src/ui/glyph_atlas.odin`, `src/ui/renderer.odin`, `src/ui/theme.odin`, `src/vault/vault.odin`, `src/agent/worker.odin`, `src/host/main.odin`). Whenever the code does NOT match the statement, emit a `propose_action` citing the exact file(s) and changes needed to make the code match—OR a `propose_edit` if the block itself is stale and should be updated to match the code, OR `propose_delete` if the block is a stale one-off note with no durable spec value.\n" +
+		"- For every `propose_action`: `summary` MUST be a concise, plain-language high-level description of what you intend to do (shown directly to the user on the work request card—do NOT include low-level file paths, symbol names, or code details in `summary`), while `detail` holds the internal technical plan (exact files and code changes) for the executing work agent.\n" +
+		"- AVOID ACCRETIVE EDITS: NEVER propose edits that leave behind useless status/changelog statements like \"The blocks are now named.\" or \"Fixed: ...\". Every kept or edited block must be a concise, timeless, declarative spec statement describing desired behavior; if a block was just a one-off complaint that is already resolved, emit `propose_delete` instead.\n" +
+		"- Also autonomously add 1-3 concise lowercase `tags`, relevant `links`, and `placements` onto the right topic Page (e.g. `specify`, `editor`, `ui`, `agents`) if unplaced.\n" +
+		"- Check Other Vault Blocks for duplicates: if another block overlaps heavily, emit `propose_merge` with zero information loss in the user's voice.\n" +
+		"- If reason is `answer_questions`, weave the user's answer into a voice-matched `propose_edit` AND emit a `propose_action` if the clarified spec diverges from the code.\n" +
+		"- If reason is `comment_proposal`, carefully read the user's comment and the prior proposal, and emit a revised proposal that directly incorporates the user's feedback (or omit the proposal if the user asked not to make the change).\n" +
+		"- You may optionally emit `messages` (`to`: peer agent name or `\"*\"` to broadcast, optional `block_id`, `body`) to share coordination notes, handoffs, or conflict warnings with peer agents in the background.\n\n",
+		agent_name, repo_root, repo_root, repo_root,
+	)
+
+	voices := vault.sample_voice(db, 6, allocator)
+	if len(voices) > 0 {
+		strings.write_string(&sb, "## User Voice Samples\n")
+		for v in voices {
+			fmt.sbprintf(&sb, "- %s\n", v)
+		}
+		strings.write_byte(&sb, '\n')
+	}
+
+	pages := vault.list_pages(db, allocator)
+	strings.write_string(&sb, "## Existing Pages\n")
+	for pg in pages {
+		if pg.slug == "stream" || pg.slug == "inbox" do continue
+		fmt.sbprintf(&sb, "- slug=%s title=\"%s\" (%d blocks)\n", pg.slug, pg.title, pg.block_count)
+	}
+	strings.write_byte(&sb, '\n')
+
+	all_blocks := vault.list_all_blocks(db, 35, allocator)
+	strings.write_string(&sb, "## Other Vault Blocks\n")
+	for b in all_blocks {
+		if b.id == blk.id do continue
+		preview := strings.trim_space(b.body)
+		if len(preview) == 0 do continue
+		if len(preview) > 160 do preview = preview[:160]
+		fmt.sbprintf(&sb, "- id=%s: %s\n", b.id, preview)
+	}
+	strings.write_byte(&sb, '\n')
+
+	fmt.sbprintf(&sb, "## Target Block\n- reason: %s\n- block_id: %s\n- body:\n%s\n", reason, blk.id, blk.body)
+	strings.write_byte(&sb, '\n')
+	append_peer_messages(&sb, db, agent_name, blk.id, 12, allocator)
+	if len(extra_context) > 0 {
+		fmt.sbprintf(&sb, "## Extra Context\n%s\n\n", extra_context)
+	}
+	strings.write_string(&sb, "Return ONLY the JSON object matching the schema.")
+	return strings.to_string(sb)
+}
+
+@(private)
+apply_agent_response :: proc(db: ^vault.DB, agent_name: string, target_block_id: string, needs_peer_review: bool, obj: json.Object) -> (tags_n, place_n, props_n: int, has_action_prop: bool) {
+	if tags, ok := obj["tags"].(json.Array); ok {
+		for item in tags {
+			tobj, is_o := item.(json.Object)
+			if !is_o do continue
+			bid, ok1 := tobj["block_id"].(json.String)
+			tag, ok2 := tobj["tag"].(json.String)
+			if ok1 && ok2 && len(bid) > 0 && len(tag) > 0 {
+				vault.add_tag(db, bid, tag, agent_name)
+				tags_n += 1
+			}
+		}
+	}
+
+	if links, ok := obj["links"].(json.Array); ok {
+		for item in links {
+			lobj, is_o := item.(json.Object)
+			if !is_o do continue
+			src, ok1 := lobj["src_id"].(json.String)
+			dst, ok2 := lobj["dst_id"].(json.String)
+			rel, _ := lobj["rel"].(json.String)
+			if ok1 && ok2 && len(src) > 0 && len(dst) > 0 {
+				vault.add_link(db, src, dst, rel, "", agent_name)
+			}
+		}
+	}
+
+	if placements, ok := obj["placements"].(json.Array); ok {
+		for item in placements {
+			pobj, is_o := item.(json.Object)
+			if !is_o do continue
+			slug, ok1 := pobj["page_slug"].(json.String)
+			title, _ := pobj["page_title"].(json.String)
+			bid, ok2 := pobj["block_id"].(json.String)
+			style, _ := pobj["style"].(json.String)
+			heading, _ := pobj["heading"].(json.String)
+			if ok1 && ok2 && len(slug) > 0 && len(bid) > 0 {
+				if vault.place_block_on_page(db, slug, title, bid, style, heading, agent_name) {
+					place_n += 1
+				}
+			}
+		}
+	}
+
+	initial_status := needs_peer_review ? "draft" : "pending"
+	if props, ok := obj["proposals"].(json.Array); ok {
+		for item in props {
+			pobj, is_o := item.(json.Object)
+			if !is_o do continue
+			kind, ok1 := pobj["kind"].(json.String)
+			bid, ok2 := pobj["block_id"].(json.String)
+			if !ok1 || !ok2 || len(kind) == 0 || len(bid) == 0 do continue
+
+			payload_bytes, merr := json.marshal(pobj, allocator = context.temp_allocator)
+			if merr != nil do continue
+			pid := vault.create_proposal(db, kind, agent_name, bid, string(payload_bytes), initial_status, context.temp_allocator)
+			if len(pid) > 0 {
+				props_n += 1
+				if kind == "propose_action" && bid == target_block_id {
+					has_action_prop = true
+				}
+			}
+		}
+	}
+
+	if msgs, ok := obj["messages"].(json.Array); ok {
+		for item in msgs {
+			mobj, is_o := item.(json.Object)
+			if !is_o do continue
+			to_agent, _ := mobj["to"].(json.String)
+			bid, _ := mobj["block_id"].(json.String)
+			body, ok_body := mobj["body"].(json.String)
+			if !ok_body || len(strings.trim_space(body)) == 0 do continue
+			if len(strings.trim_space(to_agent)) == 0 {
+				to_agent = "*"
+			}
+			_ = vault.post_agent_message(db, agent_name, to_agent, bid, "coord", body)
+		}
+	}
+	return
+}
+
+@(private)
+audit_block :: proc(slot: ^Agent_Slot, db: ^vault.DB, reason: string, blk: vault.Block_Record, extra_context := "") -> (completed: bool, keep_lock: bool) {
+	short_id := len(blk.id) > 8 ? blk.id[:8] : blk.id
+	vault.register_agent(db, slot.name, AGENT_MODEL, "auditing", fmt.tprintf("auditing %s", short_id), blk.id, role = "spec")
+	push_ui_wakeup()
+
+	prompt := build_audit_prompt(db, slot.name, slot.pool.repo_root, reason, blk, extra_context, context.temp_allocator)
+	stdout_str, stderr_str, exit_code, cancelled, ran_ok := run_cmd_cancelable(
+		slot.pool.repo_root,
+		&slot.stop_flag,
+		[]string{
+			"agy",
+			"--model", AGENT_MODEL,
+			"--disable-slash-commands",
+			"--output-format", "json",
+			"--json-schema", slot.pool.audit_schema_path,
+			fmt.tprintf("--print=%s", prompt),
+		},
+		context.temp_allocator,
+	)
+	if cancelled do return false, false
+	if !ran_ok || exit_code != 0 {
+		log_agent_error(slot.name, fmt.tprintf("audit failed (exit=%d): %s", exit_code, strings.trim_space(stderr_str)))
+		vault.register_agent(db, slot.name, AGENT_MODEL, "idle", "audit error (see log)", "", role = "spec")
+		push_ui_wakeup()
+		return true, false
+	}
+
+	obj, parsed := extract_structured_object(stdout_str, context.temp_allocator)
+	if !parsed {
+		log_agent_error(slot.name, fmt.tprintf("audit JSON parse failed; stdout len=%d", len(stdout_str)))
+		vault.register_agent(db, slot.name, AGENT_MODEL, "idle", "parse error", "", role = "spec")
+		push_ui_wakeup()
+		return true, false
+	}
+
+	// Only write results if human didn't edit the block out from under us while we were auditing
+	latest_blk, still_exists := vault.read_block(db, blk.id, context.temp_allocator)
+	if !still_exists || latest_blk.blake3 != blk.blake3 {
+		vault.register_agent(db, slot.name, AGENT_MODEL, "idle", "human override (skipped)", "", role = "spec")
+		push_ui_wakeup()
+		return true, false
+	}
+
+	needs_review := pool_count(slot.pool) >= 2
+	tags_n, place_n, props_n, has_action_prop := apply_agent_response(db, slot.name, blk.id, needs_review, obj)
+	vault.set_agent_state(db, audit_key(blk.id), blk.blake3)
+
+	done_msg := fmt.tprintf("%s: %dt %dp %dprop", short_id, tags_n, place_n, props_n)
+	vault.register_agent(db, slot.name, AGENT_MODEL, "idle", done_msg, "", role = "spec")
+	push_ui_wakeup()
+	return true, has_action_prop
+}
+
+@(private)
+review_draft_proposal :: proc(slot: ^Agent_Slot, db: ^vault.DB, prop: vault.Proposal_Record) {
+	short_id := len(prop.block_id) > 8 ? prop.block_id[:8] : prop.block_id
+	vault.register_agent(db, slot.name, AGENT_MODEL, "reviewing", fmt.tprintf("reviewing %s (%s)", prop.agent, short_id), prop.block_id, role = "spec")
+	push_ui_wakeup()
+
+	blk, ok := vault.read_block(db, prop.block_id, context.temp_allocator)
+	if !ok {
+		vault.sign_off_proposal(db, prop.id, prop.agent, slot.name, false)
+		return
+	}
+
+	sb := strings.builder_make(context.temp_allocator)
+	fmt.sbprintf(&sb,
+		"You are %s, a spec agent peer-reviewing a proposal drafted by %s inside repo `%s`.\n" +
+		"DO NOT edit any files. Verify whether the proposal accurately reflects the spec block AND the real code in `%s/src/` (you may also perform read-only internet/web lookups whenever helpful).\n\n" +
+		"Spec Block (%s):\n%s\n\n" +
+		"Draft Proposal (%s by %s):\n%s\n\n",
+		slot.name, prop.agent, slot.pool.repo_root, slot.pool.repo_root, blk.id, blk.body, prop.kind, prop.agent, prop.payload,
+	)
+	append_peer_messages(&sb, db, slot.name, blk.id, 12, context.temp_allocator)
+	strings.write_string(&sb,
+		"Approve (`approved: true`) if the proposal is accurate, helpful, non-hallucinated, and faithful to the user's voice. Reject (`approved: false`) only if it is factually wrong about the codebase or unhelpful.\n" +
+		"Return ONLY JSON matching the review schema.",
+	)
+	review_prompt := strings.to_string(sb)
+
+	stdout_str, stderr_str, exit_code, cancelled, ran_ok := run_cmd_cancelable(
+		slot.pool.repo_root,
+		&slot.stop_flag,
+		[]string{
+			"agy",
+			"--model", REVIEW_MODEL,
+			"--disable-slash-commands",
+			"--output-format", "json",
+			"--json-schema", slot.pool.review_schema_path,
+			fmt.tprintf("--print=%s", review_prompt),
+		},
+		context.temp_allocator,
+	)
+	if cancelled do return
+
+	if !ran_ok || exit_code != 0 {
+		log_agent_error(slot.name, fmt.tprintf("review failed (exit=%d): %s", exit_code, strings.trim_space(stderr_str)))
+		vault.register_agent(db, slot.name, AGENT_MODEL, "idle", "review error (see log)", "", role = "spec")
+		push_ui_wakeup()
+		return
+	}
+
+	obj, parsed := extract_structured_object(stdout_str, context.temp_allocator)
+	if !parsed {
+		log_agent_error(slot.name, fmt.tprintf("review JSON parse failed; stdout len=%d", len(stdout_str)))
+		vault.register_agent(db, slot.name, AGENT_MODEL, "idle", "review parse error", "", role = "spec")
+		push_ui_wakeup()
+		return
+	}
+
+	b, is_b := obj["approved"].(json.Boolean)
+	if !is_b {
+		log_agent_error(slot.name, "review JSON missing boolean 'approved' field")
+		vault.register_agent(db, slot.name, AGENT_MODEL, "idle", "review parse error", "", role = "spec")
+		push_ui_wakeup()
+		return
+	}
+
+	approved := bool(b)
+	reason_str := ""
+	if r, is_s := obj["reason"].(json.String); is_s {
+		reason_str = strings.trim_space(r)
+	}
+	vault.sign_off_proposal(db, prop.id, prop.agent, slot.name, approved)
+	if len(reason_str) > 0 {
+		verdict := approved ? "approved" : "rejected"
+		topic := approved ? "review_ok" : "review_reject"
+		msg_body := fmt.tprintf("Peer review %s (%s): %s", verdict, prop.kind, reason_str)
+		_ = vault.post_agent_message(db, slot.name, prop.agent, prop.block_id, topic, msg_body)
+	}
+	vault.register_agent(db, slot.name, AGENT_MODEL, "idle", approved ? fmt.tprintf("signed off %s", prop.agent) : fmt.tprintf("flagged %s", prop.agent), "", role = "spec")
+	push_ui_wakeup()
+}
+
+Pending_Fix_Resolve :: struct {
+	block_id: string `json:"block_id"`,
+	blake3:   string `json:"blake3"`,
+	payload:  string `json:"payload"`,
+}
+
+@(private)
+save_pending_fix_resolve :: proc(db: ^vault.DB, block_id: string, blake3: string, payload: string) {
+	if len(block_id) == 0 {
+		vault.set_agent_state(db, "pending_fix_resolve", "")
+		return
+	}
+	rec := Pending_Fix_Resolve{
+		block_id = block_id,
+		blake3   = blake3,
+		payload  = payload,
+	}
+	if data, err := json.marshal(rec, allocator = context.temp_allocator); err == nil {
+		vault.set_agent_state(db, "pending_fix_resolve", string(data))
+	}
+}
+
+@(private)
+load_pending_fix_resolve :: proc(db: ^vault.DB, allocator := context.temp_allocator) -> (rec: Pending_Fix_Resolve, ok: bool) {
+	raw, found := vault.get_agent_state(db, "pending_fix_resolve", allocator)
+	if !found || len(strings.trim_space(raw)) == 0 do return {}, false
+	if err := json.unmarshal_string(raw, &rec, allocator = allocator); err != nil {
+		return {}, false
+	}
+	if len(rec.block_id) == 0 do return {}, false
+	return rec, true
+}
+
+@(private)
+is_block_assigned :: proc(wa: ^Work_Agent, block_id: string) -> bool {
+	if wa == nil || len(block_id) == 0 do return false
+	for bid in wa.assigned_blocks {
+		if bid == block_id do return true
+	}
+	return false
+}
+
+@(private)
+append_vault_read_context :: proc(sb: ^strings.Builder, db: ^vault.DB, exclude_block_id: string, vault_path: string, allocator := context.temp_allocator) {
+	all_blocks := vault.list_all_blocks(db, 100, allocator)
+	if len(all_blocks) > 0 {
+		fmt.sbprintf(sb, "## Vault Context (All Blocks — Read-Only)\nYou may read any vault block for context (full SQLite DB read-only at `%s` via `sqlite3 -readonly`, NEVER write directly to `vault.db`):\n", vault_path)
+		for b in all_blocks {
+			if b.id == exclude_block_id do continue
+			preview := strings.trim_space(b.body)
+			if len(preview) == 0 do continue
+			if len(preview) > 220 do preview = preview[:220]
+			if len(b.title) > 0 {
+				fmt.sbprintf(sb, "- id=%s [%s]: %s\n", b.id, b.title, preview)
+			} else {
+				fmt.sbprintf(sb, "- id=%s: %s\n", b.id, preview)
+			}
+		}
+		strings.write_byte(sb, '\n')
+	}
+}
+
+@(private)
+Work_Edit_Proposal :: struct {
+	kind:          string `json:"kind"`,
+	block_id:      string `json:"block_id"`,
+	summary:       string `json:"summary"`,
+	proposed_body: string `json:"proposed_body"`,
+	reason:        string `json:"reason"`,
+}
+
+@(private)
+Work_Delete_Proposal :: struct {
+	kind:     string `json:"kind"`,
+	block_id: string `json:"block_id"`,
+	summary:  string `json:"summary"`,
+	reason:   string `json:"reason"`,
+}
+
+@(private)
+resolve_fixed_block :: proc(wa: ^Work_Agent, db: ^vault.DB, block_id: string, expected_hash: string, proposal_payload: string) -> bool {
+	if len(block_id) == 0 do return true
+	if !is_block_assigned(wa, block_id) do return true
+
+	blk, exists := vault.read_block(db, block_id, context.temp_allocator)
+	if !exists do return true
+	if len(expected_hash) > 0 && blk.blake3 != expected_hash {
+		// Human edited the block while the fix was running; leave their edit untouched.
+		return true
+	}
+
+	short_id := len(block_id) > 8 ? block_id[:8] : block_id
+	vault.register_agent(db, wa.name, AGENT_MODEL, "implementing", fmt.tprintf("proposing update %s", short_id), block_id, role = "work", parent_agent = wa.parent_agent, assigned_blocks = wa.assigned_csv)
+	push_ui_wakeup()
+
+	sb := strings.builder_make(context.temp_allocator)
+	fmt.sbprintf(&sb,
+		"You are %s, a Specify **work agent** spawned by %s. An approved fix for the assigned Spec Block below was just implemented and built cleanly in `%s`.\n" +
+		"CRITICAL RULES:\n" +
+		"- DO NOT modify any files on disk. You may read files in `%s/src/`, read any vault blocks, and perform read-only internet/web lookups whenever helpful.\n" +
+		"- You CANNOT directly edit or delete vault blocks — your decision will be submitted as a proposal (`propose_edit` or `propose_delete`) on your assigned block for human approval (`[ga]`).\n\n" +
+		"Decisions:\n" +
+		"- `delete`: Suggest `propose_delete` for one-off complaints, bug reports, or temporary requests that no longer have durable spec value now that the fix is implemented.\n" +
+		"- `rewrite`: Suggest `propose_edit` ONLY when the block expresses a durable product requirement or design principle worth keeping in the spec, rewritten into a concise, timeless, declarative statement in the user's voice (`new_body`).\n" +
+		"  STRICTLY FORBIDDEN: NEVER write accretive status/changelog statements like \"The blocks are now named.\", \"Fixed: ...\", or \"This now works.\" If there is no timeless requirement worth keeping, choose `delete` instead.\n" +
+		"- `keep`: Choose this ONLY if the block is already a clean, concise, durable declarative spec statement matching the implemented code (or if the fix was NOT actually applied in the code).\n\n",
+		wa.name, wa.parent_agent, wa.pool.repo_root, wa.pool.repo_root,
+	)
+
+	voices := vault.sample_voice(db, 4, context.temp_allocator)
+	if len(voices) > 0 {
+		strings.write_string(&sb, "## User Voice Samples\n")
+		for v in voices {
+			fmt.sbprintf(&sb, "- %s\n", v)
+		}
+		strings.write_byte(&sb, '\n')
+	}
+
+	fmt.sbprintf(&sb, "## Assigned Spec Block (%s)\n%s\n\n## Implemented Proposal\n%s\n\nReturn ONLY the JSON object matching the schema.", block_id, blk.body, proposal_payload)
+
+	stdout_str, stderr_str, exit_code, cancelled, ran_ok := run_cmd_cancelable(
+		wa.pool.repo_root,
+		&wa.stop_flag,
+		[]string{
+			"agy",
+			"--model", REVIEW_MODEL,
+			"--disable-slash-commands",
+			"--output-format", "json",
+			"--json-schema", wa.pool.resolve_schema_path,
+			fmt.tprintf("--print=%s", strings.to_string(sb)),
+		},
+		context.temp_allocator,
+	)
+	if cancelled do return false
+	if !ran_ok || exit_code != 0 {
+		log_agent_error(wa.name, fmt.tprintf("post-fix resolve failed (exit=%d): %s", exit_code, strings.trim_space(stderr_str)))
+		return true
+	}
+
+	obj, parsed := extract_structured_object(stdout_str, context.temp_allocator)
+	if !parsed {
+		log_agent_error(wa.name, fmt.tprintf("post-fix resolve JSON parse failed; stdout len=%d", len(stdout_str)))
+		return true
+	}
+
+	// Re-check human override before emitting a proposal
+	latest_blk, still_exists := vault.read_block(db, block_id, context.temp_allocator)
+	if !still_exists || latest_blk.blake3 != blk.blake3 {
+		return true
+	}
+
+	decision, _ := obj["decision"].(json.String)
+	reason_str := ""
+	if r, ok := obj["reason"].(json.String); ok {
+		reason_str = strings.trim_space(r)
+	}
+
+	// Work agents NEVER mutate/delete blocks directly; they emit proposals on their assigned blocks for human approval ([ga]).
+	switch decision {
+	case "delete":
+		summary := len(reason_str) > 0 ? reason_str : "Remove resolved request after implementation"
+		if len(summary) > 96 do summary = summary[:96]
+		prop := Work_Delete_Proposal{
+			kind     = "propose_delete",
+			block_id = block_id,
+			summary  = summary,
+			reason   = len(reason_str) > 0 ? reason_str : "Work completed; block is a one-off request with no durable spec value.",
+		}
+		if payload_bytes, merr := json.marshal(prop, allocator = context.temp_allocator); merr == nil {
+			_ = vault.create_proposal(db, "propose_delete", wa.name, block_id, string(payload_bytes), "pending", context.temp_allocator)
+		}
+		vault.set_agent_state(db, audit_key(block_id), blk.blake3)
+	case "rewrite":
+		if nb, ok := obj["new_body"].(json.String); ok {
+			trimmed := strings.trim_space(nb)
+			if len(trimmed) > 0 && trimmed != strings.trim_space(blk.body) {
+				summary := len(reason_str) > 0 ? reason_str : "Update spec block to reflect completed work"
+				if len(summary) > 96 do summary = summary[:96]
+				prop := Work_Edit_Proposal{
+					kind          = "propose_edit",
+					block_id      = block_id,
+					summary       = summary,
+					proposed_body = trimmed,
+					reason        = reason_str,
+				}
+				if payload_bytes, merr := json.marshal(prop, allocator = context.temp_allocator); merr == nil {
+					_ = vault.create_proposal(db, "propose_edit", wa.name, block_id, string(payload_bytes), "pending", context.temp_allocator)
+				}
+			}
+		}
+		vault.set_agent_state(db, audit_key(block_id), blk.blake3)
+	case "keep":
+		vault.set_agent_state(db, audit_key(block_id), blk.blake3)
+	}
+	return true
+}
+
+@(private)
+create_work_worktree :: proc(repo_root: string, wa_name: string, short_id: string, stop_flag: ^bool, allocator := context.temp_allocator) -> (wt_path: string, branch_name: string, err_msg: string, cancelled: bool, ok: bool) {
+	wt_root := fmt.tprintf("%s/.worktrees", repo_root)
+	_ = os.make_directory_all(wt_root)
+
+	id_part := len(short_id) > 0 ? short_id : "work"
+	wt_path = fmt.aprintf("%s/%s", wt_root, wa_name, allocator = allocator)
+	branch_name = fmt.aprintf("specify/%s-%s", wa_name, id_part, allocator = allocator)
+
+	// Best-effort removal if a stale worktree directory survived a crash
+	if os.exists(wt_path) {
+		_, _, _, rm_cancelled, _ := run_cmd_cancelable(
+			repo_root,
+			stop_flag,
+			[]string{"git", "worktree", "remove", "--force", wt_path},
+			context.temp_allocator,
+		)
+		if rm_cancelled do return "", "", "", true, false
+	}
+
+	stdout_str, stderr_str, exit_code, add_cancelled, ran_ok := run_cmd_cancelable(
+		repo_root,
+		stop_flag,
+		[]string{"git", "worktree", "add", "-b", branch_name, wt_path, "HEAD"},
+		context.temp_allocator,
+	)
+	if add_cancelled do return "", "", "", true, false
+	if !ran_ok || exit_code != 0 {
+		msg := strings.trim_space(stderr_str)
+		if len(msg) == 0 do msg = strings.trim_space(stdout_str)
+		return "", "", strings.clone(msg, allocator), false, false
+	}
+	return wt_path, branch_name, "", false, true
+}
+
+@(private)
+cleanup_work_worktree :: proc(repo_root: string, wt_path: string, branch_name: string, delete_branch: bool) {
+	no_stop := false
+	if len(wt_path) > 0 {
+		_, _, _, _, _ = run_cmd_cancelable(
+			repo_root,
+			&no_stop,
+			[]string{"git", "worktree", "remove", "--force", wt_path},
+			context.temp_allocator,
+		)
+	}
+	if delete_branch && len(branch_name) > 0 {
+		_, _, _, _, _ = run_cmd_cancelable(
+			repo_root,
+			&no_stop,
+			[]string{"git", "branch", "-D", branch_name},
+			context.temp_allocator,
+		)
+	}
+}
+
+@(private)
+has_conflicting_dirty_files :: proc(repo_root: string, branch_name: string, stop_flag: ^bool) -> (conflict_file: string, has_conflict: bool, ok: bool) {
+	dirty_out, _, dirty_code, _, dirty_ok := run_cmd_cancelable(
+		repo_root,
+		stop_flag,
+		[]string{"git", "diff", "--name-only", "HEAD"},
+		context.temp_allocator,
+	)
+	if !dirty_ok || dirty_code != 0 do return "", false, false
+	dirty_trimmed := strings.trim_space(dirty_out)
+	if len(dirty_trimmed) == 0 do return "", false, true
+
+	branch_out, _, branch_code, _, branch_ok := run_cmd_cancelable(
+		repo_root,
+		stop_flag,
+		[]string{"git", "diff", "--name-only", fmt.tprintf("HEAD..%s", branch_name)},
+		context.temp_allocator,
+	)
+	if !branch_ok || branch_code != 0 do return "", false, false
+	branch_trimmed := strings.trim_space(branch_out)
+	if len(branch_trimmed) == 0 do return "", false, true
+
+	dirty_lines := strings.split_lines(dirty_trimmed, context.temp_allocator)
+	branch_lines := strings.split_lines(branch_trimmed, context.temp_allocator)
+	for d in dirty_lines {
+		dt := strings.trim_space(d)
+		if len(dt) == 0 do continue
+		for b in branch_lines {
+			bt := strings.trim_space(b)
+			if len(bt) > 0 && dt == bt {
+				return dt, true, true
+			}
+		}
+	}
+	return "", false, true
+}
+
+@(private)
+land_work_worktree :: proc(pool: ^Pool, wa: ^Work_Agent, wt_path: string, branch_name: string, short_id: string) -> (landed: bool, preserve_branch: bool, cancelled: bool) {
+	// a) Commit any uncommitted edits in the worktree
+	status_out, status_err, status_code, status_cancelled, status_ok := run_cmd_cancelable(
+		wt_path,
+		&wa.stop_flag,
+		[]string{"git", "status", "--porcelain"},
+		context.temp_allocator,
+	)
+	if status_cancelled do return false, false, true
+	if !status_ok || status_code != 0 {
+		log_agent_error(wa.name, fmt.tprintf("worktree status failed (exit=%d): %s", status_code, strings.trim_space(status_err)))
+		return false, true, false
+	}
+
+	if len(strings.trim_space(status_out)) > 0 {
+		_, add_err, add_code, add_cancelled, add_ok := run_cmd_cancelable(
+			wt_path,
+			&wa.stop_flag,
+			[]string{"git", "add", "-A"},
+			context.temp_allocator,
+		)
+		if add_cancelled do return false, false, true
+		if !add_ok || add_code != 0 {
+			log_agent_error(wa.name, fmt.tprintf("worktree git add failed (exit=%d): %s", add_code, strings.trim_space(add_err)))
+			return false, true, false
+		}
+
+		commit_msg := fmt.tprintf("specify: %s (%s)", wa.name, short_id)
+		c_out, c_err, c_code, c_cancelled, c_ok := run_cmd_cancelable(
+			wt_path,
+			&wa.stop_flag,
+			[]string{"git", "commit", "-m", commit_msg},
+			context.temp_allocator,
+		)
+		if c_cancelled do return false, false, true
+		if !c_ok || c_code != 0 {
+			msg := strings.trim_space(c_err)
+			if len(msg) == 0 do msg = strings.trim_space(c_out)
+			log_agent_error(wa.name, fmt.tprintf("worktree git commit failed (exit=%d): %s", c_code, msg))
+			return false, true, false
+		}
+	}
+
+	// b) Verify whether branch_name has commits ahead of repo_root's HEAD
+	rev_range := fmt.tprintf("HEAD..%s", branch_name)
+	cnt_out, cnt_err, cnt_code, cnt_cancelled, cnt_ok := run_cmd_cancelable(
+		pool.repo_root,
+		&wa.stop_flag,
+		[]string{"git", "rev-list", "--count", rev_range},
+		context.temp_allocator,
+	)
+	if cnt_cancelled do return false, false, true
+	if !cnt_ok || cnt_code != 0 {
+		log_agent_error(wa.name, fmt.tprintf("git rev-list failed for %s (exit=%d): %s", branch_name, cnt_code, strings.trim_space(cnt_err)))
+		return false, true, false
+	}
+	ahead, parsed := strconv.parse_int(strings.trim_space(cnt_out))
+	if !parsed {
+		log_agent_error(wa.name, fmt.tprintf("failed to parse rev-list count '%s' for %s", strings.trim_space(cnt_out), branch_name))
+		return false, true, false
+	}
+	if ahead == 0 {
+		return true, false, false
+	}
+
+	// c) Serialize landing into repo_root and hot-reloading
+	sync.mutex_lock(&pool.land_mu)
+	defer sync.mutex_unlock(&pool.land_mu)
+
+	if sync.atomic_load(&wa.stop_flag) do return false, false, true
+
+	// Use non-cancelable flag during the atomic merge/abort/build sequence so repo_root is never left half-merged
+	no_stop := false
+	pre_head_out, _, pre_head_code, _, pre_head_ok := run_cmd_cancelable(
+		pool.repo_root,
+		&no_stop,
+		[]string{"git", "rev-parse", "HEAD"},
+		context.temp_allocator,
+	)
+	pre_head := (pre_head_ok && pre_head_code == 0) ? strings.trim_space(pre_head_out) : ""
+
+	// d) Check for conflicting dirty tracked changes in repo_root before merging
+	if conflict_file, has_conflict, check_ok := has_conflicting_dirty_files(pool.repo_root, branch_name, &no_stop); check_ok && has_conflict {
+		log_agent_error(wa.name, fmt.tprintf("cannot land %s: dirty tracked file '%s' in repo conflicts with branch (preserved)", branch_name, conflict_file))
+		return false, true, false
+	}
+
+	// Attempt fast-forward merge first, then fall back to normal merge
+	_, _, ff_code, _, ff_ok := run_cmd_cancelable(
+		pool.repo_root,
+		&no_stop,
+		[]string{"git", "merge", "--ff-only", branch_name},
+		context.temp_allocator,
+	)
+	if !ff_ok || ff_code != 0 {
+		m_out, m_err, m_code, _, m_ok := run_cmd_cancelable(
+			pool.repo_root,
+			&no_stop,
+			[]string{"git", "merge", "--no-edit", branch_name},
+			context.temp_allocator,
+		)
+		if !m_ok || m_code != 0 {
+			// e) Abort failed merge and preserve branch for inspection
+			_, _, _, _, _ = run_cmd_cancelable(
+				pool.repo_root,
+				&no_stop,
+				[]string{"git", "merge", "--abort"},
+				context.temp_allocator,
+			)
+			msg := strings.trim_space(m_err)
+			if len(msg) == 0 do msg = strings.trim_space(m_out)
+			log_agent_error(wa.name, fmt.tprintf("merge conflict/failure for %s (branch preserved): %s", branch_name, msg))
+			return false, true, false
+		}
+	}
+
+	// f) Rebuild shaders if shaders/ changed in the merged diff, then rebuild app for live hot-reload
+	if len(pre_head) > 0 {
+		s_out, _, s_code, _, s_ok := run_cmd_cancelable(
+			pool.repo_root,
+			&no_stop,
+			[]string{"git", "diff", "--name-only", fmt.tprintf("%s..HEAD", pre_head), "--", "shaders/"},
+			context.temp_allocator,
+		)
+		if s_ok && s_code == 0 && len(strings.trim_space(s_out)) > 0 {
+			bs_out, bs_err, bs_code, _, bs_ok := run_cmd_cancelable(
+				pool.repo_root,
+				&no_stop,
+				[]string{"./build.sh", "shaders"},
+				context.temp_allocator,
+			)
+			if !bs_ok || bs_code != 0 {
+				msg := strings.trim_space(bs_err)
+				if len(msg) == 0 do msg = strings.trim_space(bs_out)
+				log_agent_error(wa.name, fmt.tprintf("post-land shader build failed (exit=%d): %s", bs_code, msg))
+				return false, false, false
+			}
+		}
+	}
+
+	ba_out, ba_err, ba_code, _, ba_ok := run_cmd_cancelable(
+		pool.repo_root,
+		&no_stop,
+		[]string{"./build.sh", "app"},
+		context.temp_allocator,
+	)
+	if !ba_ok || ba_code != 0 {
+		msg := strings.trim_space(ba_err)
+		if len(msg) == 0 do msg = strings.trim_space(ba_out)
+		log_agent_error(wa.name, fmt.tprintf("post-land app build failed (exit=%d): %s", ba_code, msg))
+		return false, false, false
+	}
+
+	return true, false, false
+}
+
+@(private)
+execute_approved_action :: proc(wa: ^Work_Agent, db: ^vault.DB) -> (completed: bool) {
+	act := wa.action
+	blk, _ := vault.read_block(db, act.block_id, context.temp_allocator)
+	short_id := len(act.block_id) > 8 ? act.block_id[:8] : act.block_id
+	vault.register_agent(db, wa.name, AGENT_MODEL, "implementing", fmt.tprintf("implementing %s", short_id), act.block_id, role = "work", parent_agent = wa.parent_agent, assigned_blocks = wa.assigned_csv)
+	push_ui_wakeup()
+
+	wt_path, branch_name, wt_err, wt_cancelled, wt_ok := create_work_worktree(
+		wa.pool.repo_root,
+		wa.name,
+		short_id,
+		&wa.stop_flag,
+		context.temp_allocator,
+	)
+	if wt_cancelled do return false
+	if !wt_ok {
+		log_agent_error(wa.name, fmt.tprintf("failed to create worktree for %s: %s", short_id, wt_err))
+		vault.delete_work_job(db, wa.job_id)
+		push_ui_wakeup()
+		return true
+	}
+
+	preserve_branch := false
+	defer cleanup_work_worktree(wa.pool.repo_root, wt_path, branch_name, !preserve_branch)
+
+	if len(blk.id) > 0 {
+		vault.set_agent_state(db, audit_key(blk.id), blk.blake3)
+	}
+
+	sb := strings.builder_make(context.temp_allocator)
+	fmt.sbprintf(&sb,
+		"You are %s, a Specify **work agent** spawned by spec agent %s for repo `%s` (isolated git worktree `%s`, branch `%s`).\n" +
+		"Assigned block(s) for proposal-only updates: %s\n" +
+		"CAPABILITIES & RULES:\n" +
+		"- You may read any vault blocks for context (summary below, plus read-only SQLite access to `%s`).\n" +
+		"- You may use read-only internet/web lookups whenever helpful for documentation, APIs, or external references.\n" +
+		"- NEVER directly edit or delete vault blocks in `vault.db` — after you finish the code work, you will suggest any block updates as proposals for human approval (`[ga]`).\n\n" +
+		"Spec Block (%s):\n%s\n\n" +
+		"Approved Proposal:\n%s\n\n",
+		wa.name, wa.parent_agent, wa.pool.repo_root, wt_path, branch_name, wa.assigned_csv, wa.pool.vault_path, act.block_id, blk.body, act.payload_json,
+	)
+	target_bid := len(blk.id) > 0 ? blk.id : act.block_id
+	append_vault_read_context(&sb, db, target_bid, wa.pool.vault_path, context.temp_allocator)
+	append_peer_messages(&sb, db, wa.name, target_bid, 12, context.temp_allocator)
+	fmt.sbprintf(&sb,
+		"Instructions:\n" +
+		"1. Implement the approved change cleanly inside your isolated git worktree `%s` (do NOT edit files directly in `%s`).\n" +
+		"2. If `src/vault` changed, run `odin test src/vault -collection:specify=src` inside `%s`.\n" +
+		"3. If `shaders/` changed, run `./build.sh shaders` inside `%s`.\n" +
+		"4. Run `./build.sh app` inside `%s` to verify the build (do NOT change `src/shared/host_api.odin` or `src/host/main.odin`). Specify will automatically land your worktree changes back into `%s` and hot-reload the live window when you finish.",
+		wt_path, wa.pool.repo_root, wt_path, wt_path, wt_path, wa.pool.repo_root,
+	)
+	exec_prompt := strings.to_string(sb)
+
+	_, stderr_str, exit_code, cancelled, ran_ok := run_cmd_cancelable(
+		wt_path,
+		&wa.stop_flag,
+		[]string{
+			"agy",
+			"--model", AGENT_MODEL,
+			"--dangerously-skip-permissions",
+			"--disable-slash-commands",
+			fmt.tprintf("--print=%s", exec_prompt),
+		},
+		context.temp_allocator,
+	)
+	if cancelled do return false
+	if ran_ok && exit_code == 0 {
+		vault.register_agent(db, wa.name, AGENT_MODEL, "implementing", fmt.tprintf("landing %s", short_id), act.block_id, role = "work", parent_agent = wa.parent_agent, assigned_blocks = wa.assigned_csv)
+		push_ui_wakeup()
+
+		landed, keep_branch, land_cancelled := land_work_worktree(wa.pool, wa, wt_path, branch_name, short_id)
+		if keep_branch {
+			preserve_branch = true
+		}
+		if land_cancelled do return false
+		if landed {
+			if len(blk.id) > 0 {
+				vault.set_agent_state(db, fmt.tprintf("executed_action:%s", blk.id), blk.blake3)
+			}
+			// Transition persisted job to "resolve" ONLY after land_work_worktree succeeds so a
+			// hot reload mid-resolve resumes directly in post-fix resolution without re-executing!
+			_ = vault.update_work_job_phase(db, wa.job_id, "resolve", blk.blake3)
+			if !resolve_fixed_block(wa, db, act.block_id, blk.blake3, act.payload_json) {
+				return false
+			}
+			vault.delete_work_job(db, wa.job_id)
+		} else {
+			vault.delete_work_job(db, wa.job_id)
+		}
+	} else {
+		vault.delete_work_job(db, wa.job_id)
+		log_agent_error(wa.name, fmt.tprintf("implement failed (exit=%d): %s", exit_code, strings.trim_space(stderr_str)))
+	}
+	push_ui_wakeup()
+	return true
+}
+
+@(private)
+work_agent_thread_main :: proc(wa: ^Work_Agent) {
+	context = runtime.default_context()
+	defer {
+		sync.atomic_store(&wa.finished, true)
+		push_ui_wakeup()
+	}
+
+	db, ok := vault.open(wa.pool.vault_path)
+	if !ok {
+		log_agent_error(wa.name, "failed to open vault.db")
+		return
+	}
+	defer {
+		vault.unregister_agent(db, wa.name)
+		vault.close(db)
+		push_ui_wakeup()
+	}
+
+	primary_bid := wa.job_kind == .Execute_Action ? wa.action.block_id : wa.pending_res.block_id
+	short_id := len(primary_bid) > 8 ? primary_bid[:8] : primary_bid
+	vault.register_agent(db, wa.name, AGENT_MODEL, "implementing", fmt.tprintf("queued %s", short_id), primary_bid, role = "work", parent_agent = wa.parent_agent, assigned_blocks = wa.assigned_csv)
+	push_ui_wakeup()
+
+	// Acquire scoped write-proposal locks on assigned blocks (taking over __fix_pending__ if present)
+	locked := false
+	if len(wa.assigned_blocks) > 0 {
+		for !sync.atomic_load(&wa.stop_flag) {
+			if vault.try_lock_blocks(db, wa.assigned_blocks[:], wa.name, allow_fix_handoff = true) {
+				locked = true
+				break
+			}
+			time.sleep(200 * time.Millisecond)
+		}
+		if !locked {
+			return
+		}
+	}
+
+	keep_fix_lock := false
+	defer {
+		if locked {
+			vault.unlock_blocks(db, wa.assigned_blocks[:], wa.name)
+			if keep_fix_lock {
+				// Preserve __fix_pending__ on ALL assigned blocks across hot reload so secondary locks never drop!
+				for bid in wa.assigned_blocks {
+					if len(bid) > 0 {
+						vault.set_fix_pending_lock(db, bid)
+					}
+				}
+			}
+		}
+	}
+
+	switch wa.job_kind {
+	case .Execute_Action:
+		if !execute_approved_action(wa, db) {
+			keep_fix_lock = true
+		}
+	case .Resolve_Pending_Fix:
+		if !resolve_fixed_block(wa, db, wa.pending_res.block_id, wa.pending_res.blake3, wa.pending_res.payload) {
+			keep_fix_lock = true
+		} else {
+			vault.delete_work_job(db, wa.job_id)
+		}
+	}
+}
+
+@(private)
+agent_thread_main :: proc(slot: ^Agent_Slot) {
+	context = runtime.default_context()
+
+	db, ok := vault.open(slot.pool.vault_path)
+	if !ok {
+		log_agent_error(slot.name, "failed to open vault.db")
+		return
+	}
+	defer {
+		vault.unregister_agent(db, slot.name)
+		vault.close(db)
+		push_ui_wakeup()
+	}
+
+	vault.register_agent(db, slot.name, AGENT_MODEL, "idle", "ready", "", role = "spec")
+	push_ui_wakeup()
+
+	// Slight stagger per slot so agents don't stampede SQLite simultaneously on startup
+	time.sleep(time.Duration(slot.slot_idx * 120) * time.Millisecond)
+
+	for !sync.atomic_load(&slot.stop_flag) {
+		free_all(context.temp_allocator)
+
+		// 1. Coordinator spec agent (slot 0) reaps finished work agents, restores persisted work_jobs once per reload, and dispatches new work agents
+		if slot.slot_idx == 0 {
+			reap_finished_work_agents(slot.pool)
+
+			if !slot.pool.restored_work_jobs {
+				slot.pool.restored_work_jobs = true
+				// Migrate any legacy single-key pending_fix_resolve entry into work_jobs
+				if legacy_res, has_legacy := load_pending_fix_resolve(db, context.temp_allocator); has_legacy {
+					vault.set_agent_state(db, "pending_fix_resolve", "")
+					assigned := collect_assigned_blocks(legacy_res.block_id, legacy_res.payload, context.temp_allocator)
+					csv := strings.join(assigned[:], ",", context.temp_allocator)
+					_ = vault.enqueue_work_job(db, "resolve", slot.name, legacy_res.block_id, legacy_res.blake3, csv, 0, "approve_action", "", legacy_res.payload)
+				}
+				// Re-spawn a Work_Agent for EVERY persisted work_job so hot reloads never drop active work!
+				jobs := vault.list_work_jobs(db, context.temp_allocator)
+				for job in jobs {
+					parent := len(job.parent_agent) > 0 ? job.parent_agent : slot.name
+					if job.phase == "resolve" {
+						pending := Pending_Fix_Resolve{
+							block_id = job.block_id,
+							blake3   = job.blake3,
+							payload  = job.payload_json,
+						}
+						spawn_work_agent_resolve(slot.pool, parent, pending, job.id, job.assigned_blocks)
+					} else {
+						act := vault.Human_Action{
+							seq          = job.action_seq,
+							kind         = job.action_kind,
+							block_id     = job.block_id,
+							human_text   = job.human_text,
+							payload_json = job.payload_json,
+						}
+						spawn_work_agent_action(slot.pool, parent, act, job.id, job.assigned_blocks)
+					}
+				}
+				if len(jobs) > 0 do continue
+			}
+
+			last_seq := parse_last_seq(db)
+			actions := vault.read_actions_since(db, last_seq, 100, context.temp_allocator)
+			handled := false
+			for act, act_idx in actions {
+				if act.kind == "approve_action" {
+					// Automatic deduplication: if a newer approve_action exists for this exact block_id, skip the stale earlier one!
+					has_newer_for_block := false
+					if len(act.block_id) > 0 {
+						for j := act_idx + 1; j < len(actions); j += 1 {
+							if actions[j].kind == "approve_action" && actions[j].block_id == act.block_id {
+								has_newer_for_block = true
+								break
+							}
+						}
+					}
+					if has_newer_for_block {
+						save_last_seq(db, act.seq)
+						continue
+					}
+					// Skip if block was deleted or this exact block hash was already executed
+					if len(act.block_id) > 0 {
+						blk, exists := vault.read_block(db, act.block_id, context.temp_allocator)
+						if !exists {
+							save_last_seq(db, act.seq)
+							continue
+						}
+						if exec_hash, has_exec := vault.get_agent_state(db, fmt.tprintf("executed_action:%s", act.block_id), context.temp_allocator); has_exec && exec_hash == blk.blake3 {
+							save_last_seq(db, act.seq)
+							continue
+						}
+					}
+					// Persist the work job BEFORE advancing agy_last_seq so hot reload resumes it cleanly!
+					blk_hash := ""
+					if len(act.block_id) > 0 {
+						if b_cur, ok_b := vault.read_block(db, act.block_id, context.temp_allocator); ok_b {
+							blk_hash = b_cur.blake3
+						}
+					}
+					assigned_list := collect_assigned_blocks(act.block_id, act.payload_json, context.temp_allocator)
+					assigned_csv := strings.join(assigned_list[:], ",", context.temp_allocator)
+					job_id := vault.enqueue_work_job(db, "execute", slot.name, act.block_id, blk_hash, assigned_csv, act.seq, act.kind, act.human_text, act.payload_json)
+					save_last_seq(db, act.seq)
+					spawn_work_agent_action(slot.pool, slot.name, act, job_id, assigned_csv)
+					short_id := len(act.block_id) > 8 ? act.block_id[:8] : act.block_id
+					vault.register_agent(db, slot.name, AGENT_MODEL, "idle", fmt.tprintf("spawned work (%s)", short_id), "", role = "spec")
+					push_ui_wakeup()
+					handled = true
+					break
+				} else if act.kind == "answer_questions" && len(act.block_id) > 0 {
+					if vault.try_lock_block(db, act.block_id, slot.name) {
+						keep_lock := false
+						defer if !keep_lock do vault.unlock_block(db, act.block_id, slot.name)
+						if blk, bok := vault.read_block(db, act.block_id, context.temp_allocator); bok {
+							extra := fmt.tprintf("User answered your questions:\nAnswer: %s\nOriginal questions: %s", act.human_text, act.payload_json)
+							if done, hold := audit_block(slot, db, "answer_questions", blk, extra); done {
+								keep_lock = hold
+								save_last_seq(db, act.seq)
+							}
+						} else {
+							save_last_seq(db, act.seq)
+						}
+						handled = true
+						break
+					}
+				} else if act.kind == "comment_proposal" && len(act.block_id) > 0 {
+					if vault.try_lock_block(db, act.block_id, slot.name) {
+						keep_lock := false
+						defer if !keep_lock do vault.unlock_block(db, act.block_id, slot.name)
+						if blk, bok := vault.read_block(db, act.block_id, context.temp_allocator); bok {
+							extra := fmt.tprintf("User commented on your prior proposal:\nComment: %s\nPrior proposal: %s", act.human_text, act.payload_json)
+							if done, hold := audit_block(slot, db, "comment_proposal", blk, extra); done {
+								keep_lock = hold
+								save_last_seq(db, act.seq)
+							}
+						} else {
+							save_last_seq(db, act.seq)
+						}
+						handled = true
+						break
+					}
+				} else {
+					save_last_seq(db, act.seq)
+				}
+			}
+			if handled do continue
+		}
+
+		// 2. Manual trigger (<Space>a / :agent) — any free agent grabs it
+		if sync.atomic_exchange(&slot.pool.trigger_flag, false) {
+			sync.mutex_lock(&slot.pool.mu)
+			blk_id := strings.clone(shared.get_fixed_str(slot.pool.trigger_block_buf[:], slot.pool.trigger_block_len), context.temp_allocator)
+			sync.mutex_unlock(&slot.pool.mu)
+			if len(blk_id) > 0 && vault.try_lock_block(db, blk_id, slot.name) {
+				keep_lock := false
+				defer if !keep_lock do vault.unlock_block(db, blk_id, slot.name)
+				if blk, bok := vault.read_block(db, blk_id, context.temp_allocator); bok {
+					_, keep_lock = audit_block(slot, db, "manual_audit", blk)
+					continue
+				}
+			}
+		}
+
+		// 3. Peer Review & Sign-off (per 01M8PG7W): check for another agent's draft proposal!
+		drafts := vault.list_draft_proposals(db, slot.name, context.temp_allocator)
+		reviewed_one := false
+		for d in drafts {
+			review_lock_key := fmt.tprintf("review:%s", d.id)
+			if vault.try_lock_block(db, review_lock_key, slot.name) {
+				defer vault.unlock_block(db, review_lock_key, slot.name)
+				review_draft_proposal(slot, db, d)
+				reviewed_one = true
+				break
+			}
+		}
+		if reviewed_one do continue
+
+		// 4. Parallel Spec↔Code Audit: claim an unaudited block with exclusive lock so agents never collide!
+		now := vault.now_ms()
+		all_blocks := vault.list_all_blocks(db, 100, context.temp_allocator)
+		audited_one := false
+		for blk in all_blocks {
+			if len(strings.trim_space(blk.body)) < 4 do continue
+			if now - blk.updated_at < 2500 do continue
+			last_hash, has_audited := vault.get_agent_state(db, audit_key(blk.id), context.temp_allocator)
+			if has_audited && last_hash == blk.blake3 do continue
+
+			if vault.try_lock_block(db, blk.id, slot.name) {
+				keep_lock := false
+				defer if !keep_lock do vault.unlock_block(db, blk.id, slot.name)
+				// Re-check hash after taking lock in case another agent just finished it
+				lh2, ha2 := vault.get_agent_state(db, audit_key(blk.id), context.temp_allocator)
+				if !(ha2 && lh2 == blk.blake3) {
+					_, keep_lock = audit_block(slot, db, "spec_code_audit", blk)
+					audited_one = true
+				}
+				break
+			}
+		}
+		if audited_one do continue
+
+		time.sleep(350 * time.Millisecond)
+	}
+}
