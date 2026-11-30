@@ -42,12 +42,13 @@ SCHEMA_JSON := [Schema]string{
 }`,
 	.Triage = `{
   "type": "object", "additionalProperties": false,
-  "required": ["outcome", "page", "quote", "question", "options", "summary", "target_repo", "note"],
+  "required": ["outcome", "page", "quote", "question", "suggestion", "options", "summary", "target_repo", "note"],
   "properties": {
-    "outcome": { "type": "string", "enum": ["bug", "gap", "resolved"] },
+    "outcome": { "type": "string", "enum": ["bug", "gap", "spec_change", "resolved"] },
     "page": { "type": "string" },
     "quote": { "type": "string" },
     "question": { "type": "string" },
+    "suggestion": { "type": "string" },
     "options": { "type": "array", "items": { "type": "string" } },
     "summary": { "type": "string" },
     "target_repo": { "type": "string" },
@@ -324,6 +325,8 @@ triage_report :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
 	strings.write_string(&sb,
 		"Find out whether a page already settles the expected behavior, reading the pages and the code:\n" +
 		"- `bug`: a page states the expected behavior and the code violates it. Give that `page` (slug), `quote` (exact text of the statement), a `summary` of the fix and `target_repo` (absolute path).\n" +
+		"- `spec_change`: a page states the expected behavior and the code already follows it faithfully, so changing the behavior requires changing the spec. " +
+		"Give that `page` (slug), `quote` (exact text of the statement), a concrete `suggestion` for how to update the spec, and `options` when natural.\n" +
 		"- `gap`: no page settles it, so an implementer chose. Give the `page` where the answer belongs, a `quote` (exact nearby text to anchor to, may be empty), " +
 		"and the `question` the user should decide, with `options` when natural.\n" +
 		"- `resolved`: already fixed, not reproducible, or not actionable.\n" +
@@ -364,6 +367,17 @@ triage_report :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
 			return true
 		}
 		vault.set_report(db, rep.id, "resolved", fmt.tprintf("%s (couldn't locate the page or repo to fix)", note), slug)
+	case "spec_change":
+		if !page_ok {
+			vault.set_report(db, rep.id, "resolved", fmt.tprintf("%s (no page to suggest a spec change on: %s)", note, slug), "")
+			return true
+		}
+		suggestion := json_str(obj, "suggestion")
+		if len(suggestion) == 0 do suggestion = json_str(obj, "question")
+		if len(suggestion) == 0 do suggestion = note
+		body := fmt.tprintf("From your report \"%s\": %s", rep.body, suggestion)
+		cid := vault.add_comment(db, slug, section_key, quote, "suggestion", body, json_strs(obj, "options"), slot.name)
+		vault.set_report(db, rep.id, "spec_change", note, slug, cid)
 	case "gap":
 		if !page_ok {
 			vault.set_report(db, rep.id, "resolved", fmt.tprintf("%s (no page to ask on: %s)", note, slug), "")
