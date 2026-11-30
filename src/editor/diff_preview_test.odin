@@ -91,3 +91,17 @@ test_ensure_range_visible_accounts_for_extra_bottom :: proc(t: ^testing.T) {
 	// Should have scrolled down so the 100px preview below line 6 fits in the 220px viewport.
 	testing.expect(t, b.scroll_y > 0)
 }
+
+@(test)
+test_layout_diff_preview_insertion_only :: proc(t: ^testing.T) {
+	m_reg := ui.Font_Metrics{line_height = 20, cell_w = 10}
+	m_sm := ui.Font_Metrics{line_height = 16, cell_w = 8}
+
+	opts := [?]string{"New paragraph added from answer."}
+	l := layout_diff_preview("", opts[:], 600, m_reg, m_sm)
+	testing.expect_value(t, l.opt_count, 1)
+	testing.expect_value(t, len(l.lines), 1)
+	testing.expect_value(t, l.lines[0].kind, Diff_Line_Kind.Added)
+	testing.expect_value(t, l.lines[0].prefix, "+ ")
+	testing.expect_value(t, l.lines[0].text, "New paragraph added from answer.")
+}

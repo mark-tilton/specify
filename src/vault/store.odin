@@ -123,7 +123,7 @@ CREATE TABLE IF NOT EXISTS provider_usage (
 `
 
 // Comment kinds that must be settled by the human before work starts on their section.
-BLOCKING_KINDS :: []string{"question", "contradiction"}
+BLOCKING_KINDS :: []string{"question", "contradiction", "edit"}
 
 is_blocking_kind :: proc(kind: string) -> bool {
 	for k in BLOCKING_KINDS {
@@ -137,9 +137,9 @@ Comment :: struct {
 	page:           string,
 	section:        string,
 	quote:          string,
-	kind:           string, // grammar | structure | note | suggestion | question | decision | duplicate | work | answer | contradiction
+	kind:           string, // grammar | structure | note | suggestion | edit | question | decision | duplicate | work | answer | contradiction
 	body:           string,
-	options:        string, // newline-separated choices for a question
+	options:        string, // newline-separated choices, or exact replacement text for edit
 	status:         string, // open | answered | approved | dismissed | resolved
 	author:         string,
 	job_id:         i64,
@@ -152,7 +152,7 @@ Reply :: struct {
 	id:         i64,
 	comment_id: i64,
 	author:     string,
-	role:       string, // human | agent
+	role:       string, // human | answer | agent
 	body:       string,
 	created_at: i64,
 }
@@ -497,7 +497,7 @@ open_comment_counts :: proc(db: ^DB, allocator := context.allocator) -> [dynamic
 }
 
 count_blocking_comments :: proc(db: ^DB, page, section: string) -> int {
-	stmt := prepare(db, "SELECT COUNT(*) FROM comments WHERE status = 'open' AND page = ?1 AND section = ?2 AND kind IN ('question', 'contradiction');")
+	stmt := prepare(db, "SELECT COUNT(*) FROM comments WHERE status = 'open' AND page = ?1 AND section = ?2 AND kind IN ('question', 'contradiction', 'edit');")
 	if stmt == nil do return 0
 	defer sqlite3_finalize(stmt)
 	bind_str(stmt, 1, page)
@@ -522,6 +522,15 @@ set_comment_awaiting :: proc(db: ^DB, id: i64, awaiting: bool) {
 	_ = exec_args(db, "UPDATE comments SET awaiting_agent = ?2, updated_at = ?3 WHERE id = ?1;", id, awaiting, now_ms())
 }
 
+// Turns an open comment (typically an answered question) into an edit request for y/n approval.
+set_comment_edit_request :: proc(db: ^DB, id: i64, quote, body, replacement, author: string) {
+	_ = exec_args(
+		db,
+		"UPDATE comments SET kind = 'edit', quote = ?2, body = ?3, options = ?4, author = ?5, awaiting_agent = 0, updated_at = ?6 WHERE id = ?1 AND status = 'open';",
+		id, quote, body, replacement, author, now_ms(),
+	)
+}
+
 // Re-anchors a comment after its quoted text moved to another section.
 set_comment_section :: proc(db: ^DB, id: i64, section: string) {
 	_ = exec_args(db, "UPDATE comments SET section = ?2 WHERE id = ?1;", id, section)
@@ -532,7 +541,7 @@ add_reply :: proc(db: ^DB, comment_id: i64, author, role, body: string) -> i64 {
 		return 0
 	}
 	id := sqlite3_last_insert_rowid(db)
-	set_comment_awaiting(db, comment_id, role == "human")
+	set_comment_awaiting(db, comment_id, role == "human" || role == "answer")
 	return id
 }
 
@@ -636,7 +645,7 @@ claim_job :: proc(db: ^DB, agent: string, allocator := context.allocator) -> (jo
 		   AND NOT EXISTS (SELECT 1 FROM jobs r WHERE r.status = 'running' AND r.page = j.page)
 		   AND (j.report_id = 0 OR NOT EXISTS (
 		     SELECT 1 FROM comments c
-		     WHERE c.status = 'open' AND c.page = j.page AND c.section = j.section AND c.kind IN ('question', 'contradiction')
+		     WHERE c.status = 'open' AND c.page = j.page AND c.section = j.section AND c.kind IN ('question', 'contradiction', 'edit')
 		   ))
 		   ORDER BY id LIMIT 1)
 		 RETURNING ` + JOB_COLS + ";")

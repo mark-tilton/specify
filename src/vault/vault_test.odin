@@ -252,3 +252,43 @@ test_bug_job_waits_for_questions :: proc(t: ^testing.T) {
 	testing.expect(t, bug_ok)
 	testing.expect_value(t, bug_job.id, bug_jid)
 }
+
+@(test)
+test_question_answer_edit_request_flow :: proc(t: ^testing.T) {
+	root := temp_root(t)
+	defer os.remove_all(root)
+	db, ok := open(state_db_path(root, context.temp_allocator))
+	testing.expect(t, ok)
+	defer close(db)
+
+	q := add_comment(db, "p", "S", "old text", "question", "Which behavior?", "Option A\nOption B", "Clara")
+	rid := add_report(db, "something is wrong")
+	bug_jid := enqueue_job(db, "p", "S", "sec text", "", "fix it", "/repo", report_id = rid)
+
+	// Answering a question marks it awaiting_agent so an agent drafts an edit request.
+	_ = add_reply(db, q, "You", "answer", "Option A")
+	waiting := list_comments_awaiting_agent(db, context.temp_allocator)
+	testing.expect_value(t, len(waiting), 1)
+	testing.expect_value(t, waiting[0].id, q)
+
+	// Agent turns the question into an edit request; awaiting_agent clears, but it still blocks work until y/n.
+	set_comment_edit_request(db, q, "old text", "Update section to use Option A.", "new text with Option A", "Clara")
+	testing.expect_value(t, len(list_comments_awaiting_agent(db, context.temp_allocator)), 0)
+	cm, got := get_comment(db, q, context.temp_allocator)
+	testing.expect(t, got)
+	testing.expect_value(t, cm.kind, "edit")
+	testing.expect_value(t, cm.quote, "old text")
+	testing.expect_value(t, cm.body, "Update section to use Option A.")
+	testing.expect_value(t, cm.options, "new text with Option A")
+	testing.expect_value(t, cm.status, "open")
+	testing.expect_value(t, count_blocking_comments(db, "p", "S"), 1)
+	_, blocked := claim_job(db, "Iris", context.temp_allocator)
+	testing.expect(t, !blocked)
+
+	// Approving the edit request unblocks work.
+	set_comment_status(db, q, "approved")
+	testing.expect_value(t, count_blocking_comments(db, "p", "S"), 0)
+	bug_job, bug_ok := claim_job(db, "Iris", context.temp_allocator)
+	testing.expect(t, bug_ok)
+	testing.expect_value(t, bug_job.id, bug_jid)
+}

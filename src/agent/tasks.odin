@@ -16,6 +16,7 @@ Schema :: enum {
 	Revalidate,
 	Triage,
 	Reply,
+	Edit_Request,
 	Answer,
 	Vis,
 }
@@ -80,6 +81,15 @@ SCHEMA_JSON := [Schema]string{
   "properties": {
     "reply": { "type": "string" },
     "resolve": { "type": "boolean" }
+  }
+}`,
+	.Edit_Request = `{
+  "type": "object", "additionalProperties": false,
+  "required": ["quote", "replacement", "summary"],
+  "properties": {
+    "quote": { "type": "string" },
+    "replacement": { "type": "string" },
+    "summary": { "type": "string" }
   }
 }`,
 	.Answer = `{
@@ -547,7 +557,26 @@ revalidate_comments :: proc(slot: ^Agent_Slot, db: ^vault.DB, pages: []vault.Pag
 	return true
 }
 
-// --- replies ---
+// --- replies & question answers ---
+
+@(private)
+is_question_answer :: proc(cm: vault.Comment, replies: []vault.Reply) -> bool {
+	return cm.kind == "question" && len(replies) > 0 && replies[len(replies) - 1].role == "answer"
+}
+
+@(private)
+apply_edit_request_result :: proc(db: ^vault.DB, cm: vault.Comment, author: string, obj: json.Object) -> bool {
+	quote := strings.trim_space(json_str(obj, "quote"))
+	replacement := strings.trim_space(json_str(obj, "replacement"))
+	summary := strings.trim_space(json_str(obj, "summary"))
+	if len(replacement) == 0 {
+		vault.set_comment_awaiting(db, cm.id, false)
+		return false
+	}
+	if len(summary) == 0 do summary = "Proposed edit from your answer."
+	vault.set_comment_edit_request(db, cm.id, quote, summary, replacement, author)
+	return true
+}
 
 reply_to_comment :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
 	p := slot.pool
@@ -555,22 +584,60 @@ reply_to_comment :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
 		claim := fmt.tprintf("reply:%d", cm.id)
 		if !vault.try_claim(db, claim, slot.name) do continue
 		defer vault.release_claim(db, claim)
-		set_busy(slot, db, .Review, "replying", fmt.tprintf("replying on %s", cm.page), cm.page, cm.section)
 
 		text, _ := vault.read_page(p.root, cm.page, context.temp_allocator)
 		secs := vault.parse_sections(text, context.temp_allocator)
 		sec_text := ""
 		if i := vault.find_section(secs[:], cm.section); i >= 0 do sec_text = text[secs[i].start:secs[i].end]
+		replies := vault.list_replies(db, cm.id, context.temp_allocator)
+
+		if is_question_answer(cm, replies[:]) {
+			set_busy(slot, db, .Review, "drafting edit", fmt.tprintf("drafting edit on %s", cm.page), cm.page, cm.section)
+
+			sb := strings.builder_make(context.temp_allocator)
+			fmt.sbprintf(&sb, "You are %s. The user answered a question on one of their spec pages.\n\n", slot.name)
+			write_context_intro(&sb, p)
+			strings.write_string(&sb,
+				"Turn the user's answer into a concrete edit request for this section that they can approve or reject with y/n.\n" +
+				"- Keep the edit minimal, natural, and faithful to the user's answer and writing style — do not pad or rewrite unrelated text.\n" +
+				"- Prefer putting an exact verbatim sentence or paragraph from the section in `quote`, and the updated version in `replacement`.\n" +
+				"- Only leave `quote` empty if the answer should be appended as a new paragraph at the end of the section.\n" +
+				"- Put a brief one-sentence description of the edit in `summary`.\n\n")
+			fmt.sbprintf(&sb, "## Page `%s` — section \"%s\"\n\n%s\n\n", page_ref(p, cm.page), cm.section, sec_text)
+			fmt.sbprintf(&sb, "## Question on \"%s\"\n\n%s\n", cm.quote, cm.body)
+			if len(cm.options) > 0 {
+				strings.write_string(&sb, "\nOptions:\n")
+				for line in strings.split_lines(cm.options, context.temp_allocator) {
+					opt := strings.trim_space(line)
+					if len(opt) > 0 do fmt.sbprintf(&sb, "- %s\n", opt)
+				}
+			}
+			strings.write_string(&sb, "\n## Thread\n\n")
+			for r in replies {
+				lbl := r.role == "answer" ? fmt.tprintf("%s (answer)", r.author) : r.author
+				fmt.sbprintf(&sb, "- %s: %s\n", lbl, r.body)
+			}
+
+			obj, ok := ask(slot, db, .Edit_Request, strings.to_string(sb))
+			if !ok {
+				vault.set_comment_awaiting(db, cm.id, false)
+				return true
+			}
+			_ = apply_edit_request_result(db, cm, slot.name, obj)
+			return true
+		}
+
+		set_busy(slot, db, .Review, "replying", fmt.tprintf("replying on %s", cm.page), cm.page, cm.section)
 
 		sb := strings.builder_make(context.temp_allocator)
 		fmt.sbprintf(&sb, "You are %s. The user replied to a comment on one of their spec pages.\n\n", slot.name)
 		write_context_intro(&sb, p)
 		strings.write_string(&sb,
 			"Answer briefly and concretely, reading code or pages when that helps. If their answer settles how something should work, " +
-			"remind them it belongs in the page (they can insert it from the comment panel). Set `resolve` only when the comment no longer needs their attention.\n\n")
+			"remind them it belongs in the page (they can answer with `a` from the comment panel to turn it into an edit request). Set `resolve` only when the comment no longer needs their attention.\n\n")
 		fmt.sbprintf(&sb, "## Page `%s` — section \"%s\"\n\n%s\n\n", page_ref(p, cm.page), cm.section, sec_text)
 		fmt.sbprintf(&sb, "## Comment (%s) on \"%s\"\n\n%s\n\n## Thread\n\n", cm.kind, cm.quote, cm.body)
-		for r in vault.list_replies(db, cm.id, context.temp_allocator) {
+		for r in replies {
 			fmt.sbprintf(&sb, "- %s: %s\n", r.author, r.body)
 		}
 

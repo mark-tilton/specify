@@ -231,20 +231,21 @@ layout_diff_preview :: proc(
 	primary_span := compute_diff_span(original, options[0])
 	rem_prefix := multi ? "-  " : "- "
 	cont_prefix := multi ? "   " : "  "
-	append_wrapped_diff_lines(
-		&out.lines,
-		.Removed,
-		rem_prefix,
-		cont_prefix,
-		original,
-		primary_span.old_start,
-		primary_span.old_end,
-		max_cols,
-		line_h,
-		&cur_y,
-	)
-
-	cur_y += 2.0
+	if len(original) > 0 {
+		append_wrapped_diff_lines(
+			&out.lines,
+			.Removed,
+			rem_prefix,
+			cont_prefix,
+			original,
+			primary_span.old_start,
+			primary_span.old_end,
+			max_cols,
+			line_h,
+			&cur_y,
+		)
+		cur_y += 2.0
+	}
 	for i in 0 ..< shown_opts {
 		opt := options[i]
 		span := i == 0 ? primary_span : compute_diff_span(original, opt)

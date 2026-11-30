@@ -318,3 +318,55 @@ test_review_work_proposes_all_items :: proc(t: ^testing.T) {
 		testing.expect(t, cm.job_id > 0)
 	}
 }
+
+@(test)
+test_edit_request_schema_and_apply :: proc(t: ^testing.T) {
+	parsed, perr := json.parse_string(SCHEMA_JSON[.Edit_Request], allocator = context.temp_allocator)
+	testing.expect(t, perr == .None)
+	root_obj := parsed.(json.Object)
+	props := root_obj["properties"].(json.Object)
+	_, has_quote := props["quote"]
+	_, has_repl := props["replacement"]
+	_, has_sum := props["summary"]
+	testing.expect(t, has_quote && has_repl && has_sum)
+
+	root := test_temp_root(t)
+	defer os.remove_all(root)
+	db, ok := vault.open(vault.state_db_path(root, context.temp_allocator))
+	testing.expect(t, ok)
+	defer vault.close(db)
+
+	qid := vault.add_comment(db, "spec", "Spec > Pages", "old sentence", "question", "Should we confirm?", "Yes\nNo", "Clara")
+	cm, _ := vault.get_comment(db, qid, context.temp_allocator)
+
+	// Regular human reply is not treated as a question answer.
+	_ = vault.add_reply(db, qid, "You", "human", "what does this mean?")
+	replies1 := vault.list_replies(db, qid, context.temp_allocator)
+	testing.expect(t, !is_question_answer(cm, replies1[:]))
+
+	// Answer reply triggers edit-request generation.
+	_ = vault.add_reply(db, qid, "You", "answer", "Yes, confirm with y/n.")
+	replies2 := vault.list_replies(db, qid, context.temp_allocator)
+	testing.expect(t, is_question_answer(cm, replies2[:]))
+
+	// Empty replacement clears awaiting_agent without converting.
+	empty_res, eerr := json.parse_string(`{"quote": "old sentence", "replacement": "   ", "summary": "noop"}`, allocator = context.temp_allocator)
+	testing.expect(t, eerr == .None)
+	testing.expect(t, !apply_edit_request_result(db, cm, "Nadia", empty_res.(json.Object)))
+	cm_after_empty, _ := vault.get_comment(db, qid, context.temp_allocator)
+	testing.expect_value(t, cm_after_empty.kind, "question")
+	testing.expect(t, !cm_after_empty.awaiting_agent)
+
+	// Valid result converts the question into an edit request.
+	valid_res, verr := json.parse_string(`{"quote": "old sentence", "replacement": "new sentence with y/n", "summary": "Add y/n confirmation"}`, allocator = context.temp_allocator)
+	testing.expect(t, verr == .None)
+	testing.expect(t, apply_edit_request_result(db, cm, "Nadia", valid_res.(json.Object)))
+	cm_edit, _ := vault.get_comment(db, qid, context.temp_allocator)
+	testing.expect_value(t, cm_edit.kind, "edit")
+	testing.expect_value(t, cm_edit.quote, "old sentence")
+	testing.expect_value(t, cm_edit.options, "new sentence with y/n")
+	testing.expect_value(t, cm_edit.body, "Add y/n confirmation")
+	testing.expect_value(t, cm_edit.author, "Nadia")
+	testing.expect_value(t, cm_edit.status, "open")
+	testing.expect(t, !cm_edit.awaiting_agent)
+}
