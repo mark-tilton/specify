@@ -269,3 +269,52 @@ test_vis_schema_and_media_capture :: proc(t: ^testing.T) {
 	testing.expect(t, vok)
 	testing.expect(t, file_nonempty(vid_path))
 }
+
+@(test)
+test_review_work_proposes_all_items :: proc(t: ^testing.T) {
+	// Schema no longer distinguishes new vs change work items.
+	parsed_schema, serr := json.parse_string(SCHEMA_JSON[.Review], allocator = context.temp_allocator)
+	testing.expect(t, serr == .None)
+	s_root := parsed_schema.(json.Object)
+	s_props := s_root["properties"].(json.Object)
+	s_work := s_props["work"].(json.Object)
+	s_items := s_work["items"].(json.Object)
+	s_item_props := s_items["properties"].(json.Object)
+	_, has_kind := s_item_props["kind"]
+	testing.expect(t, !has_kind)
+
+	root := test_temp_root(t)
+	defer os.remove_all(root)
+	repo := fmt.tprintf("%s/repo", root)
+	_ = os.make_directory_all(fmt.tprintf("%s/.git", repo))
+
+	db, ok := vault.open(vault.state_db_path(root, context.temp_allocator))
+	testing.expect(t, ok)
+	defer vault.close(db)
+
+	raw := fmt.tprintf(`{{
+		"work": [
+			{{"quote": "Add feature X.", "summary": "Implement feature X"}},
+			{{"quote": "Change Y to Z.", "summary": "Switch Y to Z"}}
+		],
+		"target_repo": "%s"
+	}}`, repo)
+	parsed, perr := json.parse_string(raw, allocator = context.temp_allocator)
+	testing.expect(t, perr == .None)
+
+	apply_review_work(db, "spec", "Spec > Work", "## Work\nAdd feature X.\nChange Y to Z.\n", "", "Clara", parsed.(json.Object))
+
+	jobs := vault.list_jobs(db, 10, context.temp_allocator)
+	testing.expect_value(t, len(jobs), 2)
+	for j in jobs {
+		testing.expect_value(t, j.status, "proposed")
+	}
+	testing.expect(t, !vault.has_active_job(db, "spec", "Spec > Work"))
+
+	cms := vault.list_section_comments(db, "spec", "Spec > Work", context.temp_allocator)
+	testing.expect_value(t, len(cms), 2)
+	for cm in cms {
+		testing.expect_value(t, cm.kind, "work")
+		testing.expect(t, cm.job_id > 0)
+	}
+}
