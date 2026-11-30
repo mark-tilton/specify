@@ -875,7 +875,7 @@ accept_suggestion :: proc(app: ^App_State, cm: vault.Comment, opt_idx := 0) -> b
 	}
 	save_page(app)
 	vault.add_reply(app.db, cm.id, "You", "human", fmt.tprintf("Accepted: %s", replacement))
-	vault.set_comment_status(app.db, cm.id, "approved")
+	vault.set_comment_status(app.db, cm.id, "resolved")
 	vault.resolve_reports_for_comment(app.db, cm.id)
 	switch cm.kind {
 	case "grammar": set_toast(app, "fixed in the page")
@@ -899,17 +899,24 @@ submit_answer :: proc(app: ^App_State, cm: vault.Comment, raw_answer: string) {
 @(private)
 approve_work :: proc(app: ^App_State, cm: vault.Comment) {
 	if cm.kind != "work" || cm.job_id == 0 do return
+	if cm.job_status != "proposed" && cm.job_status != "failed" {
+		set_toast(app, vault.is_locked(cm) ? "already being worked on" : "nothing to approve")
+		return
+	}
 	text := editor.buffer_text(&app.buf)
 	secs := vault.parse_sections(text, context.temp_allocator)
 	si := vault.find_section(secs[:], cm.section)
 	if si < 0 do return
 	vault.approve_job(app.db, cm.job_id, text[secs[si].start:secs[si].end])
-	vault.set_comment_status(app.db, cm.id, "approved")
-	set_toast(app, "work approved")
+	set_toast(app, cm.job_status == "failed" ? "work retried" : "work approved")
 }
 
 @(private)
 dismiss_comment :: proc(app: ^App_State, cm: vault.Comment) {
+	if vault.is_locked(cm) {
+		set_toast(app, "being worked on; it closes when the work lands")
+		return
+	}
 	vault.set_comment_status(app.db, cm.id, "dismissed")
 	if cm.kind == "work" && cm.job_id > 0 do vault.withdraw_job(app.db, cm.job_id, "denied")
 	vault.resolve_reports_for_comment(app.db, cm.id)
@@ -2522,6 +2529,10 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 			hint = "j/k  y approve  n reject  a edit  r reply  Esc"
 		} else if ok && is_text_suggestion(sel_cm.kind) {
 			hint = "j/k  y/1-9 apply  n/x dismiss  a edit  r reply  Esc"
+		} else if ok && vault.is_locked(sel_cm) {
+			hint = "j/k  r reply  Esc  (being worked on)"
+		} else if ok && sel_cm.kind == "work" && sel_cm.job_status == "failed" {
+			hint = "j/k  y retry  n/x drop  r reply  Esc"
 		} else if ok && sel_cm.kind == "work" {
 			hint = "j/k  y approve work  n/x deny  r reply  Esc"
 		} else {
@@ -2601,7 +2612,14 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 		}
 		ui.draw_rect(r, x + pad, y, inner, card_h, selected ? ui.COL_SUMI3 : ui.COL_SUMI1)
 		ui.draw_rect(r, x + pad, y, selected ? 3 : 2, card_h, in_sec || selected ? col : ui.with_alpha(col, 0.4))
-		ui.draw_text(r, x + pad + 9, y + 5, fmt.tprintf("%s %s", sign, cm.kind), col, .Small)
+		header := fmt.tprintf("%s %s", sign, cm.kind)
+		switch cm.job_status {
+		case "proposed": header = fmt.tprintf("%s · awaiting approval", header)
+		case "queued":   header = fmt.tprintf("%s · queued", header)
+		case "running":  header = fmt.tprintf("%s · in progress", header)
+		case "failed":   header = fmt.tprintf("%s · failed", header)
+		}
+		ui.draw_text(r, x + pad + 9, y + 5, header, col, .Small)
 		au := cm.author
 		ui.draw_text(r, x + pad + inner - ui.measure_text(r, au, .Small) - 6, y + 5, au, ui.COL_FUJI_GRAY, .Small)
 		ly := y + 7 + m.line_height
