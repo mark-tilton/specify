@@ -424,12 +424,38 @@ execute_command :: proc(app: ^App_State, host: ^shared.Host_API, raw_cmd: string
 		mark_all_blocks_dirty(app)
 		return
 	}
+	if cmd == "backend" || cmd == "provider" || strings.has_prefix(cmd, "backend ") || strings.has_prefix(cmd, "provider ") {
+		arg := ""
+		if strings.has_prefix(cmd, "backend ") {
+			arg = strings.trim_space(cmd[8:])
+		} else if strings.has_prefix(cmd, "provider ") {
+			arg = strings.trim_space(cmd[9:])
+		}
+		if len(arg) == 0 {
+			set_toast(app, fmt.tprintf("backend: %s  (usage: :backend <agy|claude|codex> [model])", agent.pool_backend_label(&app.agent_pool)))
+			return
+		}
+		backend_tok := arg
+		model_override := ""
+		if sp := strings.index_any(arg, " \t"); sp >= 0 {
+			backend_tok = arg[:sp]
+			model_override = strings.trim_space(arg[sp + 1:])
+		}
+		if backend, ok := agent.parse_backend(backend_tok); ok {
+			agent.pool_set_backend(&app.agent_pool, backend, model_override, persist = true)
+			refresh_sidebar_caches(app)
+			set_toast(app, fmt.tprintf("agent backend -> %s", agent.pool_backend_label(&app.agent_pool)))
+		} else {
+			set_toast(app, "usage: :backend <agy|claude|codex> [model]")
+		}
+		return
+	}
 	if strings.has_prefix(cmd, "agents ") {
 		n_str := strings.trim_space(cmd[7:])
 		if n, parsed := strconv.parse_int(n_str); parsed {
 			agent.pool_scale(&app.agent_pool, n, persist = true)
 			refresh_sidebar_caches(app)
-			set_toast(app, fmt.tprintf("scaled spec agents -> %d (neon-med)", agent.pool_count(&app.agent_pool)))
+			set_toast(app, fmt.tprintf("scaled spec agents -> %d (%s)", agent.pool_count(&app.agent_pool), agent.pool_backend_label(&app.agent_pool)))
 		}
 		return
 	}
@@ -1534,6 +1560,21 @@ draw_wrapped_small :: proc(r: ^ui.Renderer, x, y, max_w: f32, text: string, colo
 }
 
 @(private)
+agent_model_badge :: proc(model: string) -> string {
+	low := strings.to_lower(strings.trim_space(model), context.temp_allocator)
+	if strings.has_prefix(low, "claude") || strings.contains(low, "claude") {
+		return "claude"
+	}
+	if strings.has_prefix(low, "codex") || strings.contains(low, "codex") {
+		return "codex"
+	}
+	if strings.contains(low, "neon-medium") {
+		return "neon-m"
+	}
+	return "agy"
+}
+
+@(private)
 render_explorer :: proc(app: ^App_State, r: ^ui.Renderer, h: f32) {
 	w := ui.EXPLORER_W
 	ui.draw_rect(r, 0, 0, w, h, ui.COL_SUMI0)
@@ -1585,8 +1626,8 @@ render_explorer :: proc(app: ^App_State, r: ^ui.Renderer, h: f32) {
 			ui.draw_text(r, 12, y, dot, dot_col, .Small)
 			ui.draw_text(r, 24, y, ag.name, ag.state == "idle" ? ui.COL_OLD_WHITE : ui.COL_FUJI_WHITE, .Small)
 
-			// Compact model badge on right
-			badge := strings.contains(ag.model, "neon-medium") ? "neon-m" : "agy"
+			// Compact model/backend badge on right
+			badge := agent_model_badge(ag.model)
 			bw := ui.measure_text(r, badge, .Small)
 			ui.draw_text(r, w - bw - 12, y, badge, ui.COL_FUJI_GRAY, .Small)
 			y += m_sm.line_height
@@ -2028,10 +2069,11 @@ render_status_bar :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_A
 		}
 	} else if (spec_total > 0 || work_total > 0) && app.status_toast_len == 0 {
 		lx += 12.0
+		backend_lbl := agent.pool_backend_label(&app.agent_pool)
 		if work_total > 0 {
-			lx += ui.draw_text(r, lx, ty, fmt.tprintf("○ %d spec, %d work (neon-m)", spec_total, work_total), ui.COL_FUJI_GRAY, .Small)
+			lx += ui.draw_text(r, lx, ty, fmt.tprintf("○ %d spec, %d work (%s)", spec_total, work_total, backend_lbl), ui.COL_FUJI_GRAY, .Small)
 		} else {
-			lx += ui.draw_text(r, lx, ty, fmt.tprintf("○ %d spec agents (neon-m)", spec_total), ui.COL_FUJI_GRAY, .Small)
+			lx += ui.draw_text(r, lx, ty, fmt.tprintf("○ %d spec agents (%s)", spec_total, backend_lbl), ui.COL_FUJI_GRAY, .Small)
 		}
 	}
 
@@ -2309,7 +2351,7 @@ render_help_float :: proc(r: ^ui.Renderer, host: ^shared.Host_API) {
 		{"<Space>m",            "toggle inline block metadata (:meta)"},
 		{"ga / gc / gr",        "accept / comment / dismiss inline proposal"},
 		{"Ctrl++ / - / 0",      "resize font (or Ctrl+scroll, :font <px|reset>)"},
-		{";",                   "command palette (:font, :stream, :agent, :export, :q)"},
+		{";",                   "command palette (:font, :backend, :agent, :export, :q)"},
 		{"Ctrl+q",              "quit cleanly"},
 	}
 
