@@ -2373,7 +2373,7 @@ app_step :: proc "c" (state: rawptr, host: ^shared.Host_API) {
 kind_style :: proc(kind: string) -> (sign: string, col: ui.Color) {
 	switch kind {
 	case "grammar", "structure", "suggestion": return "~", ui.COL_SPRING_BLUE
-	case "edit":                               return "~", ui.COL_SPRING_GREEN
+	case "edit":                               return "~", ui.COL_SPRING_BLUE
 	case "move":                               return "→", ui.COL_SPRING_GREEN
 	case "question":                           return "?", ui.COL_CARP_YELLOW
 	case "decision":                           return "◆", ui.COL_CARP_YELLOW
