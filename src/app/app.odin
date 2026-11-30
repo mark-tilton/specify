@@ -2807,7 +2807,7 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 
 	sec, has_sec := cursor_section(app, secs)
 	title := has_sec && len(sec.key) > 0 ? sec.key : app.buf.slug
-	ui.draw_text(r, x + pad, 7, truncate(fmt.tprintf("COMMENTS · %s", title), 44), focused ? ui.COL_SPRING_BLUE : ui.COL_CRYSTAL_BLUE, .Small)
+	ui.draw_text(r, x + pad, 7, truncate(fmt.tprintf("THREADS · %s", title), 44), focused ? ui.COL_SPRING_BLUE : ui.COL_CRYSTAL_BLUE, .Small)
 	ui.draw_rect(r, x + 1, 28, w - 1, 1, ui.COL_SUMI4)
 
 	hint := ""
@@ -2993,7 +2993,7 @@ render_status_bar :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_A
 	mode_s, mode_c := "NORMAL", ui.COL_CRYSTAL_BLUE
 	switch {
 	case app.focus == .Compose:        mode_s, mode_c = "COMPOSE", ui.COL_SPRING_GREEN
-	case app.focus == .Panel:          mode_s, mode_c = "COMMENTS", ui.COL_SPRING_BLUE
+	case app.focus == .Panel:          mode_s, mode_c = "THREADS", ui.COL_SPRING_BLUE
 	case app.focus == .Explorer:       mode_s, mode_c = "EXPLORER", ui.COL_SPRING_BLUE
 	case app.search_open:              mode_s, mode_c = "SEARCH", ui.COL_SURIMI_ORANGE
 	case app.leap_active:              mode_s, mode_c = "LEAP", ui.COL_SURIMI_ORANGE
@@ -3170,7 +3170,7 @@ render_help_float :: proc(r: ^ui.Renderer, host: ^shared.Host_API) {
 		{"```vis + a description", "ask agents for a diagram of it"},
 		{"```ask + a question", "an agent answers it in the panel"},
 		{"]c / [c", "next / previous comment"},
-		{"Tab  or  <Space>t / <Space>T", "comments panel: focus / toggle"},
+		{"Tab  or  <Space>t / <Space>T", "threads panel: focus / toggle"},
 		{"panel: y / n / 1-9 / a / r / x", "approve / reject / option / answer / reply / dismiss"},
 		{"<Space>c", "report a problem"},
 		{"<Space><Space>", "jump to a page or heading"},
