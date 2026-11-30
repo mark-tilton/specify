@@ -281,3 +281,46 @@ test_heading_blocks_indented_two_spaces_and_no_bullets :: proc(t: ^testing.T) {
 		testing.expect_value(t, buf.lines[bl2.first_vis_line].text_x, ui.GUTTER_TOTAL_W + expected_indent)
 	}
 }
+
+@(test)
+test_visualization_layout_and_flowchart_parser :: proc(t: ^testing.T) {
+	db, ok := vault.open(":memory:")
+	testing.expect(t, ok, "open in-memory db")
+	defer vault.close(db)
+
+	b1 := vault.capture_crumb(db, "Pipeline block with flowchart", context.temp_allocator)
+	b2 := vault.capture_crumb(db, "Plain block without viz", context.temp_allocator)
+	testing.expect(t, len(b1) > 0 && len(b2) > 0, "create blocks")
+	_, v_ok := vault.upsert_block_visualization(
+		db, b1, "flowchart", "Agent Flow", "End-to-end flow",
+		"Spec Block ->|audit| Peer Review -> Work Agent\nPeer Review ->|reject| Spec Block",
+		"", -1, "Clara", "", context.temp_allocator,
+	)
+	testing.expect(t, v_ok, "upsert flowchart visualization")
+
+	buf: Page_Buffer
+	defer buffer_destroy(&buf)
+	testing.expect(t, buffer_load_page(&buf, db, "stream"), "load stream")
+
+	r: ui.Renderer
+	r.atlas.metrics[.Regular] = ui.Font_Metrics{ cell_w = 10.0, line_height = 20.0 }
+	r.atlas.metrics[.Title] = ui.Font_Metrics{ cell_w = 14.0, line_height = 28.0 }
+	r.atlas.metrics[.Heading] = ui.Font_Metrics{ cell_w = 12.0, line_height = 24.0 }
+	r.atlas.metrics[.Bold] = ui.Font_Metrics{ cell_w = 10.0, line_height = 20.0 }
+	r.atlas.metrics[.Small] = ui.Font_Metrics{ cell_w = 8.0, line_height = 16.0 }
+
+	buffer_relayout(&buf, &r, 800.0, false)
+	testing.expect_value(t, len(buf.block_layouts), 2)
+	if len(buf.block_layouts) == 2 {
+		h0 := buf.block_layouts[0].y_end - buf.block_layouts[0].y_start
+		h1 := buf.block_layouts[1].y_end - buf.block_layouts[1].y_start
+		testing.expect(t, h0 > h1 + 60.0, "block with flowchart visualization should reserve extra vertical layout space")
+	}
+
+	fc := layout_flowchart("A ->|yes| B -> C", 500.0, r.atlas.metrics[.Small], context.temp_allocator)
+	testing.expect_value(t, len(fc.nodes), 3)
+	testing.expect_value(t, len(fc.edges), 2)
+	if len(fc.edges) == 2 {
+		testing.expect_value(t, fc.edges[0].label, "yes")
+	}
+}

@@ -150,6 +150,12 @@ App_State :: struct {
 		y0:   f32,
 		y1:   f32,
 	},
+	viz_click_rects:          [dynamic]struct {
+		rect:   [4]f32,
+		kind:   string,
+		source: string,
+		title:  string,
+	},
 	btn_agent_minus:          [4]f32, // x, y, w, h
 	btn_agent_plus:           [4]f32,
 	btn_mark_dirty:           [4]f32,
@@ -932,6 +938,7 @@ app_shutdown :: proc "c" (state: rawptr, host: ^shared.Host_API, for_reload: boo
 	}
 	delete(app.picker_entries)
 	delete(app.explorer_page_rects)
+	delete(app.viz_click_rects)
 	delete(app.leap_targets)
 
 	editor.buffer_destroy(&app.buf)
@@ -1034,6 +1041,22 @@ app_event :: proc "c" (state: rawptr, host: ^shared.Host_API, event: ^sdl.Event)
 				return
 			} else if !app.cmd_open && !app.picker_open && !app.help_open && !app.usage_open && !app.answer_open {
 				app.thread_focused = false
+				for vr in app.viz_click_rects {
+					if point_in_rect(mx, my, vr.rect) {
+						if len(vr.source) > 0 {
+							if open_external_media(vr.source) {
+								label := len(vr.title) > 0 ? vr.title : vr.kind
+								set_toast(app, fmt.tprintf("Opening %s: %s", vr.kind, label))
+							} else {
+								set_toast(app, fmt.tprintf("Could not open %s: %s", vr.kind, vr.source))
+							}
+						} else {
+							set_toast(app, "No media path attached to open")
+						}
+						host.needs_redraw = true
+						return
+					}
+				}
 				px, py, _, _ := editor_pane_bounds(app, host)
 				editor.buffer_click_at(&app.buf, app.db, &app.renderer, mx - px, my - py)
 				host.needs_redraw = true
@@ -1776,7 +1799,10 @@ app_step :: proc "c" (state: rawptr, host: ^shared.Host_API) {
 		render_explorer(app, r, pane_h)
 	}
 
-	render_page_buffer(app, r, pane_x, pane_y, pane_w, pane_h)
+	viz_needs_relayout := render_page_buffer(app, r, pane_x, pane_y, pane_w, pane_h)
+	if viz_needs_relayout {
+		app.buf.layout_width = -1
+	}
 	if app.thread_open {
 		refresh_thread_cache(app)
 		render_thread_panel(app, r, host, pane_h)
@@ -1796,7 +1822,7 @@ app_step :: proc "c" (state: rawptr, host: ^shared.Host_API) {
 	}
 
 	ui.renderer_submit(r, host)
-	host.needs_redraw = false
+	host.needs_redraw = viz_needs_relayout
 }
 
 @(private)
@@ -2048,11 +2074,174 @@ agent_working_on_block :: proc(app: ^App_State, block_id: string) -> (string, bo
 }
 
 @(private)
+open_external_media :: proc(path: string) -> bool {
+	trimmed := strings.trim_space(path)
+	if len(trimmed) == 0 do return false
+	expanded := trimmed
+	if trimmed == "~" || strings.has_prefix(trimmed, "~/") {
+		if home := os.get_env("HOME", context.temp_allocator); len(home) > 0 {
+			expanded = trimmed == "~" ? home : fmt.tprintf("%s%s", strings.trim_right(home, "/"), trimmed[1:])
+		}
+	}
+	_, err := os.process_start({
+		command = []string{"xdg-open", expanded},
+	})
+	return err == nil
+}
+
+@(private)
+resolve_viz_texture :: proc(app: ^App_State, r: ^ui.Renderer, blake3: string) -> (tex: ^sdl.GPUTexture, w: i32, h: i32, just_loaded: bool, ok: bool) {
+	if len(blake3) == 0 do return nil, 0, 0, false, false
+	if ctex, cw, ch, found, cok := ui.renderer_has_cached_texture(r, blake3); found {
+		return ctex, cw, ch, false, cok
+	}
+	asset, aok := vault.get_asset(app.db, blake3, context.temp_allocator)
+	if !aok || len(asset.bytes) == 0 do return nil, 0, 0, false, false
+	utex, uw, uh, uok := ui.renderer_get_or_upload_texture(r, blake3, asset.bytes)
+	if !uok do return nil, 0, 0, false, false
+	return utex, uw, uh, true, true
+}
+
+@(private)
+draw_arrow_down :: proc(r: ^ui.Renderer, cx, tip_y: f32, col: ui.Color) {
+	ui.draw_rect(r, cx - 4.0, tip_y - 5.0, 9.0, 2.0, col)
+	ui.draw_rect(r, cx - 2.5, tip_y - 3.0, 6.0, 2.0, col)
+	ui.draw_rect(r, cx - 1.0, tip_y - 1.0, 3.0, 2.0, col)
+}
+
+@(private)
+draw_arrow_right :: proc(r: ^ui.Renderer, tip_x, cy: f32, col: ui.Color) {
+	ui.draw_rect(r, tip_x - 5.0, cy - 4.0, 2.0, 9.0, col)
+	ui.draw_rect(r, tip_x - 3.0, cy - 2.5, 2.0, 6.0, col)
+	ui.draw_rect(r, tip_x - 1.0, cy - 1.0, 2.0, 3.0, col)
+}
+
+@(private)
+draw_arrow_left :: proc(r: ^ui.Renderer, tip_x, cy: f32, col: ui.Color) {
+	ui.draw_rect(r, tip_x + 3.0, cy - 4.0, 2.0, 9.0, col)
+	ui.draw_rect(r, tip_x + 1.0, cy - 2.5, 2.0, 6.0, col)
+	ui.draw_rect(r, tip_x - 1.0, cy - 1.0, 2.0, 3.0, col)
+}
+
+@(private)
+render_flowchart_canvas :: proc(r: ^ui.Renderer, x, y, w, h: f32, source: string, m_small: ui.Font_Metrics) {
+	ui.draw_box(r, x, y, w, h, ui.COL_SUMI0, ui.COL_SUMI4, 1.0)
+	ui.push_clip(r, x + 1, y + 1, max(w - 2, 0), max(h - 2, 0))
+	defer ui.pop_clip(r)
+
+	fc := editor.layout_flowchart(source, w, m_small, context.temp_allocator)
+	if len(fc.nodes) == 0 {
+		ui.draw_text(r, x + 10, y + 6, "(empty flowchart)", ui.COL_FUJI_GRAY, .Small)
+		return
+	}
+
+	// Track in-degree and out-degree for node accent coloring
+	in_deg := make([]int, len(fc.nodes), context.temp_allocator)
+	out_deg := make([]int, len(fc.nodes), context.temp_allocator)
+	for e in fc.edges {
+		if e.from >= 0 && e.from < len(fc.nodes) && e.to >= 0 && e.to < len(fc.nodes) {
+			out_deg[e.from] += 1
+			in_deg[e.to] += 1
+		}
+	}
+
+	// Draw edges first
+	for e in fc.edges {
+		if e.from < 0 || e.to < 0 || e.from >= len(fc.nodes) || e.to >= len(fc.nodes) do continue
+		src := fc.nodes[e.from]
+		dst := fc.nodes[e.to]
+		sx := x + src.x + src.w * 0.5
+		sy_bot := y + src.y + src.h
+		sy_mid := y + src.y + src.h * 0.5
+		dx := x + dst.x + dst.w * 0.5
+		dy_top := y + dst.y
+		dy_mid := y + dst.y + dst.h * 0.5
+
+		line_col := ui.COL_SUMI6
+		label_x := (sx + dx) * 0.5
+		label_y := (sy_bot + dy_top) * 0.5 - m_small.line_height * 0.5
+
+		if dy_top >= sy_bot - 1.0 {
+			// Standard downward orthogonal connector
+			mid_y := math.floor((sy_bot + dy_top) * 0.5)
+			ui.draw_rect(r, math.floor(sx), sy_bot, 1.5, max(mid_y - sy_bot, 1.0), line_col)
+			hx0 := min(sx, dx)
+			hx1 := max(sx, dx)
+			if hx1 - hx0 > 1.0 {
+				ui.draw_rect(r, math.floor(hx0), mid_y, hx1 - hx0 + 1.5, 1.5, line_col)
+			}
+			ui.draw_rect(r, math.floor(dx), mid_y, 1.5, max(dy_top - mid_y - 3.0, 1.0), line_col)
+			draw_arrow_down(r, math.floor(dx), dy_top - 1.0, ui.COL_WAVE_AQUA)
+			label_y = mid_y - m_small.line_height * 0.5
+		} else if math.abs(src.y - dst.y) < 2.0 {
+			// Horizontal same-row edge
+			if dst.x > src.x {
+				x0 := x + src.x + src.w
+				x1 := x + dst.x
+				ui.draw_rect(r, x0, math.floor(sy_mid), max(x1 - x0 - 3.0, 1.0), 1.5, line_col)
+				draw_arrow_right(r, x1 - 1.0, math.floor(sy_mid), ui.COL_WAVE_AQUA)
+				label_x = (x0 + x1) * 0.5
+			} else {
+				x0 := x + dst.x + dst.w
+				x1 := x + src.x
+				ui.draw_rect(r, x0 + 3.0, math.floor(sy_mid), max(x1 - x0 - 3.0, 1.0), 1.5, line_col)
+				draw_arrow_left(r, x0 + 1.0, math.floor(sy_mid), ui.COL_WAVE_AQUA)
+				label_x = (x0 + x1) * 0.5
+			}
+			label_y = sy_mid - m_small.line_height - 2.0
+		} else {
+			// Back-edge routed cleanly along the right margin
+			back_col := ui.with_alpha(ui.COL_ONI_VIOLET, 0.85)
+			rx := x + w - 10.0
+			sx_r := x + src.x + src.w
+			dx_r := x + dst.x + dst.w
+			ui.draw_rect(r, sx_r, math.floor(sy_mid), max(rx - sx_r, 1.0), 1.5, back_col)
+			ui.draw_rect(r, rx, math.floor(dy_mid), 1.5, max(sy_mid - dy_mid, 1.0), back_col)
+			ui.draw_rect(r, dx_r + 3.0, math.floor(dy_mid), max(rx - dx_r - 3.0, 1.0), 1.5, back_col)
+			draw_arrow_left(r, dx_r + 1.0, math.floor(dy_mid), back_col)
+			label_x = rx - 24.0
+			label_y = (sy_mid + dy_mid) * 0.5 - m_small.line_height * 0.5
+		}
+
+		if len(e.label) > 0 {
+			lw := ui.measure_text(r, e.label, .Small)
+			lx := clamp(math.floor(label_x - lw * 0.5), x + 4.0, x + w - lw - 6.0)
+			ly := clamp(math.floor(label_y), y + 2.0, y + h - m_small.line_height - 2.0)
+			ui.draw_rect(r, lx - 3.0, ly - 1.0, lw + 6.0, m_small.line_height + 1.0, ui.with_alpha(ui.COL_SUMI0, 0.92))
+			ui.draw_text(r, lx, ly, e.label, ui.COL_CARP_YELLOW, .Small)
+		}
+	}
+
+	// Draw node boxes on top
+	for n, idx in fc.nodes {
+		nx := x + n.x
+		ny := y + n.y
+		border_col := ui.COL_WAVE_AQUA
+		if in_deg[idx] == 0 {
+			border_col = ui.COL_CRYSTAL_BLUE
+		} else if out_deg[idx] == 0 {
+			border_col = ui.COL_SPRING_GREEN
+		}
+		ui.draw_box(r, nx, ny, n.w, n.h, ui.COL_SUMI3, border_col, 1.0)
+		max_chars := max(int(math.floor((n.w - 12.0) / max(m_small.cell_w, 1.0))), 3)
+		lbl := n.label
+		if len(lbl) > max_chars && max_chars > 3 {
+			lbl = fmt.tprintf("%s..", lbl[:max_chars - 2])
+		}
+		tw := ui.measure_text(r, lbl, .Small)
+		tx := nx + max((n.w - tw) * 0.5, 6.0)
+		ty := ny + (n.h - m_small.line_height) * 0.5
+		ui.draw_text(r, math.floor(tx), math.floor(ty), lbl, ui.COL_FUJI_WHITE, .Small)
+	}
+}
+
+@(private)
 render_page_buffer :: proc(
 	app: ^App_State,
 	r: ^ui.Renderer,
 	px, py, pw, ph: f32,
-) {
+) -> (needs_relayout: bool) {
+	clear(&app.viz_click_rects)
 	ui.push_clip(r, px, py, pw, ph)
 	defer ui.pop_clip(r)
 
@@ -2273,6 +2462,126 @@ render_page_buffer :: proc(
 		}
 		card_x := px + ui.GUTTER_TOTAL_W + bl.indent_x
 		card_w := max(pw - ui.GUTTER_TOTAL_W - bl.indent_x - 28.0, 200.0)
+
+		// Render attached visualizations (flowcharts, screenshots, videos) directly below metadata
+		if len(it.visualizations) > 0 {
+			prop_y += 4.0
+			for v in it.visualizations {
+				tex: ^sdl.GPUTexture = nil
+				tex_w, tex_h: i32 = 0, 0
+				if len(v.asset_blake3) > 0 {
+					just_loaded, tok: bool
+					tex, tex_w, tex_h, just_loaded, tok = resolve_viz_texture(app, r, v.asset_blake3)
+					if just_loaded && tok {
+						needs_relayout = true
+					}
+				}
+
+				card_h, media_w, media_h, caption_lines := editor.viz_card_layout(v, card_w, m_small, tex_w, tex_h)
+				if prop_y + card_h >= py && prop_y <= py + ph {
+					accent := ui.COL_WAVE_AQUA
+					badge := "FLOWCHART"
+					switch v.kind {
+					case "screenshot":
+						accent = ui.COL_SPRING_BLUE
+						badge = "SCREENSHOT"
+					case "video":
+						accent = ui.COL_ONI_VIOLET
+						badge = "VIDEO"
+					}
+
+					border_col := is_focused ? ui.with_alpha(accent, 0.85) : ui.COL_SUMI5
+					ui.draw_box(r, card_x, prop_y, card_w, card_h, ui.COL_SUMI1, border_col, 1.0)
+					ui.draw_rect(r, card_x, prop_y, 3.0, card_h, accent)
+
+					// Header bar
+					hx := card_x + 10.0
+					hy := prop_y + 5.0
+					badge_txt := fmt.tprintf("[%s]", badge)
+					hx += ui.draw_text(r, hx, hy, badge_txt, accent, .Small)
+					hx += 8.0
+					if len(v.title) > 0 {
+						_ = ui.draw_text(r, hx, hy, v.title, ui.COL_FUJI_WHITE, .Small)
+					}
+					if len(v.by_agent) > 0 {
+						by_txt := fmt.tprintf("by %s", v.by_agent)
+						bw := ui.measure_text(r, by_txt, .Small)
+						ui.draw_text(r, card_x + card_w - bw - 10.0, hy, by_txt, ui.COL_FUJI_GRAY, .Small)
+					}
+
+					content_x := card_x + 10.0
+					content_y := prop_y + m_small.line_height + 12.0
+
+					switch v.kind {
+					case "flowchart":
+						render_flowchart_canvas(r, content_x, content_y, media_w, media_h, v.source, m_small)
+
+					case "screenshot":
+						if tex != nil {
+							ui.draw_image(r, tex, content_x, content_y, media_w, media_h)
+							ui.draw_box(r, content_x, content_y, media_w, media_h, ui.COL_TRANSPARENT, ui.COL_SUMI5, 1.0)
+						} else {
+							ui.draw_box(r, content_x, content_y, media_w, media_h, ui.COL_SUMI0, ui.COL_SUMI5, 1.0)
+							fallback := len(v.source) > 0 ? fmt.tprintf("Image unavailable: %s", v.source) : "Image asset unavailable"
+							ui.draw_text(r, content_x + 10.0, content_y + media_h * 0.5 - m_small.line_height * 0.5, fallback, ui.COL_FUJI_GRAY, .Small)
+						}
+						if len(v.source) > 0 {
+							append(&app.viz_click_rects, struct {
+								rect:   [4]f32,
+								kind:   string,
+								source: string,
+								title:  string,
+							}{
+								rect   = {content_x, content_y, media_w, media_h},
+								kind   = "screenshot",
+								source = v.source,
+								title  = v.title,
+							})
+						}
+
+					case "video":
+						if tex != nil {
+							ui.draw_image(r, tex, content_x, content_y, media_w, media_h, {0.82, 0.82, 0.88, 1.0})
+							ui.draw_box(r, content_x, content_y, media_w, media_h, ui.COL_TRANSPARENT, ui.COL_SUMI5, 1.0)
+						} else {
+							ui.draw_box(r, content_x, content_y, media_w, media_h, ui.COL_SUMI0, ui.COL_SUMI5, 1.0)
+						}
+						// Centered play button pill
+						play_lbl := len(v.source) > 0 ? "▶  Play Video" : "▶  Video"
+						pl_w := ui.measure_text(r, play_lbl, .Small) + 22.0
+						pl_h := m_small.line_height + 10.0
+						pl_x := content_x + (media_w - pl_w) * 0.5
+						pl_y := content_y + (media_h - pl_h) * 0.5
+						ui.draw_box(r, pl_x, pl_y, pl_w, pl_h, ui.with_alpha(ui.COL_SUMI0, 0.86), ui.COL_ONI_VIOLET, 1.5)
+						ui.draw_text(r, pl_x + 11.0, pl_y + 5.0, play_lbl, ui.COL_FUJI_WHITE, .Small)
+
+						if len(v.source) > 0 {
+							hint_y := content_y + media_h - m_small.line_height - 4.0
+							ui.draw_rect(r, content_x + 1, hint_y - 2.0, media_w - 2.0, m_small.line_height + 5.0, ui.with_alpha(ui.COL_SUMI0, 0.72))
+							ui.draw_text(r, content_x + 8.0, hint_y, v.source, ui.COL_OLD_WHITE, .Small)
+							append(&app.viz_click_rects, struct {
+								rect:   [4]f32,
+								kind:   string,
+								source: string,
+								title:  string,
+							}{
+								rect   = {content_x, content_y, media_w, media_h},
+								kind   = "video",
+								source = v.source,
+								title  = v.title,
+							})
+						}
+					}
+
+					if caption_lines > 0 {
+						cap_y := content_y + media_h + 6.0
+						_ = draw_wrapped_small(r, content_x, cap_y, card_w - 20.0, v.caption, ui.COL_OLD_WHITE, caption_lines)
+					}
+				}
+				prop_y += card_h + 6.0
+			}
+		}
+
 		prop_cols := max(int(math.floor((card_w - 20.0) / max(m_small.cell_w, 1.0))), 24)
 
 		for p in it.proposals {
@@ -2315,6 +2624,7 @@ render_page_buffer :: proc(
 			prop_y += card_h + 6.0
 		}
 	}
+	return
 }
 
 @(private)

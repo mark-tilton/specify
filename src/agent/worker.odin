@@ -261,6 +261,22 @@ AUDIT_SCHEMA :: `{
         },
         "required": ["block_id", "body"]
       }
+    },
+    "visualizations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "block_id": { "type": "string" },
+          "kind": { "type": "string", "enum": ["flowchart", "screenshot", "video"] },
+          "title": { "type": "string" },
+          "caption": { "type": "string" },
+          "source": { "type": "string" },
+          "asset_path": { "type": "string" }
+        },
+        "required": ["block_id", "kind", "title"]
+      }
     }
   },
   "required": ["classification", "tags", "links", "placements", "proposals"]
@@ -284,7 +300,23 @@ RESOLVE_SCHEMA :: `{
   "properties": {
     "decision": { "type": "string", "enum": ["delete", "rewrite", "keep"] },
     "new_body": { "type": "string" },
-    "reason": { "type": "string" }
+    "reason": { "type": "string" },
+    "visualizations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "block_id": { "type": "string" },
+          "kind": { "type": "string", "enum": ["flowchart", "screenshot", "video"] },
+          "title": { "type": "string" },
+          "caption": { "type": "string" },
+          "source": { "type": "string" },
+          "asset_path": { "type": "string" }
+        },
+        "required": ["block_id", "kind", "title"]
+      }
+    }
   },
   "required": ["decision", "reason"]
 }`
@@ -1463,6 +1495,11 @@ build_audit_prompt :: proc(db: ^vault.DB, agent_name: string, repo_root: string,
 		"- If reason is `comment_proposal`, carefully read the user's comment and the prior proposal, and emit a revised proposal that directly incorporates the user's feedback (or omit the proposal if the user asked not to make the change).\n" +
 		"- You may optionally emit `thread_replies` (`{block_id, body}`) to post follow-up questions, clarifications, or direct answers to the user in a block's chat thread WITHOUT needing to supply a `propose_edit` or other proposal.\n" +
 		"- If reason is `thread_reply`, read the block's thread history in `## Block Thread` and the user's latest message in `## Extra Context`, then reply directly in `thread_replies` with a concise, helpful answer or follow-up question (only emit `proposals` if an actual spec edit or code action is warranted).\n" +
+		"- VISUALIZATIONS: Proactively look for ways to attach helpful visualizations below blocks via the optional `visualizations` array (`{block_id, kind, title, caption, source, asset_path}`). Use:\n" +
+		"  * `kind: \"flowchart\"`: Whenever a block describes a workflow, pipeline, state machine, lifecycle, architecture, or multi-step interaction, emit a crisp flowchart in `source` using `Node A -> Node B` lines (supports chaining `A -> B -> C` and edge labels `A ->|approved| B`).\n" +
+		"  * `kind: \"screenshot\"`: Reference an existing PNG/JPEG screenshot file on disk in `asset_path` (ingested into the vault's `assets` table and rendered inline below the block).\n" +
+		"  * `kind: \"video\"`: Reference an existing video file on disk in `asset_path` or `source` (Specify generates a poster frame via `ffmpeg` when available and renders a clickable play card below the block).\n" +
+		"  Check `existing_visualizations` under `## Target Block` so you only add or refine visualizations when they genuinely clarify the block.\n" +
 		"- You may optionally emit `messages` (`to`: peer agent name or `\"*\"` to broadcast, optional `block_id`, `body`) to share coordination notes, handoffs, or conflict warnings with peer agents in the background.\n\n",
 		agent_name, repo_root, repo_root, repo_root, repo_root,
 	)
@@ -1525,6 +1562,13 @@ build_audit_prompt :: proc(db: ^vault.DB, agent_name: string, repo_root: string,
 		}
 	}
 	fmt.sbprintf(&sb, "- body:\n%s\n", blk.body)
+	existing_vizs := vault.list_block_visualizations(db, blk.id, allocator)
+	if len(existing_vizs) > 0 {
+		strings.write_string(&sb, "- existing_visualizations:\n")
+		for vz in existing_vizs {
+			fmt.sbprintf(&sb, "  * kind=%s title=\"%s\" by=%s\n", vz.kind, vz.title, vz.by_agent)
+		}
+	}
 	strings.write_byte(&sb, '\n')
 	thread_msgs := vault.list_thread_messages(db, blk.id, 30, allocator)
 	if len(thread_msgs) > 0 {
@@ -1540,6 +1584,117 @@ build_audit_prompt :: proc(db: ^vault.DB, agent_name: string, repo_root: string,
 	}
 	strings.write_string(&sb, "Return ONLY the JSON object matching the schema.")
 	return strings.to_string(sb)
+}
+
+@(private)
+infer_image_mime :: proc(path: string, data: []u8) -> string {
+	if len(data) >= 8 && data[0] == 0x89 && data[1] == 'P' && data[2] == 'N' && data[3] == 'G' {
+		return "image/png"
+	}
+	if len(data) >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF {
+		return "image/jpeg"
+	}
+	if len(data) >= 4 && data[0] == 'G' && data[1] == 'I' && data[2] == 'F' && data[3] == '8' {
+		return "image/gif"
+	}
+	low := strings.to_lower(path, context.temp_allocator)
+	if strings.has_suffix(low, ".png")  do return "image/png"
+	if strings.has_suffix(low, ".jpg") || strings.has_suffix(low, ".jpeg") do return "image/jpeg"
+	if strings.has_suffix(low, ".bmp")  do return "image/bmp"
+	if strings.has_suffix(low, ".gif")  do return "image/gif"
+	return "application/octet-stream"
+}
+
+@(private)
+generate_video_poster_png :: proc(video_path: string, allocator := context.temp_allocator) -> (png_bytes: []u8, ok: bool) {
+	if len(video_path) == 0 || !is_cli_available_on_path("ffmpeg") do return nil, false
+	if fi, err := os.stat(video_path, context.temp_allocator); err != nil || fi.type == .Directory {
+		return nil, false
+	}
+
+	tmp_png := fmt.tprintf("/tmp/specify_poster_%d.png", time.now()._nsec)
+	defer _ = os.remove(tmp_png)
+
+	no_stop := false
+	// Try 0.5s first to skip black intro frames, then fall back to 0s for very short clips
+	for seek in ([?]string{"00:00:00.5", "00:00:00"}) {
+		_, _, code, _, ran_ok := run_cmd_cancelable(
+			"/tmp",
+			&no_stop,
+			[]string{"ffmpeg", "-y", "-loglevel", "error", "-ss", seek, "-i", video_path, "-frames:v", "1", tmp_png},
+			context.temp_allocator,
+		)
+		if ran_ok && code == 0 {
+			if data, rerr := os.read_entire_file(tmp_png, allocator); rerr == nil && len(data) > 0 {
+				return data, true
+			}
+		}
+	}
+	return nil, false
+}
+
+@(private)
+ingest_and_save_visualizations :: proc(db: ^vault.DB, agent_name: string, target_block_id: string, obj: json.Object) -> int {
+	vizs, ok := obj["visualizations"].(json.Array)
+	if !ok do return 0
+
+	saved := 0
+	for item in vizs {
+		vobj, is_o := item.(json.Object)
+		if !is_o do continue
+		bid, _ := vobj["block_id"].(json.String)
+		kind, ok_kind := vobj["kind"].(json.String)
+		title, _ := vobj["title"].(json.String)
+		caption, _ := vobj["caption"].(json.String)
+		source, _ := vobj["source"].(json.String)
+		asset_path, _ := vobj["asset_path"].(json.String)
+
+		if len(strings.trim_space(bid)) == 0 {
+			bid = target_block_id
+		}
+		clean_kind := strings.to_lower(strings.trim_space(kind), context.temp_allocator)
+		if !ok_kind || len(bid) == 0 do continue
+
+		clean_source := strings.trim_space(source)
+		clean_asset_path := strings.trim_space(asset_path)
+		asset_blake3 := ""
+
+		switch clean_kind {
+		case "flowchart":
+			if len(clean_source) == 0 do continue
+
+		case "screenshot":
+			path_raw := len(clean_asset_path) > 0 ? clean_asset_path : clean_source
+			if len(path_raw) == 0 do continue
+			expanded := expand_tilde_path(path_raw, context.temp_allocator)
+			data, rerr := os.read_entire_file(expanded, context.temp_allocator)
+			if rerr != nil || len(data) == 0 do continue
+			mime := infer_image_mime(expanded, data)
+			digest, pok := vault.put_asset(db, mime, data, 0, 0, context.temp_allocator)
+			if !pok do continue
+			asset_blake3 = digest
+			clean_source = expanded
+
+		case "video":
+			path_raw := len(clean_asset_path) > 0 ? clean_asset_path : clean_source
+			if len(path_raw) == 0 do continue
+			expanded := expand_tilde_path(path_raw, context.temp_allocator)
+			clean_source = expanded
+			if poster_png, gok := generate_video_poster_png(expanded, context.temp_allocator); gok {
+				if digest, pok := vault.put_asset(db, "image/png", poster_png, 0, 0, context.temp_allocator); pok {
+					asset_blake3 = digest
+				}
+			}
+
+		case:
+			continue
+		}
+
+		if _, uok := vault.upsert_block_visualization(db, bid, clean_kind, title, caption, clean_source, asset_blake3, -1, agent_name, "", context.temp_allocator); uok {
+			saved += 1
+		}
+	}
+	return saved
 }
 
 @(private)
@@ -1653,6 +1808,8 @@ apply_agent_response :: proc(db: ^vault.DB, agent_name: string, author_model: st
 			}
 		}
 	}
+
+	_ = ingest_and_save_visualizations(db, agent_name, target_block_id, obj)
 	return
 }
 
@@ -1914,7 +2071,8 @@ resolve_fixed_block :: proc(wa: ^Work_Agent, db: ^vault.DB, block_id: string, ex
 		"- `delete`: Suggest `propose_delete` for one-off complaints, bug reports, or temporary requests that no longer have durable spec value now that the fix is implemented.\n" +
 		"- `rewrite`: Suggest `propose_edit` ONLY when the block expresses a durable product requirement or design principle worth keeping in the spec, rewritten into a concise, timeless, declarative statement in the user's voice (`new_body`).\n" +
 		"  STRICTLY FORBIDDEN: NEVER write accretive status/changelog statements like \"The blocks are now named.\", \"Fixed: ...\", or \"This now works.\" If there is no timeless requirement worth keeping, choose `delete` instead.\n" +
-		"- `keep`: Choose this ONLY if the block is already a clean, concise, durable declarative spec statement matching the implemented code (or if the fix was NOT actually applied in the code).\n\n",
+		"- `keep`: Choose this ONLY if the block is already a clean, concise, durable declarative spec statement matching the implemented code (or if the fix was NOT actually applied in the code).\n" +
+		"- VISUALIZATIONS: You may also optionally emit `visualizations` (`{block_id, kind, title, caption, source, asset_path}`) to attach a helpful `flowchart` (`A -> B -> C`), `screenshot` (`asset_path` to PNG/JPEG), or `video` (`asset_path`/`source` to a video file) below the block whenever it clarifies the implemented architecture, workflow, or UI.\n\n",
 		wa.name, wa.parent_agent, target_repo, wa.pool.repo_root, target_repo,
 	)
 
@@ -1971,6 +2129,7 @@ resolve_fixed_block :: proc(wa: ^Work_Agent, db: ^vault.DB, block_id: string, ex
 	}
 
 	author_model := fmt.tprintf("%s:%s", provider, run_model)
+	_ = ingest_and_save_visualizations(db, wa.name, block_id, obj)
 	// Work agents NEVER mutate/delete blocks directly; they emit proposals on their assigned blocks for human approval ([ga]).
 	switch decision {
 	case "delete":
@@ -2388,7 +2547,8 @@ execute_approved_action :: proc(wa: ^Work_Agent, db: ^vault.DB) -> (completed: b
 		"- You are allowed to read and edit whatever repositories or files on the system are needed to fulfill the approved proposal (when modifying Specify itself, use your isolated worktree so hot reload lands cleanly).\n" +
 		"- You may read any vault blocks for context (summary below, plus read-only SQLite access to `%s`).\n" +
 		"- You may use read-only internet/web lookups whenever helpful for documentation, APIs, or external references.\n" +
-		"- NEVER directly edit or delete vault blocks in `vault.db` — after you finish the code work, you will suggest any block updates as proposals for human approval (`[ga]`).\n\n" +
+		"- NEVER directly edit or delete vault blocks in `vault.db` — after you finish the code work, you will suggest any block updates as proposals for human approval (`[ga]`).\n" +
+		"- VISUALIZATIONS: Proactively look for opportunities to produce helpful visual artifacts (flowcharts, screenshots, or short demo videos) for the assigned block so they can be attached below the block during post-fix resolution.\n\n" +
 		"Spec Block (%s):\n%s\n\n" +
 		"Approved Proposal:\n%s\n\n",
 		wa.assigned_csv, wa.pool.vault_path, act.block_id, blk.body, act.payload_json,

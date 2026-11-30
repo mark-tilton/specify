@@ -13,6 +13,8 @@ build_shaders() {
 	glslc -fshader-stage=frag "$ROOT/shaders/rect.frag"  -o "$SHADER_OUT/rect.frag.spv"
 	glslc -fshader-stage=vert "$ROOT/shaders/glyph.vert" -o "$SHADER_OUT/glyph.vert.spv"
 	glslc -fshader-stage=frag "$ROOT/shaders/glyph.frag" -o "$SHADER_OUT/glyph.frag.spv"
+	glslc -fshader-stage=vert "$ROOT/shaders/image.vert" -o "$SHADER_OUT/image.vert.spv"
+	glslc -fshader-stage=frag "$ROOT/shaders/image.frag" -o "$SHADER_OUT/image.frag.spv"
 }
 
 build_app() {

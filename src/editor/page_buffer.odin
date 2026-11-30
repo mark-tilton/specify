@@ -577,6 +577,23 @@ buffer_relayout :: proc(b: ^Page_Buffer, r: ^ui.Renderer, pane_w: f32, show_meta
 			y = bl.y_meta
 		}
 
+		// Reserve space for any attached visualizations (flowcharts, screenshots, videos) below metadata
+		if len(it.visualizations) > 0 {
+			card_w := max(pane_w - ui.GUTTER_TOTAL_W - indent_x - 28.0, 200.0)
+			y += 4.0
+			for v in it.visualizations {
+				tex_w, tex_h: i32 = 0, 0
+				if len(v.asset_blake3) > 0 {
+					if _, cw, ch, found, ok := ui.renderer_has_cached_texture(r, v.asset_blake3); found && ok {
+						tex_w = cw
+						tex_h = ch
+					}
+				}
+				card_h, _, _, _ := viz_card_layout(v, card_w, m_small, tex_w, tex_h)
+				y += card_h + 6.0
+			}
+		}
+
 		// Reserve space for any inline pending proposals on this block (wrapped cleanly)
 		if len(it.proposals) > 0 {
 			card_w := max(pane_w - ui.GUTTER_TOTAL_W - indent_x - 28.0, 200.0)

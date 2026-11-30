@@ -47,20 +47,42 @@ Block_Usage :: struct {
 	heading:    string,
 }
 
+Visualization_Record :: struct {
+	id:           string,
+	block_id:     string,
+	kind:         string, // "flowchart" | "screenshot" | "video"
+	title:        string,
+	caption:      string,
+	source:       string, // flowchart DSL or media path
+	asset_blake3: string, // references assets(blake3) when binary media/poster is stored
+	ord:          i32,
+	by_agent:     string,
+	created_at:   i64,
+}
+
+Asset_Record :: struct {
+	blake3: string,
+	mime:   string,
+	bytes:  []u8,
+	width:  i32,
+	height: i32,
+}
+
 Page_Item :: struct {
-	ord:        i32,
-	item_kind:  string, // "block" | "heading"
-	heading:    string,
-	style:      string, // "prose"
-	block_id:   string,
-	block_kind: string, // "prose" | "viz/diagram" | "viz/ui" | "viz/chart" | "asset/image"
-	title:      string,
-	body:       string,
-	blake3:     string,
-	tags:         [dynamic]string,
-	pages:        [dynamic]string, // Pages this block is placed on (shown in metadata bar)
-	proposals:    [dynamic]Proposal_Record,
-	thread_count: i32,
+	ord:            i32,
+	item_kind:      string, // "block" | "heading"
+	heading:        string,
+	style:          string, // "prose"
+	block_id:       string,
+	block_kind:     string, // "prose" | "viz/diagram" | "viz/ui" | "viz/chart" | "asset/image"
+	title:          string,
+	body:           string,
+	blake3:         string,
+	tags:           [dynamic]string,
+	pages:          [dynamic]string, // Pages this block is placed on (shown in metadata bar)
+	proposals:      [dynamic]Proposal_Record,
+	visualizations: [dynamic]Visualization_Record,
+	thread_count:   i32,
 }
 
 Page_Data :: struct {
@@ -314,6 +336,22 @@ CREATE TABLE IF NOT EXISTS block_thread_messages (
 
 CREATE INDEX IF NOT EXISTS idx_block_thread_messages_block_created
 	ON block_thread_messages(block_id, created_at);
+
+CREATE TABLE IF NOT EXISTS block_visualizations (
+	id           TEXT PRIMARY KEY,
+	block_id     TEXT NOT NULL REFERENCES blocks(id) ON DELETE CASCADE,
+	kind         TEXT NOT NULL CHECK (kind IN ('flowchart', 'screenshot', 'video')),
+	title        TEXT NOT NULL DEFAULT '',
+	caption      TEXT NOT NULL DEFAULT '',
+	source       TEXT NOT NULL DEFAULT '',
+	asset_blake3 TEXT NOT NULL DEFAULT '',
+	ord          INTEGER NOT NULL DEFAULT 0,
+	by_agent     TEXT NOT NULL DEFAULT 'agent',
+	created_at   INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_block_visualizations_block_ord
+	ON block_visualizations(block_id, ord, created_at);
 `
 
 now_ms :: proc() -> i64 {
@@ -353,6 +391,13 @@ hash_body :: proc(body: string, allocator := context.allocator) -> string {
 	digest: [64]u8
 	h := hash.hash_string_to_buffer(.BLAKE2B, body, digest[:])
 	encoded := hex.encode(h[:8], allocator)
+	return string(encoded)
+}
+
+hash_bytes :: proc(data: []u8, allocator := context.allocator) -> string {
+	digest: [64]u8
+	h := hash.hash_bytes_to_buffer(.BLAKE2B, data, digest[:])
+	encoded := hex.encode(h[:16], allocator)
 	return string(encoded)
 }
 
@@ -2354,6 +2399,291 @@ load_proposals_for_block :: proc(db: ^DB, block_id: string, out: ^[dynamic]Propo
 	}
 }
 
+free_asset_record :: proc(a: ^Asset_Record) {
+	delete(a.blake3)
+	delete(a.mime)
+	delete(a.bytes)
+	a^ = {}
+}
+
+put_asset :: proc(
+	db: ^DB,
+	mime: string,
+	bytes: []u8,
+	width: i32 = 0,
+	height: i32 = 0,
+	allocator := context.temp_allocator,
+) -> (blake3: string, ok: bool) {
+	if db == nil || len(bytes) == 0 do return "", false
+	clean_mime := strings.trim_space(mime)
+	if len(clean_mime) == 0 do clean_mime = "application/octet-stream"
+
+	digest := hash_bytes(bytes, allocator)
+	stmt: ^Stmt
+	if sqlite3_prepare_v2(
+		db,
+		`INSERT INTO assets (blake3, mime, bytes, width, height)
+		 VALUES (?1, ?2, ?3, ?4, ?5)
+		 ON CONFLICT(blake3) DO UPDATE SET
+		   mime   = excluded.mime,
+		   width  = CASE WHEN excluded.width > 0 THEN excluded.width ELSE assets.width END,
+		   height = CASE WHEN excluded.height > 0 THEN excluded.height ELSE assets.height END;`,
+		-1,
+		&stmt,
+		nil,
+	) != SQLITE_OK {
+		return "", false
+	}
+	defer sqlite3_finalize(stmt)
+
+	bind_str(stmt, 1, digest)
+	bind_str(stmt, 2, clean_mime)
+	sqlite3_bind_blob(stmt, 3, raw_data(bytes), c.int(len(bytes)), SQLITE_TRANSIENT)
+	sqlite3_bind_int(stmt, 4, c.int(width))
+	sqlite3_bind_int(stmt, 5, c.int(height))
+	if sqlite3_step(stmt) != SQLITE_DONE {
+		return "", false
+	}
+	return digest, true
+}
+
+get_asset :: proc(db: ^DB, blake3: string, allocator := context.allocator) -> (asset: Asset_Record, ok: bool) {
+	clean_hash := strings.trim_space(blake3)
+	if db == nil || len(clean_hash) == 0 do return {}, false
+
+	stmt: ^Stmt
+	if sqlite3_prepare_v2(
+		db,
+		"SELECT blake3, mime, bytes, width, height FROM assets WHERE blake3 = ?1;",
+		-1,
+		&stmt,
+		nil,
+	) != SQLITE_OK {
+		return {}, false
+	}
+	defer sqlite3_finalize(stmt)
+
+	bind_str(stmt, 1, clean_hash)
+	if sqlite3_step(stmt) != SQLITE_ROW {
+		return {}, false
+	}
+
+	blob_ptr := sqlite3_column_blob(stmt, 2)
+	blob_len := int(sqlite3_column_bytes(stmt, 2))
+	data: []u8 = nil
+	if blob_ptr != nil && blob_len > 0 {
+		data = make([]u8, blob_len, allocator)
+		src := (cast([^]u8)blob_ptr)[:blob_len]
+		copy(data, src)
+	}
+
+	return Asset_Record{
+		blake3 = col_str(stmt, 0, allocator),
+		mime   = col_str(stmt, 1, allocator),
+		bytes  = data,
+		width  = i32(sqlite3_column_int(stmt, 3)),
+		height = i32(sqlite3_column_int(stmt, 4)),
+	}, true
+}
+
+free_visualization_records :: proc(recs: ^[dynamic]Visualization_Record) {
+	for v in recs^ {
+		delete(v.id)
+		delete(v.block_id)
+		delete(v.kind)
+		delete(v.title)
+		delete(v.caption)
+		delete(v.source)
+		delete(v.asset_blake3)
+		delete(v.by_agent)
+	}
+	delete(recs^)
+	recs^ = nil
+}
+
+upsert_block_visualization :: proc(
+	db: ^DB,
+	block_id: string,
+	kind: string,
+	title: string,
+	caption: string,
+	source: string,
+	asset_blake3 := "",
+	ord: i32 = -1,
+	by_agent := "agent",
+	id := "",
+	allocator := context.temp_allocator,
+) -> (viz_id: string, ok: bool) {
+	bid := strings.trim_space(block_id)
+	clean_kind := strings.to_lower(strings.trim_space(kind), context.temp_allocator)
+	if db == nil || len(bid) == 0 do return "", false
+	if clean_kind != "flowchart" && clean_kind != "screenshot" && clean_kind != "video" {
+		return "", false
+	}
+
+	// Verify target block exists
+	stmt: ^Stmt
+	if sqlite3_prepare_v2(db, "SELECT 1 FROM blocks WHERE id = ?1;", -1, &stmt, nil) != SQLITE_OK {
+		return "", false
+	}
+	bind_str(stmt, 1, bid)
+	block_exists := sqlite3_step(stmt) == SQLITE_ROW
+	sqlite3_finalize(stmt)
+	if !block_exists do return "", false
+
+	clean_title := strings.trim_space(title)
+	clean_caption := strings.trim_space(caption)
+	clean_source := strings.trim_space(source)
+	clean_asset := strings.trim_space(asset_blake3)
+	clean_agent := strings.trim_space(by_agent)
+	if len(clean_agent) == 0 do clean_agent = "agent"
+
+	target_id := strings.trim_space(id)
+	target_ord := ord
+
+	// Deduplicate by (block_id, kind, title) or (block_id, kind, asset_blake3) when no explicit id is passed
+	if len(target_id) == 0 {
+		if len(clean_title) > 0 {
+			if sqlite3_prepare_v2(
+				db,
+				"SELECT id, ord FROM block_visualizations WHERE block_id = ?1 AND kind = ?2 AND LOWER(title) = LOWER(?3) LIMIT 1;",
+				-1,
+				&stmt,
+				nil,
+			) == SQLITE_OK {
+				bind_str(stmt, 1, bid)
+				bind_str(stmt, 2, clean_kind)
+				bind_str(stmt, 3, clean_title)
+				if sqlite3_step(stmt) == SQLITE_ROW {
+					target_id = col_str(stmt, 0, allocator)
+					if target_ord < 0 {
+						target_ord = i32(sqlite3_column_int(stmt, 1))
+					}
+				}
+				sqlite3_finalize(stmt)
+			}
+		} else if len(clean_asset) > 0 {
+			if sqlite3_prepare_v2(
+				db,
+				"SELECT id, ord FROM block_visualizations WHERE block_id = ?1 AND kind = ?2 AND asset_blake3 = ?3 LIMIT 1;",
+				-1,
+				&stmt,
+				nil,
+			) == SQLITE_OK {
+				bind_str(stmt, 1, bid)
+				bind_str(stmt, 2, clean_kind)
+				bind_str(stmt, 3, clean_asset)
+				if sqlite3_step(stmt) == SQLITE_ROW {
+					target_id = col_str(stmt, 0, allocator)
+					if target_ord < 0 {
+						target_ord = i32(sqlite3_column_int(stmt, 1))
+					}
+				}
+				sqlite3_finalize(stmt)
+			}
+		}
+	} else {
+		target_id = strings.clone(target_id, allocator)
+	}
+
+	if len(target_id) == 0 {
+		target_id = generate_ulid(allocator)
+	}
+
+	if target_ord < 0 {
+		target_ord = 0
+		if sqlite3_prepare_v2(
+			db,
+			"SELECT COALESCE(MAX(ord) + 1, 0) FROM block_visualizations WHERE block_id = ?1;",
+			-1,
+			&stmt,
+			nil,
+		) == SQLITE_OK {
+			bind_str(stmt, 1, bid)
+			if sqlite3_step(stmt) == SQLITE_ROW {
+				target_ord = i32(sqlite3_column_int(stmt, 0))
+			}
+			sqlite3_finalize(stmt)
+		}
+	}
+
+	if sqlite3_prepare_v2(
+		db,
+		`INSERT INTO block_visualizations (id, block_id, kind, title, caption, source, asset_blake3, ord, by_agent, created_at)
+		 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+		 ON CONFLICT(id) DO UPDATE SET
+		   kind         = excluded.kind,
+		   title        = excluded.title,
+		   caption      = excluded.caption,
+		   source       = excluded.source,
+		   asset_blake3 = CASE WHEN excluded.asset_blake3 != '' THEN excluded.asset_blake3 ELSE block_visualizations.asset_blake3 END,
+		   ord          = excluded.ord,
+		   by_agent     = excluded.by_agent,
+		   created_at   = excluded.created_at;`,
+		-1,
+		&stmt,
+		nil,
+	) != SQLITE_OK {
+		return "", false
+	}
+	defer sqlite3_finalize(stmt)
+
+	bind_str(stmt, 1, target_id)
+	bind_str(stmt, 2, bid)
+	bind_str(stmt, 3, clean_kind)
+	bind_str(stmt, 4, clean_title)
+	bind_str(stmt, 5, clean_caption)
+	bind_str(stmt, 6, clean_source)
+	bind_str(stmt, 7, clean_asset)
+	sqlite3_bind_int(stmt, 8, c.int(target_ord))
+	bind_str(stmt, 9, clean_agent)
+	sqlite3_bind_int64(stmt, 10, now_ms())
+	if sqlite3_step(stmt) != SQLITE_DONE {
+		return "", false
+	}
+	return target_id, true
+}
+
+@(private)
+load_visualizations_for_block :: proc(db: ^DB, block_id: string, out: ^[dynamic]Visualization_Record, allocator := context.allocator) {
+	if db == nil || len(block_id) == 0 do return
+	stmt: ^Stmt
+	if sqlite3_prepare_v2(
+		db,
+		`SELECT id, block_id, kind, title, caption, source, asset_blake3, ord, by_agent, created_at
+		 FROM block_visualizations
+		 WHERE block_id = ?1
+		 ORDER BY ord ASC, created_at ASC;`,
+		-1,
+		&stmt,
+		nil,
+	) != SQLITE_OK {
+		return
+	}
+	defer sqlite3_finalize(stmt)
+	bind_str(stmt, 1, block_id)
+	for sqlite3_step(stmt) == SQLITE_ROW {
+		append(out, Visualization_Record{
+			id           = col_str(stmt, 0, allocator),
+			block_id     = col_str(stmt, 1, allocator),
+			kind         = col_str(stmt, 2, allocator),
+			title        = col_str(stmt, 3, allocator),
+			caption      = col_str(stmt, 4, allocator),
+			source       = col_str(stmt, 5, allocator),
+			asset_blake3 = col_str(stmt, 6, allocator),
+			ord          = i32(sqlite3_column_int(stmt, 7)),
+			by_agent     = col_str(stmt, 8, allocator),
+			created_at   = sqlite3_column_int64(stmt, 9),
+		})
+	}
+}
+
+list_block_visualizations :: proc(db: ^DB, block_id: string, allocator := context.allocator) -> [dynamic]Visualization_Record {
+	out := make([dynamic]Visualization_Record, allocator)
+	load_visualizations_for_block(db, block_id, &out, allocator)
+	return out
+}
+
 free_page_data :: proc(page: ^Page_Data) {
 	delete(page.id)
 	delete(page.slug)
@@ -2385,6 +2715,7 @@ free_page_data :: proc(page: ^Page_Data) {
 			delete(p.status)
 		}
 		delete(it.proposals)
+		free_visualization_records(&it.visualizations)
 	}
 	delete(page.items)
 	page^ = {}
@@ -2409,21 +2740,23 @@ load_page :: proc(db: ^DB, slug: string, allocator := context.allocator) -> (pag
 			ord: i32 = 0
 			for sqlite3_step(stmt) == SQLITE_ROW {
 				item := Page_Item{
-					ord        = ord,
-					item_kind  = strings.clone("block", allocator),
-					style      = strings.clone("prose", allocator),
-					block_id   = col_str(stmt, 0, allocator),
-					block_kind = col_str(stmt, 1, allocator),
-					title      = col_str(stmt, 2, allocator),
-					body       = col_str(stmt, 3, allocator),
-					blake3     = col_str(stmt, 4, allocator),
-					tags       = make([dynamic]string, allocator),
-					pages      = make([dynamic]string, allocator),
-					proposals  = make([dynamic]Proposal_Record, allocator),
+					ord            = ord,
+					item_kind      = strings.clone("block", allocator),
+					style          = strings.clone("prose", allocator),
+					block_id       = col_str(stmt, 0, allocator),
+					block_kind     = col_str(stmt, 1, allocator),
+					title          = col_str(stmt, 2, allocator),
+					body           = col_str(stmt, 3, allocator),
+					blake3         = col_str(stmt, 4, allocator),
+					tags           = make([dynamic]string, allocator),
+					pages          = make([dynamic]string, allocator),
+					proposals      = make([dynamic]Proposal_Record, allocator),
+					visualizations = make([dynamic]Visualization_Record, allocator),
 				}
 				load_tags_for_block(db, item.block_id, &item.tags, allocator)
 				load_pages_for_block(db, item.block_id, &item.pages, allocator)
 				load_proposals_for_block(db, item.block_id, &item.proposals, allocator)
+				load_visualizations_for_block(db, item.block_id, &item.visualizations, allocator)
 				item.thread_count = count_thread_messages(db, item.block_id)
 				append(&page.items, item)
 				ord += 1
@@ -2461,21 +2794,23 @@ load_page :: proc(db: ^DB, slug: string, allocator := context.allocator) -> (pag
 			ord: i32 = 0
 			for sqlite3_step(stmt) == SQLITE_ROW {
 				item := Page_Item{
-					ord        = ord,
-					item_kind  = strings.clone("block", allocator),
-					style      = strings.clone("prose", allocator),
-					block_id   = col_str(stmt, 0, allocator),
-					block_kind = col_str(stmt, 1, allocator),
-					title      = col_str(stmt, 2, allocator),
-					body       = col_str(stmt, 3, allocator),
-					blake3     = col_str(stmt, 4, allocator),
-					tags       = make([dynamic]string, allocator),
-					pages      = make([dynamic]string, allocator),
-					proposals  = make([dynamic]Proposal_Record, allocator),
+					ord            = ord,
+					item_kind      = strings.clone("block", allocator),
+					style          = strings.clone("prose", allocator),
+					block_id       = col_str(stmt, 0, allocator),
+					block_kind     = col_str(stmt, 1, allocator),
+					title          = col_str(stmt, 2, allocator),
+					body           = col_str(stmt, 3, allocator),
+					blake3         = col_str(stmt, 4, allocator),
+					tags           = make([dynamic]string, allocator),
+					pages          = make([dynamic]string, allocator),
+					proposals      = make([dynamic]Proposal_Record, allocator),
+					visualizations = make([dynamic]Visualization_Record, allocator),
 				}
 				load_tags_for_block(db, item.block_id, &item.tags, allocator)
 				load_pages_for_block(db, item.block_id, &item.pages, allocator)
 				load_proposals_for_block(db, item.block_id, &item.proposals, allocator)
+				load_visualizations_for_block(db, item.block_id, &item.visualizations, allocator)
 				item.thread_count = count_thread_messages(db, item.block_id)
 				append(&page.items, item)
 				ord += 1
@@ -2514,23 +2849,25 @@ load_page :: proc(db: ^DB, slug: string, allocator := context.allocator) -> (pag
 		bind_str(stmt, 1, page.id)
 		for sqlite3_step(stmt) == SQLITE_ROW {
 			item := Page_Item{
-				ord        = i32(sqlite3_column_int(stmt, 0)),
-				item_kind  = col_str(stmt, 1, allocator),
-				heading    = col_str(stmt, 2, allocator),
-				style      = col_str(stmt, 3, allocator),
-				block_id   = col_str(stmt, 4, allocator),
-				block_kind = col_str(stmt, 5, allocator),
-				title      = col_str(stmt, 6, allocator),
-				body       = col_str(stmt, 7, allocator),
-				blake3     = col_str(stmt, 8, allocator),
-				tags       = make([dynamic]string, allocator),
-				pages      = make([dynamic]string, allocator),
-				proposals  = make([dynamic]Proposal_Record, allocator),
+				ord            = i32(sqlite3_column_int(stmt, 0)),
+				item_kind      = col_str(stmt, 1, allocator),
+				heading        = col_str(stmt, 2, allocator),
+				style          = col_str(stmt, 3, allocator),
+				block_id       = col_str(stmt, 4, allocator),
+				block_kind     = col_str(stmt, 5, allocator),
+				title          = col_str(stmt, 6, allocator),
+				body           = col_str(stmt, 7, allocator),
+				blake3         = col_str(stmt, 8, allocator),
+				tags           = make([dynamic]string, allocator),
+				pages          = make([dynamic]string, allocator),
+				proposals      = make([dynamic]Proposal_Record, allocator),
+				visualizations = make([dynamic]Visualization_Record, allocator),
 			}
 			if len(item.block_id) > 0 {
 				load_tags_for_block(db, item.block_id, &item.tags, allocator)
 				load_pages_for_block(db, item.block_id, &item.pages, allocator)
 				load_proposals_for_block(db, item.block_id, &item.proposals, allocator)
+				load_visualizations_for_block(db, item.block_id, &item.visualizations, allocator)
 				item.thread_count = count_thread_messages(db, item.block_id)
 			}
 			append(&page.items, item)

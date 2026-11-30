@@ -1,11 +1,14 @@
 package specify_ui
 
+import "core:c"
 import "core:fmt"
 import "core:math"
 import "core:mem"
 import "core:os"
+import "core:strings"
 import "core:unicode/utf8"
 import sdl "vendor:sdl3"
+import stbi "vendor:stb/image"
 import shared "specify:shared"
 
 Rect_Instance :: struct #align (16) {
@@ -23,15 +26,38 @@ Glyph_Instance :: struct #align (16) {
 	color: [4]f32,
 }
 
+Image_Instance :: struct #align (16) {
+	rect: [4]f32, // x, y, w, h
+	uv:   [4]f32, // u0, v0, u1, v1
+	clip: [4]f32, // cx, cy, cw, ch
+	tint: [4]f32,
+}
+
 Draw_Cmd_Kind :: enum u8 {
 	Rect,
 	Glyph,
+	Image,
 }
 
 Draw_Cmd :: struct {
 	kind:           Draw_Cmd_Kind,
 	first_instance: u32,
 	count:          u32,
+	tex:            ^sdl.GPUTexture, // non-nil for .Image
+}
+
+Cached_Texture :: struct {
+	tex:    ^sdl.GPUTexture,
+	width:  i32,
+	height: i32,
+	failed: bool,
+}
+
+Pending_Tex_Upload :: struct {
+	tex:    ^sdl.GPUTexture,
+	width:  u32,
+	height: u32,
+	pixels: []u8, // owned RGBA8 bytes, freed after GPU copy pass
 }
 
 Renderer :: struct {
@@ -41,6 +67,7 @@ Renderer :: struct {
 
 	rect_pipeline:    ^sdl.GPUGraphicsPipeline,
 	glyph_pipeline:   ^sdl.GPUGraphicsPipeline,
+	image_pipeline:   ^sdl.GPUGraphicsPipeline,
 	atlas_tex:        ^sdl.GPUTexture,
 	atlas_sampler:    ^sdl.GPUSampler,
 
@@ -48,13 +75,19 @@ Renderer :: struct {
 	rect_buf_cap:     u32,
 	glyph_buf:        ^sdl.GPUBuffer,
 	glyph_buf_cap:    u32,
+	image_buf:        ^sdl.GPUBuffer,
+	image_buf_cap:    u32,
 	transfer_buf:     ^sdl.GPUTransferBuffer,
 	transfer_cap:     u32,
 
 	rects:            [dynamic]Rect_Instance,
 	glyphs:           [dynamic]Glyph_Instance,
+	images:           [dynamic]Image_Instance,
 	cmds:             [dynamic]Draw_Cmd,
 	clip_stack:       [dynamic][4]f32,
+
+	tex_cache:        map[string]Cached_Texture,
+	pending_uploads:  [dynamic]Pending_Tex_Upload,
 }
 
 @(private)
@@ -172,6 +205,34 @@ renderer_init :: proc(r: ^Renderer, host: ^shared.Host_API) -> bool {
 		return false
 	}
 
+	// Image pipeline (RGBA8 textured quads for screenshots & video posters)
+	image_vs := load_shader(r.gpu, shader_dir, "image.vert.spv", .VERTEX, 0, 1, 1)
+	image_fs := load_shader(r.gpu, shader_dir, "image.frag.spv", .FRAGMENT, 1, 0, 0)
+	if image_vs == nil || image_fs == nil {
+		return false
+	}
+	defer sdl.ReleaseGPUShader(r.gpu, image_vs)
+	defer sdl.ReleaseGPUShader(r.gpu, image_fs)
+
+	image_pipe_info := sdl.GPUGraphicsPipelineCreateInfo{
+		vertex_shader   = image_vs,
+		fragment_shader = image_fs,
+		primitive_type  = .TRIANGLELIST,
+		rasterizer_state = {
+			fill_mode = .FILL,
+			cull_mode = .NONE,
+		},
+		target_info = {
+			color_target_descriptions = &color_target,
+			num_color_targets         = 1,
+		},
+	}
+	r.image_pipeline = sdl.CreateGPUGraphicsPipeline(r.gpu, image_pipe_info)
+	if r.image_pipeline == nil {
+		fmt.eprintf("[ui] image pipeline failed: %s\n", sdl.GetError())
+		return false
+	}
+
 	// Atlas texture & sampler
 	tex_info := sdl.GPUTextureCreateInfo{
 		type                 = .D2,
@@ -205,8 +266,11 @@ renderer_init :: proc(r: ^Renderer, host: ^shared.Host_API) -> bool {
 
 	r.rects = make([dynamic]Rect_Instance, 0, 512)
 	r.glyphs = make([dynamic]Glyph_Instance, 0, 4096)
+	r.images = make([dynamic]Image_Instance, 0, 64)
 	r.cmds = make([dynamic]Draw_Cmd, 0, 32)
 	r.clip_stack = make([dynamic][4]f32, 0, 8)
+	r.tex_cache = make(map[string]Cached_Texture, 32)
+	r.pending_uploads = make([dynamic]Pending_Tex_Upload, 0, 8)
 	return true
 }
 
@@ -214,15 +278,33 @@ renderer_destroy :: proc(r: ^Renderer) {
 	if r.gpu != nil {
 		if r.rect_pipeline != nil  do sdl.ReleaseGPUGraphicsPipeline(r.gpu, r.rect_pipeline)
 		if r.glyph_pipeline != nil do sdl.ReleaseGPUGraphicsPipeline(r.gpu, r.glyph_pipeline)
+		if r.image_pipeline != nil do sdl.ReleaseGPUGraphicsPipeline(r.gpu, r.image_pipeline)
 		if r.atlas_tex != nil      do sdl.ReleaseGPUTexture(r.gpu, r.atlas_tex)
 		if r.atlas_sampler != nil  do sdl.ReleaseGPUSampler(r.gpu, r.atlas_sampler)
 		if r.rect_buf != nil       do sdl.ReleaseGPUBuffer(r.gpu, r.rect_buf)
 		if r.glyph_buf != nil      do sdl.ReleaseGPUBuffer(r.gpu, r.glyph_buf)
+		if r.image_buf != nil      do sdl.ReleaseGPUBuffer(r.gpu, r.image_buf)
 		if r.transfer_buf != nil   do sdl.ReleaseGPUTransferBuffer(r.gpu, r.transfer_buf)
+		for k, v in r.tex_cache {
+			if v.tex != nil {
+				sdl.ReleaseGPUTexture(r.gpu, v.tex)
+			}
+			delete(k)
+		}
+	} else {
+		for k in r.tex_cache {
+			delete(k)
+		}
 	}
+	for u in r.pending_uploads {
+		delete(u.pixels)
+	}
+	delete(r.pending_uploads)
+	delete(r.tex_cache)
 	atlas_destroy(&r.atlas)
 	delete(r.rects)
 	delete(r.glyphs)
+	delete(r.images)
 	delete(r.cmds)
 	delete(r.clip_stack)
 	r^ = {}
@@ -231,6 +313,7 @@ renderer_destroy :: proc(r: ^Renderer) {
 renderer_begin :: proc(r: ^Renderer) {
 	clear(&r.rects)
 	clear(&r.glyphs)
+	clear(&r.images)
 	clear(&r.cmds)
 	clear(&r.clip_stack)
 }
@@ -263,15 +346,87 @@ current_clip :: proc(r: ^Renderer) -> [4]f32 {
 }
 
 @(private)
-record_cmd :: proc(r: ^Renderer, kind: Draw_Cmd_Kind, instance_idx: u32) {
+record_cmd :: proc(r: ^Renderer, kind: Draw_Cmd_Kind, instance_idx: u32, tex: ^sdl.GPUTexture = nil) {
 	if len(r.cmds) > 0 {
 		last := &r.cmds[len(r.cmds) - 1]
-		if last.kind == kind && last.first_instance + last.count == instance_idx {
+		if last.kind == kind && last.tex == tex && last.first_instance + last.count == instance_idx {
 			last.count += 1
 			return
 		}
 	}
-	append(&r.cmds, Draw_Cmd{kind = kind, first_instance = instance_idx, count = 1})
+	append(&r.cmds, Draw_Cmd{kind = kind, first_instance = instance_idx, count = 1, tex = tex})
+}
+
+renderer_has_cached_texture :: proc(r: ^Renderer, key: string) -> (tex: ^sdl.GPUTexture, w: i32, h: i32, found: bool, ok: bool) {
+	if r == nil || len(key) == 0 do return nil, 0, 0, false, false
+	entry, exists := r.tex_cache[key]
+	if !exists do return nil, 0, 0, false, false
+	if entry.failed || entry.tex == nil do return nil, 0, 0, true, false
+	return entry.tex, entry.width, entry.height, true, true
+}
+
+renderer_get_or_upload_texture :: proc(r: ^Renderer, key: string, encoded_bytes: []u8) -> (tex: ^sdl.GPUTexture, w: i32, h: i32, ok: bool) {
+	if r == nil || r.gpu == nil || len(key) == 0 do return nil, 0, 0, false
+	if entry, exists := r.tex_cache[key]; exists {
+		if entry.failed || entry.tex == nil do return nil, 0, 0, false
+		return entry.tex, entry.width, entry.height, true
+	}
+	if len(encoded_bytes) == 0 do return nil, 0, 0, false
+
+	iw, ih, comp: c.int
+	decoded := stbi.load_from_memory(raw_data(encoded_bytes), c.int(len(encoded_bytes)), &iw, &ih, &comp, 4)
+	if decoded == nil || iw <= 0 || ih <= 0 {
+		if decoded != nil do stbi.image_free(decoded)
+		r.tex_cache[strings.clone(key)] = Cached_Texture{failed = true}
+		return nil, 0, 0, false
+	}
+	defer stbi.image_free(decoded)
+
+	tex_info := sdl.GPUTextureCreateInfo{
+		type                 = .D2,
+		format               = .R8G8B8A8_UNORM,
+		usage                = {.SAMPLER},
+		width                = u32(iw),
+		height               = u32(ih),
+		layer_count_or_depth = 1,
+		num_levels           = 1,
+		sample_count         = ._1,
+	}
+	gpu_tex := sdl.CreateGPUTexture(r.gpu, tex_info)
+	if gpu_tex == nil {
+		fmt.eprintf("[ui] CreateGPUTexture(RGBA8) failed: %s\n", sdl.GetError())
+		r.tex_cache[strings.clone(key)] = Cached_Texture{failed = true}
+		return nil, 0, 0, false
+	}
+
+	byte_count := int(iw) * int(ih) * 4
+	owned_pixels := make([]u8, byte_count)
+	mem.copy(raw_data(owned_pixels), decoded, byte_count)
+	append(&r.pending_uploads, Pending_Tex_Upload{
+		tex    = gpu_tex,
+		width  = u32(iw),
+		height = u32(ih),
+		pixels = owned_pixels,
+	})
+	r.tex_cache[strings.clone(key)] = Cached_Texture{
+		tex    = gpu_tex,
+		width  = i32(iw),
+		height = i32(ih),
+		failed = false,
+	}
+	return gpu_tex, i32(iw), i32(ih), true
+}
+
+draw_image :: proc(r: ^Renderer, tex: ^sdl.GPUTexture, x, y, w, h: f32, tint: Color = {1, 1, 1, 1}, uv: [4]f32 = {0, 0, 1, 1}) {
+	if tex == nil || w <= 0 || h <= 0 || tint.a <= 0 do return
+	idx := u32(len(r.images))
+	append(&r.images, Image_Instance{
+		rect = {x, y, w, h},
+		uv   = uv,
+		clip = current_clip(r),
+		tint = tint,
+	})
+	record_cmd(r, .Image, idx, tex)
 }
 
 draw_rect :: proc(r: ^Renderer, x, y, w, h: f32, color: Color) {
@@ -421,19 +576,31 @@ renderer_submit :: proc(r: ^Renderer, host: ^shared.Host_API) {
 
 	rect_bytes := u32(len(r.rects) * size_of(Rect_Instance))
 	glyph_bytes := u32(len(r.glyphs) * size_of(Glyph_Instance))
+	image_bytes := u32(len(r.images) * size_of(Image_Instance))
 	atlas_bytes := r.atlas.dirty ? u32(ATLAS_W * ATLAS_H) : u32(0)
 
 	// Align offsets inside transfer buffer to 16 bytes
 	off_rect: u32 = 0
 	off_glyph := (off_rect + rect_bytes + 15) & ~u32(15)
-	off_atlas := (off_glyph + glyph_bytes + 15) & ~u32(15)
-	total_upload := off_atlas + atlas_bytes
+	off_image := (off_glyph + glyph_bytes + 15) & ~u32(15)
+	off_atlas := (off_image + image_bytes + 15) & ~u32(15)
+	cursor := (off_atlas + atlas_bytes + 15) & ~u32(15)
+
+	upload_offsets := make([]u32, len(r.pending_uploads), context.temp_allocator)
+	for u, i in r.pending_uploads {
+		upload_offsets[i] = cursor
+		cursor = (cursor + u32(len(u.pixels)) + 15) & ~u32(15)
+	}
+	total_upload := cursor
 
 	if rect_bytes > 0 {
 		_ = ensure_storage_buffer(r.gpu, &r.rect_buf, &r.rect_buf_cap, rect_bytes)
 	}
 	if glyph_bytes > 0 {
 		_ = ensure_storage_buffer(r.gpu, &r.glyph_buf, &r.glyph_buf_cap, glyph_bytes)
+	}
+	if image_bytes > 0 {
+		_ = ensure_storage_buffer(r.gpu, &r.image_buf, &r.image_buf_cap, image_bytes)
 	}
 
 	if total_upload > 0 && ensure_transfer_buffer(r.gpu, &r.transfer_buf, &r.transfer_cap, total_upload) {
@@ -446,8 +613,16 @@ renderer_submit :: proc(r: ^Renderer, host: ^shared.Host_API) {
 			if glyph_bytes > 0 {
 				mem.copy(&base[off_glyph], raw_data(r.glyphs), int(glyph_bytes))
 			}
+			if image_bytes > 0 {
+				mem.copy(&base[off_image], raw_data(r.images), int(image_bytes))
+			}
 			if atlas_bytes > 0 {
 				mem.copy(&base[off_atlas], raw_data(r.atlas.pixels), int(atlas_bytes))
+			}
+			for u, i in r.pending_uploads {
+				if len(u.pixels) > 0 {
+					mem.copy(&base[upload_offsets[i]], raw_data(u.pixels), len(u.pixels))
+				}
 			}
 			sdl.UnmapGPUTransferBuffer(r.gpu, r.transfer_buf)
 
@@ -469,6 +644,14 @@ renderer_submit :: proc(r: ^Renderer, host: ^shared.Host_API) {
 						true,
 					)
 				}
+				if image_bytes > 0 && r.image_buf != nil {
+					sdl.UploadToGPUBuffer(
+						copy_pass,
+						{transfer_buffer = r.transfer_buf, offset = off_image},
+						{buffer = r.image_buf, offset = 0, size = image_bytes},
+						true,
+					)
+				}
 				if atlas_bytes > 0 && r.atlas_tex != nil {
 					sdl.UploadToGPUTexture(
 						copy_pass,
@@ -478,9 +661,25 @@ renderer_submit :: proc(r: ^Renderer, host: ^shared.Host_API) {
 					)
 					r.atlas.dirty = false
 				}
+				for u, i in r.pending_uploads {
+					if u.tex != nil && len(u.pixels) > 0 {
+						sdl.UploadToGPUTexture(
+							copy_pass,
+							{transfer_buffer = r.transfer_buf, offset = upload_offsets[i], pixels_per_row = u.width, rows_per_layer = u.height},
+							{texture = u.tex, w = u.width, h = u.height, d = 1},
+							true,
+						)
+					}
+				}
 				sdl.EndGPUCopyPass(copy_pass)
 			}
 		}
+	}
+	if len(r.pending_uploads) > 0 {
+		for u in r.pending_uploads {
+			delete(u.pixels)
+		}
+		clear(&r.pending_uploads)
 	}
 
 	color_target := sdl.GPUColorTargetInfo{
@@ -497,6 +696,7 @@ renderer_submit :: proc(r: ^Renderer, host: ^shared.Host_API) {
 		sdl.PushGPUVertexUniformData(cmd, 0, &view_u, size_of(view_u))
 
 		bound_kind: Maybe(Draw_Cmd_Kind) = nil
+		bound_tex: ^sdl.GPUTexture = nil
 		for c_item in r.cmds {
 			if c_item.count == 0 do continue
 			switch c_item.kind {
@@ -507,6 +707,7 @@ renderer_submit :: proc(r: ^Renderer, host: ^shared.Host_API) {
 					bufs := [1]^sdl.GPUBuffer{r.rect_buf}
 					sdl.BindGPUVertexStorageBuffers(pass, 0, raw_data(bufs[:]), 1)
 					bound_kind = .Rect
+					bound_tex = nil
 				}
 				sdl.DrawGPUPrimitives(pass, 6, c_item.count, 0, c_item.first_instance)
 
@@ -519,6 +720,23 @@ renderer_submit :: proc(r: ^Renderer, host: ^shared.Host_API) {
 					samp := [1]sdl.GPUTextureSamplerBinding{{texture = r.atlas_tex, sampler = r.atlas_sampler}}
 					sdl.BindGPUFragmentSamplers(pass, 0, raw_data(samp[:]), 1)
 					bound_kind = .Glyph
+					bound_tex = r.atlas_tex
+				}
+				sdl.DrawGPUPrimitives(pass, 6, c_item.count, 0, c_item.first_instance)
+
+			case .Image:
+				if r.image_buf == nil || r.image_pipeline == nil || c_item.tex == nil do continue
+				if bound_kind != .Image {
+					sdl.BindGPUGraphicsPipeline(pass, r.image_pipeline)
+					bufs := [1]^sdl.GPUBuffer{r.image_buf}
+					sdl.BindGPUVertexStorageBuffers(pass, 0, raw_data(bufs[:]), 1)
+					bound_kind = .Image
+					bound_tex = nil
+				}
+				if bound_tex != c_item.tex {
+					samp := [1]sdl.GPUTextureSamplerBinding{{texture = c_item.tex, sampler = r.atlas_sampler}}
+					sdl.BindGPUFragmentSamplers(pass, 0, raw_data(samp[:]), 1)
+					bound_tex = c_item.tex
 				}
 				sdl.DrawGPUPrimitives(pass, 6, c_item.count, 0, c_item.first_instance)
 			}

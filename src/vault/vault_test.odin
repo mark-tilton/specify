@@ -1227,3 +1227,102 @@ test_block_thread_messages_and_reply :: proc(t: ^testing.T) {
 	delete_block(db, blk_id)
 	testing.expect_value(t, count_thread_messages(db, blk_id), i32(0))
 }
+
+@(test)
+test_assets_and_block_visualizations :: proc(t: ^testing.T) {
+	db, ok := open(":memory:")
+	testing.expect(t, ok, "open in-memory db")
+	defer close(db)
+
+	blk_id := capture_crumb(db, "Agents attach flowcharts, screenshots, and videos below blocks.", context.temp_allocator)
+	testing.expect(t, len(blk_id) > 0, "capture_crumb should create a block")
+	testing.expect(t, place_block_on_page(db, "specify", "Specify", blk_id, "prose", "Agents & Workflow", "Clara"), "place block")
+
+	// 1. Asset put/get roundtrip + content-addressed deduplication
+	payload := [?]u8{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4}
+	h1, put1_ok := put_asset(db, "image/png", payload[:], 320, 180, context.temp_allocator)
+	testing.expect(t, put1_ok, "put_asset should succeed")
+	testing.expect(t, len(h1) > 0, "asset hash should be non-empty")
+
+	h2, put2_ok := put_asset(db, "image/png", payload[:], 320, 180, context.temp_allocator)
+	testing.expect(t, put2_ok, "duplicate put_asset should succeed")
+	testing.expect_value(t, h1, h2)
+
+	got, get_ok := get_asset(db, h1)
+	testing.expect(t, get_ok, "get_asset should find stored asset")
+	defer free_asset_record(&got)
+	testing.expect_value(t, got.mime, "image/png")
+	testing.expect_value(t, got.width, i32(320))
+	testing.expect_value(t, got.height, i32(180))
+	testing.expect_value(t, len(got.bytes), len(payload))
+	if len(got.bytes) == len(payload) {
+		for i := 0; i < len(payload); i += 1 {
+			testing.expect_value(t, got.bytes[i], payload[i])
+		}
+	}
+
+	// 2. Upsert flowchart, screenshot, and video visualizations
+	v1_id, v1_ok := upsert_block_visualization(
+		db, blk_id, "flowchart", "Agent Pipeline", "How specs become code",
+		"Spec Block -> Audit -> Peer Review -> Work Agent", "", -1, "Clara", "", context.temp_allocator,
+	)
+	testing.expect(t, v1_ok && len(v1_id) > 0, "upsert flowchart")
+
+	v2_id, v2_ok := upsert_block_visualization(
+		db, blk_id, "screenshot", "Rendered Card", "Live UI capture",
+		"/tmp/shot.png", h1, -1, "Clara", "", context.temp_allocator,
+	)
+	testing.expect(t, v2_ok && len(v2_id) > 0, "upsert screenshot")
+
+	v3_id, v3_ok := upsert_block_visualization(
+		db, blk_id, "video", "Walkthrough Demo", "Short demo clip",
+		"/tmp/demo.mp4", h1, -1, "Work-2", "", context.temp_allocator,
+	)
+	testing.expect(t, v3_ok && len(v3_id) > 0, "upsert video")
+
+	// Updating same (block_id, kind, title) deduplicates in place
+	v1_dup, v1_dup_ok := upsert_block_visualization(
+		db, blk_id, "flowchart", "Agent Pipeline", "Updated caption",
+		"Spec Block -> Audit -> Work Agent", "", -1, "Clara", "", context.temp_allocator,
+	)
+	testing.expect(t, v1_dup_ok, "upsert duplicate title should update")
+	testing.expect_value(t, v1_dup, v1_id)
+
+	// Invalid kind rejected
+	_, bad_ok := upsert_block_visualization(db, blk_id, "invalid_kind", "Bad", "", "", "", -1, "Clara", "", context.temp_allocator)
+	testing.expect(t, !bad_ok, "invalid kind must be rejected")
+
+	// List visualizations in order
+	vizs := list_block_visualizations(db, blk_id)
+	defer free_visualization_records(&vizs)
+	testing.expect_value(t, len(vizs), 3)
+	if len(vizs) == 3 {
+		testing.expect_value(t, vizs[0].kind, "flowchart")
+		testing.expect_value(t, vizs[0].caption, "Updated caption")
+		testing.expect_value(t, vizs[1].kind, "screenshot")
+		testing.expect_value(t, vizs[1].asset_blake3, h1)
+		testing.expect_value(t, vizs[2].kind, "video")
+		testing.expect_value(t, vizs[2].source, "/tmp/demo.mp4")
+	}
+
+	// Verify load_page populates visualizations on stream, inbox, and regular page
+	for slug in ([?]string{"stream", "specify"}) {
+		pg, p_ok := load_page(db, slug)
+		testing.expect(t, p_ok, "page should load")
+		defer free_page_data(&pg)
+		found := false
+		for it in pg.items {
+			if it.block_id == blk_id {
+				found = true
+				testing.expect_value(t, len(it.visualizations), 3)
+			}
+		}
+		testing.expect(t, found, "block should appear on loaded page with visualizations")
+	}
+
+	// Deleting the block cascades to block_visualizations
+	delete_block(db, blk_id)
+	after := list_block_visualizations(db, blk_id)
+	defer free_visualization_records(&after)
+	testing.expect_value(t, len(after), 0)
+}
