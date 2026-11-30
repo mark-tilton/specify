@@ -335,6 +335,9 @@ refresh_picker_entries :: proc(app: ^App_State, query: string) {
 
 @(private)
 open_page :: proc(app: ^App_State, slug: string, block_id := "") {
+	if app.buf.mode == .Insert {
+		editor.buffer_enter_normal(&app.buf, app.db)
+	}
 	if editor.buffer_load_page(&app.buf, app.db, slug) {
 		if len(block_id) > 0 {
 			editor.buffer_restore_cursor(&app.buf, block_id, 0)
@@ -1093,6 +1096,8 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 		switch key {
 		case sdl.K_ESCAPE:
 			editor.buffer_enter_normal(&app.buf, app.db)
+			editor.buffer_relayout(&app.buf, &app.renderer, pane_w, app.show_block_metadata)
+			refresh_sidebar_caches(app)
 			host.needs_redraw = true
 		case sdl.K_BACKSPACE:
 			editor.buffer_backspace(&app.buf, app.db)
@@ -1432,6 +1437,7 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 	case sdl.K_X:
 		editor.buffer_delete_under_cursor(&app.buf, app.db)
 		editor.buffer_relayout(&app.buf, &app.renderer, pane_w, app.show_block_metadata)
+		refresh_sidebar_caches(app)
 		host.needs_redraw = true
 	case sdl.K_C:
 		if shift {

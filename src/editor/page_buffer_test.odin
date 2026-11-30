@@ -1,0 +1,182 @@
+package specify_editor
+
+import "core:fmt"
+import "core:os"
+import "core:testing"
+import "core:time"
+import vault "specify:vault"
+
+@(private)
+open_test_vault :: proc(t: ^testing.T, tag: string) -> (db: ^vault.DB, db_path: string) {
+	tmp_dir := "/tmp/specify_editor_test"
+	_ = os.make_directory_all(tmp_dir)
+	db_path = fmt.aprintf("%s/%s_%d.db", tmp_dir, tag, time.to_unix_nanoseconds(time.now()))
+	ok: bool
+	db, ok = vault.open(db_path)
+	testing.expect(t, ok, "vault.open should succeed")
+	return db, db_path
+}
+
+@(private)
+cleanup_test_vault :: proc(db: ^vault.DB, db_path: string) {
+	vault.close(db)
+	_ = os.remove(db_path)
+	_ = os.remove(fmt.tprintf("%s-wal", db_path))
+	_ = os.remove(fmt.tprintf("%s-shm", db_path))
+	delete(db_path)
+}
+
+@(test)
+test_empty_blocks_preserved_in_insert_and_pruned_on_enter_normal :: proc(t: ^testing.T) {
+	db, db_path := open_test_vault(t, "insert_normal")
+	defer cleanup_test_vault(db, db_path)
+
+	b1 := vault.capture_crumb(db, "First block")
+	defer delete(b1)
+	b2 := vault.capture_crumb(db, "Second block")
+	defer delete(b2)
+
+	buf: Page_Buffer
+	defer buffer_destroy(&buf)
+
+	testing.expect(t, buffer_load_page(&buf, db, "inbox"), "load inbox should succeed")
+	testing.expect_value(t, len(buf.page.items), 2)
+
+	// Insert a brand-new empty block below the first block (enters Insert mode)
+	buffer_restore_cursor(&buf, b1, 0)
+	buffer_insert_block_below(&buf, db)
+	testing.expect_value(t, buf.mode, Vim_Mode.Insert)
+	testing.expect_value(t, len(buf.page.items), 3)
+
+	empty_id := current_block_id(&buf)
+	testing.expect(t, len(empty_id) > 0 && empty_id != b1 && empty_id != b2, "new empty block should be active in Insert mode")
+
+	// Typing whitespace-only text stays preserved while still in Insert mode
+	buffer_insert_text(&buf, db, "   \t\n  ")
+	testing.expect_value(t, len(buf.page.items), 3)
+	testing.expect(t, !buffer_prune_empty_blocks(&buf, db), "pruning must be a no-op in Insert mode")
+
+	// Exiting Insert mode prunes the whitespace-only block, preserves scroll_y, and restores cursor to previous neighbor (b1)
+	buf.scroll_y = 42.0
+	buffer_enter_normal(&buf, db)
+	testing.expect_value(t, buf.mode, Vim_Mode.Normal)
+	testing.expect_value(t, len(buf.page.items), 2)
+	testing.expect_value(t, current_block_id(&buf), b1)
+	testing.expect_value(t, buf.scroll_y, f32(42.0))
+
+	// Verify deleted block no longer exists in SQLite
+	_, exists := vault.read_block(db, empty_id, context.temp_allocator)
+	testing.expect(t, !exists, "pruned empty block should be deleted from SQLite")
+}
+
+@(test)
+test_empty_block_pruned_on_delete_under_cursor_in_normal_mode :: proc(t: ^testing.T) {
+	db, db_path := open_test_vault(t, "delete_x")
+	defer cleanup_test_vault(db, db_path)
+
+	b1 := vault.capture_crumb(db, "a")
+	defer delete(b1)
+	b2 := vault.capture_crumb(db, "Surviving block")
+	defer delete(b2)
+
+	buf: Page_Buffer
+	defer buffer_destroy(&buf)
+
+	testing.expect(t, buffer_load_page(&buf, db, "inbox"), "load inbox should succeed")
+	testing.expect_value(t, len(buf.page.items), 2)
+
+	// In Insert mode, deleting the final character with Delete keeps the empty block
+	buffer_restore_cursor(&buf, b1, 0)
+	buf.mode = .Insert
+	buffer_delete_under_cursor(&buf, db)
+	testing.expect_value(t, len(buf.page.items), 2)
+	testing.expect_value(t, block_text(&buf, buf.cursor_item), "")
+
+	// Re-insert " x" (leading space + char) and return to Normal mode
+	buffer_insert_text(&buf, db, " x")
+	buffer_enter_normal(&buf, db)
+	testing.expect_value(t, len(buf.page.items), 2)
+
+	// In Normal mode, deleting 'x' leaves only whitespace " " -> immediately pruned, cursor moves to next surviving neighbor (b2)
+	buffer_restore_cursor(&buf, b1, 1)
+	buf.scroll_y = 18.0
+	buffer_delete_under_cursor(&buf, db)
+	testing.expect_value(t, len(buf.page.items), 1)
+	testing.expect_value(t, current_block_id(&buf), b2)
+	testing.expect_value(t, buf.scroll_y, f32(18.0))
+
+	_, exists := vault.read_block(db, b1, context.temp_allocator)
+	testing.expect(t, !exists, "block emptied in Normal mode should be deleted from SQLite")
+}
+
+@(test)
+test_last_empty_block_on_page_is_removed :: proc(t: ^testing.T) {
+	db, db_path := open_test_vault(t, "last_block")
+	defer cleanup_test_vault(db, db_path)
+
+	buf: Page_Buffer
+	defer buffer_destroy(&buf)
+
+	testing.expect(t, buffer_load_page(&buf, db, "inbox"), "load empty inbox should succeed")
+	testing.expect_value(t, len(buf.page.items), 0)
+
+	// Create the only block on the page
+	buffer_insert_block_below(&buf, db)
+	testing.expect_value(t, buf.mode, Vim_Mode.Insert)
+	testing.expect_value(t, len(buf.page.items), 1)
+	only_id := current_block_id(&buf)
+
+	// Exit Insert mode while empty -> even the last block on the page is removed
+	buffer_enter_normal(&buf, db)
+	testing.expect_value(t, len(buf.page.items), 0)
+	testing.expect_value(t, buf.cursor_item, -1)
+	testing.expect(t, !has_cursor_block(&buf), "cursor should be cleared when no blocks remain")
+
+	_, exists := vault.read_block(db, only_id, context.temp_allocator)
+	testing.expect(t, !exists, "last empty block should be deleted from SQLite")
+}
+
+@(test)
+test_load_and_reload_prune_unlocked_empty_blocks_only :: proc(t: ^testing.T) {
+	db, db_path := open_test_vault(t, "load_reload_locked")
+	defer cleanup_test_vault(db, db_path)
+
+	b_keep := vault.capture_crumb(db, "Keep me")
+	defer delete(b_keep)
+	b_empty_unlocked := vault.capture_crumb(db, "   ")
+	defer delete(b_empty_unlocked)
+	b_empty_locked := vault.capture_crumb(db, "")
+	defer delete(b_empty_locked)
+
+	testing.expect(t, vault.try_lock_block(db, b_empty_locked, "Clara"), "lock should succeed")
+
+	buf: Page_Buffer
+	defer buffer_destroy(&buf)
+	buf.mode = .Normal
+
+	// buffer_load_page in Normal mode prunes unlocked empty block, keeps locked empty block
+	testing.expect(t, buffer_load_page(&buf, db, "inbox"), "load inbox should succeed")
+	testing.expect_value(t, len(buf.page.items), 2)
+
+	_, unlocked_exists := vault.read_block(db, b_empty_unlocked, context.temp_allocator)
+	testing.expect(t, !unlocked_exists, "unlocked empty block should be pruned on load")
+	_, locked_exists := vault.read_block(db, b_empty_locked, context.temp_allocator)
+	testing.expect(t, locked_exists, "locked empty block should be preserved on load")
+
+	// Adding another unlocked empty block directly in DB and reloading in Normal mode prunes it
+	b_stale := vault.capture_crumb(db, "\n\t")
+	defer delete(b_stale)
+	buffer_reload_preserving_state(&buf, db)
+	testing.expect_value(t, len(buf.page.items), 2)
+	_, stale_exists := vault.read_block(db, b_stale, context.temp_allocator)
+	testing.expect(t, !stale_exists, "stale unlocked empty block should be pruned on reload in Normal mode")
+
+	// Entering Insert mode on the locked empty block and exiting via buffer_enter_normal deletes it
+	buffer_restore_cursor(&buf, b_empty_locked, 0)
+	buf.mode = .Insert
+	buffer_enter_normal(&buf, db)
+	testing.expect_value(t, len(buf.page.items), 1)
+	testing.expect_value(t, current_block_id(&buf), b_keep)
+	_, locked_still_exists := vault.read_block(db, b_empty_locked, context.temp_allocator)
+	testing.expect(t, !locked_still_exists, "cursor empty block should be deleted on Insert-mode exit even if locked")
+}

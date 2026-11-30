@@ -78,7 +78,8 @@ buffer_destroy :: proc(b: ^Page_Buffer) {
 	b^ = {}
 }
 
-buffer_load_page :: proc(b: ^Page_Buffer, db: ^vault.DB, slug: string) -> bool {
+@(private)
+load_page_raw :: proc(b: ^Page_Buffer, db: ^vault.DB, slug: string) -> bool {
 	buffer_flush_action(b, db)
 
 	new_page, ok := vault.load_page(db, slug)
@@ -114,6 +115,96 @@ buffer_load_page :: proc(b: ^Page_Buffer, db: ^vault.DB, slug: string) -> bool {
 	b.action_dirty = false
 	b.action_dirty_item = -1
 	b.layout_width = -1
+	return true
+}
+
+buffer_load_page :: proc(b: ^Page_Buffer, db: ^vault.DB, slug: string) -> bool {
+	if !load_page_raw(b, db, slug) do return false
+	if db != nil && b.mode == .Normal {
+		_ = buffer_prune_empty_blocks(b, db)
+	}
+	return true
+}
+
+// Removes any empty or whitespace-only blocks from the current page whenever not in Insert mode.
+// Locked blocks are preserved unless `allow_locked_cursor` is true and the block is the cursor block.
+// Returns true if one or more blocks were deleted.
+buffer_prune_empty_blocks :: proc(b: ^Page_Buffer, db: ^vault.DB, allow_locked_cursor := false) -> bool {
+	if db == nil || b.mode == .Insert || len(b.page.items) == 0 do return false
+
+	has_empty := false
+	for it, idx in b.page.items {
+		if it.item_kind == "block" && len(it.block_id) > 0 && len(strings.trim_space(block_text(b, idx))) == 0 {
+			has_empty = true
+			break
+		}
+	}
+	if !has_empty do return false
+
+	locked_ids := vault.list_locked_block_ids(db, context.temp_allocator)
+	to_delete := make([]bool, len(b.page.items), context.temp_allocator)
+	delete_count := 0
+	for it, idx in b.page.items {
+		if it.item_kind != "block" || len(it.block_id) == 0 do continue
+		if len(strings.trim_space(block_text(b, idx))) != 0 do continue
+
+		is_locked := false
+		for lid in locked_ids {
+			if lid == it.block_id {
+				is_locked = true
+				break
+			}
+		}
+		if is_locked && !(allow_locked_cursor && idx == b.cursor_item) {
+			continue
+		}
+		to_delete[idx] = true
+		delete_count += 1
+	}
+	if delete_count == 0 do return false
+
+	target_id := ""
+	target_byte := 0
+	if has_cursor_block(b) && !to_delete[b.cursor_item] {
+		target_id = strings.clone(b.page.items[b.cursor_item].block_id, context.temp_allocator)
+		target_byte = b.cursor_byte
+	} else if b.cursor_item >= 0 && b.cursor_item < len(b.page.items) {
+		for i := b.cursor_item - 1; i >= 0; i -= 1 {
+			if b.page.items[i].item_kind == "block" && !to_delete[i] {
+				target_id = strings.clone(b.page.items[i].block_id, context.temp_allocator)
+				break
+			}
+		}
+		if len(target_id) == 0 {
+			for i := b.cursor_item + 1; i < len(b.page.items); i += 1 {
+				if b.page.items[i].item_kind == "block" && !to_delete[i] {
+					target_id = strings.clone(b.page.items[i].block_id, context.temp_allocator)
+					break
+				}
+			}
+		}
+	}
+
+	slug := strings.clone(b.page.slug, context.temp_allocator)
+	saved_scroll := b.scroll_y
+
+	delete_ids := make([dynamic]string, 0, delete_count, context.temp_allocator)
+	for it, idx in b.page.items {
+		if !to_delete[idx] do continue
+		if b.action_dirty && b.action_dirty_item == idx {
+			b.action_dirty = false
+			b.action_dirty_item = -1
+		}
+		append(&delete_ids, strings.clone(it.block_id, context.temp_allocator))
+	}
+
+	for id in delete_ids {
+		vault.delete_block(db, id)
+	}
+
+	_ = load_page_raw(b, db, slug)
+	buffer_restore_cursor(b, target_id, target_byte)
+	b.scroll_y = saved_scroll
 	return true
 }
 
@@ -205,6 +296,9 @@ buffer_reload_preserving_state :: proc(b: ^Page_Buffer, db: ^vault.DB) {
 		}
 	}
 	b.layout_width = -1
+	if db != nil && b.mode == .Normal {
+		_ = buffer_prune_empty_blocks(b, db)
+	}
 }
 
 buffer_flush_action :: proc(b: ^Page_Buffer, db: ^vault.DB) {
@@ -901,6 +995,9 @@ buffer_delete_under_cursor :: proc(b: ^Page_Buffer, db: ^vault.DB) {
 	}
 	b.desired_col = -1
 	persist_current_block(b, db)
+	if b.mode == .Normal && len(strings.trim_space(block_text(b, b.cursor_item))) == 0 {
+		_ = buffer_prune_empty_blocks(b, db)
+	}
 }
 
 // Deletes [start_byte, end_byte) in the current block, positions cursor at start_byte,
@@ -1007,9 +1104,9 @@ buffer_insert_block_below :: proc(b: ^Page_Buffer, db: ^vault.DB) {
 		after_id = strings.clone(b.page.items[b.cursor_item].block_id, context.temp_allocator)
 	}
 	new_id := vault.capture_crumb_at(db, "", after_id, context.temp_allocator)
+	b.mode = .Insert
 	_ = buffer_load_page(b, db, "inbox")
 	buffer_restore_cursor(b, new_id, 0)
-	b.mode = .Insert
 }
 
 // `<Space>O`: insert a brand-new block in Inbox (above current block if already in Inbox, or at top of Inbox otherwise).
@@ -1022,9 +1119,9 @@ buffer_insert_block_above :: proc(b: ^Page_Buffer, db: ^vault.DB) {
 		after_id = strings.clone(b.page.items[b.cursor_item - 1].block_id, context.temp_allocator)
 	}
 	new_id := vault.capture_crumb_at(db, "", after_id, context.temp_allocator)
+	b.mode = .Insert
 	_ = buffer_load_page(b, db, "inbox")
 	buffer_restore_cursor(b, new_id, 0)
-	b.mode = .Insert
 }
 
 // `o`: open a new line below the current hard line inside the current block and enter Insert mode.
@@ -1095,6 +1192,7 @@ buffer_enter_insert :: proc(b: ^Page_Buffer, db: ^vault.DB, append_after := fals
 
 buffer_enter_normal :: proc(b: ^Page_Buffer, db: ^vault.DB) {
 	b.mode = .Normal
+	_ = buffer_prune_empty_blocks(b, db, allow_locked_cursor = true)
 	if has_cursor_block(b) {
 		s := block_text(b, b.cursor_item)
 		if b.cursor_byte >= len(s) && len(s) > 0 {
