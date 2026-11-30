@@ -57,6 +57,7 @@ Session_Snapshot :: struct {
 
 	explorer_open:       bool   `json:"explorer_open"`,
 	help_open:           bool   `json:"help_open"`,
+	usage_open:          bool   `json:"usage_open"`,
 	show_block_metadata: bool   `json:"show_block_metadata"`,
 	font_size_px:        f32    `json:"font_size_px"`,
 
@@ -97,6 +98,7 @@ App_State :: struct {
 	// UI / Modal state (preserved via JSON reload buffer across hot reloads)
 	explorer_open:            bool,
 	help_open:                bool,
+	usage_open:               bool,
 	show_block_metadata:      bool,
 
 	cmd_open:                 bool,
@@ -126,6 +128,7 @@ App_State :: struct {
 
 	// Cached explorer, agent registry & picker lists
 	agents_cache:             [dynamic]vault.Agent_Record,
+	usage_cache:              [dynamic]vault.Provider_Usage_Summary,
 	pages_cache:              [dynamic]vault.Page_Summary,
 	tags_cache:               [dynamic]vault.Tag_Summary,
 	picker_entries:           [dynamic]Picker_Entry,
@@ -137,6 +140,7 @@ App_State :: struct {
 	btn_agent_minus:          [4]f32, // x, y, w, h
 	btn_agent_plus:           [4]f32,
 	btn_mark_dirty:           [4]f32,
+	btn_usage:                [4]f32,
 }
 
 @(private)
@@ -166,6 +170,7 @@ save_reload_snapshot :: proc(app: ^App_State, host: ^shared.Host_API) {
 		scroll_y           = app.buf.scroll_y,
 		explorer_open       = app.explorer_open,
 		help_open           = app.help_open,
+		usage_open          = app.usage_open,
 		show_block_metadata = app.show_block_metadata,
 		font_size_px        = app.renderer.atlas.base_px,
 		cmd_open           = app.cmd_open,
@@ -221,6 +226,19 @@ refresh_sidebar_caches :: proc(app: ^App_State) {
 			append(&app.agents_cache, a)
 		}
 		delete(agents)
+	}
+
+	for u in app.usage_cache {
+		delete(u.provider)
+		delete(u.models)
+	}
+	clear(&app.usage_cache)
+	if app.db != nil {
+		usages := vault.list_provider_usage(app.db)
+		for u in usages {
+			append(&app.usage_cache, u)
+		}
+		delete(usages)
 	}
 
 	for p in app.pages_cache {
@@ -425,6 +443,11 @@ execute_command :: proc(app: ^App_State, host: ^shared.Host_API, raw_cmd: string
 	}
 	if cmd == "dirty" || cmd == "reaudit" || cmd == "audit-all" {
 		mark_all_blocks_dirty(app)
+		return
+	}
+	if cmd == "usage" || cmd == "providers" {
+		app.usage_open = !app.usage_open
+		refresh_sidebar_caches(app)
 		return
 	}
 	if cmd == "backend" || cmd == "provider" || strings.has_prefix(cmd, "backend ") || strings.has_prefix(cmd, "provider ") {
@@ -682,6 +705,7 @@ app_init :: proc "c" (host: ^shared.Host_API) -> rawptr {
 	}
 
 	app.agents_cache = make([dynamic]vault.Agent_Record)
+	app.usage_cache = make([dynamic]vault.Provider_Usage_Summary)
 	app.pages_cache = make([dynamic]vault.Page_Summary)
 	app.tags_cache = make([dynamic]vault.Tag_Summary)
 	app.picker_entries = make([dynamic]Picker_Entry)
@@ -703,6 +727,7 @@ app_init :: proc "c" (host: ^shared.Host_API) -> rawptr {
 		app.buf.scroll_y = snap.scroll_y
 		app.explorer_open = snap.explorer_open
 		app.help_open = snap.help_open
+		app.usage_open = snap.usage_open
 		app.show_block_metadata = snap.show_block_metadata
 		if snap.font_size_px > 0 {
 			_ = ui.atlas_set_base_size(&app.renderer.atlas, snap.font_size_px, host.dpi_scale)
@@ -764,6 +789,11 @@ app_shutdown :: proc "c" (state: rawptr, host: ^shared.Host_API, for_reload: boo
 		delete(a.assigned_blocks)
 	}
 	delete(app.agents_cache)
+	for u in app.usage_cache {
+		delete(u.provider)
+		delete(u.models)
+	}
+	delete(app.usage_cache)
 	for p in app.pages_cache {
 		delete(p.id)
 		delete(p.slug)
@@ -855,6 +885,12 @@ app_event :: proc "c" (state: rawptr, host: ^shared.Host_API, event: ^sdl.Event)
 					host.needs_redraw = true
 					return
 				}
+				if point_in_rect(mx, my, app.btn_usage) {
+					app.usage_open = !app.usage_open
+					refresh_sidebar_caches(app)
+					host.needs_redraw = true
+					return
+				}
 				for rect in app.explorer_page_rects {
 					if my >= rect.y0 && my <= rect.y1 {
 						open_page(app, rect.slug)
@@ -862,7 +898,7 @@ app_event :: proc "c" (state: rawptr, host: ^shared.Host_API, event: ^sdl.Event)
 						return
 					}
 				}
-			} else if !app.cmd_open && !app.picker_open && !app.help_open && !app.answer_open {
+			} else if !app.cmd_open && !app.picker_open && !app.help_open && !app.usage_open && !app.answer_open {
 				px, py, _, _ := editor_pane_bounds(app, host)
 				editor.buffer_click_at(&app.buf, app.db, &app.renderer, mx - px, my - py)
 				host.needs_redraw = true
@@ -900,7 +936,7 @@ app_event :: proc "c" (state: rawptr, host: ^shared.Host_API, event: ^sdl.Event)
 			leap_handle_char(app, host, txt[0])
 			return
 		}
-		if app.buf.mode == .Insert && !app.help_open {
+		if app.buf.mode == .Insert && !app.help_open && !app.usage_open {
 			editor.buffer_insert_text(&app.buf, app.db, txt)
 			_, _, pane_w, pane_h := editor_pane_bounds(app, host)
 			editor.buffer_relayout(&app.buf, &app.renderer, pane_w, app.show_block_metadata)
@@ -944,6 +980,15 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 	if app.help_open {
 		if key == sdl.K_ESCAPE || key == sdl.K_Q || (shift && key == sdl.K_SLASH) {
 			app.help_open = false
+			app.suppress_next_text_input = true
+			host.needs_redraw = true
+		}
+		return
+	}
+
+	if app.usage_open {
+		if key == sdl.K_ESCAPE || key == sdl.K_Q || key == sdl.K_U {
+			app.usage_open = false
 			app.suppress_next_text_input = true
 			host.needs_redraw = true
 		}
@@ -1181,6 +1226,12 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 				app.show_block_metadata = !app.show_block_metadata
 				app.buf.layout_width = -1
 				set_toast(app, app.show_block_metadata ? "block metadata: shown" : "block metadata: hidden")
+				host.needs_redraw = true
+				return
+			case sdl.K_U:
+				app.usage_open = !app.usage_open
+				refresh_sidebar_caches(app)
+				app.suppress_next_text_input = true
 				host.needs_redraw = true
 				return
 			case sdl.K_I:
@@ -1525,6 +1576,8 @@ app_step :: proc "c" (state: rawptr, host: ^shared.Host_API) {
 		render_picker_float(app, r, host)
 	} else if app.cmd_open {
 		render_cmd_float(app, r, host)
+	} else if app.usage_open {
+		render_usage_float(app, r, host)
 	} else if app.help_open {
 		render_help_float(r, host)
 	}
@@ -1654,6 +1707,15 @@ render_explorer :: proc(app: ^App_State, r: ^ui.Renderer, h: f32) {
 	app.btn_mark_dirty = {12, y, dirty_w, dirty_h}
 	ui.draw_box(r, app.btn_mark_dirty.x, app.btn_mark_dirty.y, app.btn_mark_dirty.z, app.btn_mark_dirty.w, ui.COL_SUMI1, ui.COL_SUMI6, 1.0)
 	ui.draw_text(r, app.btn_mark_dirty.x + 7, y + 2, dirty_label, ui.COL_OLD_WHITE, .Small)
+
+	usage_label := "Usage"
+	usage_w := ui.measure_text(r, usage_label, .Small) + 14.0
+	usage_x := app.btn_mark_dirty.x + app.btn_mark_dirty.z + 8.0
+	app.btn_usage = {usage_x, y, usage_w, dirty_h}
+	usage_border := app.usage_open ? ui.COL_SPRING_BLUE : ui.COL_SUMI6
+	usage_txt_col := app.usage_open ? ui.COL_SPRING_BLUE : ui.COL_OLD_WHITE
+	ui.draw_box(r, app.btn_usage.x, app.btn_usage.y, app.btn_usage.z, app.btn_usage.w, ui.COL_SUMI1, usage_border, 1.0)
+	ui.draw_text(r, app.btn_usage.x + 7, y + 2, usage_label, usage_txt_col, .Small)
 	y += dirty_h + 4.0
 
 	if work_count > 0 {
@@ -2302,7 +2364,7 @@ render_cmd_float :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_AP
 	txt := shared.get_fixed_str(app.cmd_buf[:], app.cmd_len)
 	tw := ui.draw_text(r, fx + 12, fy + 12, fmt.tprintf(":%s", txt), ui.COL_SURIMI_ORANGE, .Regular)
 	ui.draw_rect(r, fx + 12 + tw + 1, fy + 13, 2, r.atlas.metrics[.Regular].line_height - 2, ui.COL_SURIMI_ORANGE)
-	ui.draw_text(r, fx + 12, fy + fh - 22, ":agents <N> :dirty :stream :inbox :agent :meta :e :export :q", ui.COL_FUJI_GRAY, .Small)
+	ui.draw_text(r, fx + 12, fy + fh - 22, ":usage :backend :agents <N> :dirty :stream :inbox :meta :e :q", ui.COL_FUJI_GRAY, .Small)
 }
 
 @(private)
@@ -2359,9 +2421,10 @@ render_help_float :: proc(r: ^ui.Renderer, host: ^shared.Host_API) {
 		{"<Space>i",            "toggle Inbox / Stream"},
 		{"<Space>e",            "toggle minimal Explorer (pages/tags/blocks)"},
 		{"<Space>m",            "toggle inline block metadata (:meta)"},
+		{"<Space>u",            "toggle AI provider usage modal (:usage)"},
 		{"ga / gc / gr",        "accept / comment / dismiss inline proposal"},
 		{"Ctrl++ / - / 0",      "resize font (or Ctrl+scroll, :font <px|reset>)"},
-		{";",                   "command palette (:font, :backend, :agent, :export, :q)"},
+		{";",                   "command palette (:usage, :font, :backend, :export, :q)"},
 		{"Ctrl+q",              "quit cleanly"},
 	}
 
@@ -2381,4 +2444,205 @@ render_help_float :: proc(r: ^ui.Renderer, host: ^shared.Host_API) {
 		ui.draw_text(r, fx + 180, y, it[1], ui.COL_OLD_WHITE, .Small)
 		y += row_h
 	}
+}
+
+@(private)
+provider_accent_color :: proc(provider: string) -> ui.Color {
+	switch provider {
+	case "agy":    return ui.COL_SPRING_BLUE
+	case "claude": return ui.COL_ONI_VIOLET
+	case "codex":  return ui.COL_SURIMI_ORANGE
+	}
+	return ui.COL_WAVE_AQUA
+}
+
+@(private)
+agent_provider_name :: proc(model: string) -> string {
+	low := strings.to_lower(strings.trim_space(model), context.temp_allocator)
+	if strings.has_prefix(low, "claude") || strings.contains(low, "claude") {
+		return "claude"
+	}
+	if strings.has_prefix(low, "codex") || strings.contains(low, "codex") {
+		return "codex"
+	}
+	return "agy"
+}
+
+@(private)
+format_compact_tokens :: proc(n: i64, allocator := context.temp_allocator) -> string {
+	if n <= 0 do return "0"
+	if n >= 1_000_000 {
+		return fmt.aprintf("%.1fM", f64(n) / 1_000_000.0, allocator = allocator)
+	}
+	if n >= 1_000 {
+		return fmt.aprintf("%.1fk", f64(n) / 1_000.0, allocator = allocator)
+	}
+	return fmt.aprintf("%d", n, allocator = allocator)
+}
+
+@(private)
+format_duration_compact :: proc(ms: i64, allocator := context.temp_allocator) -> string {
+	if ms <= 0 do return "—"
+	if ms < 1000 {
+		return fmt.aprintf("%dms", ms, allocator = allocator)
+	}
+	if ms < 60_000 {
+		return fmt.aprintf("%.1fs", f64(ms) / 1000.0, allocator = allocator)
+	}
+	mins := ms / 60_000
+	secs := (ms % 60_000) / 1000
+	return fmt.aprintf("%dm%ds", mins, secs, allocator = allocator)
+}
+
+@(private)
+format_relative_time :: proc(ts_ms: i64, now: i64, allocator := context.temp_allocator) -> string {
+	if ts_ms <= 0 do return "never"
+	diff_s := max((now - ts_ms) / 1000, 0)
+	if diff_s < 5 do return "just now"
+	if diff_s < 60 do return fmt.aprintf("%ds ago", diff_s, allocator = allocator)
+	if diff_s < 3600 do return fmt.aprintf("%dm ago", diff_s / 60, allocator = allocator)
+	if diff_s < 86400 do return fmt.aprintf("%dh ago", diff_s / 3600, allocator = allocator)
+	return fmt.aprintf("%dd ago", diff_s / 86400, allocator = allocator)
+}
+
+@(private)
+render_usage_float :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API) {
+	// Build unified rows: always show agy, claude, codex plus any extra providers in usage_cache
+	rows := make([dynamic]vault.Provider_Usage_Summary, 0, 8, context.temp_allocator)
+	builtin := [?]string{"agy", "claude", "codex"}
+
+	for name in builtin {
+		row := vault.Provider_Usage_Summary{provider = name}
+		for u in app.usage_cache {
+			if u.provider == name {
+				row = u
+				break
+			}
+		}
+		// Overlay live active agent count from agents_cache so active runs show immediately
+		live_active: i32 = 0
+		for ag in app.agents_cache {
+			if ag.state != "idle" && agent_provider_name(ag.model) == name {
+				live_active += 1
+			}
+		}
+		row.active_agents = live_active
+		append(&rows, row)
+	}
+
+	for u in app.usage_cache {
+		is_builtin := u.provider == "agy" || u.provider == "claude" || u.provider == "codex"
+		if !is_builtin {
+			append(&rows, u)
+		}
+	}
+
+	m_sm := r.atlas.metrics[.Small]
+	fw := min(f32(720.0), host.logical_w - 40.0)
+	row_h := m_sm.line_height + 10.0
+	fh := f32(74.0) + f32(len(rows)) * row_h + f32(58.0)
+	fx := math.round((host.logical_w - fw) * 0.5)
+	fy := math.round((host.logical_h - fh) * 0.5)
+
+	ui.draw_box(r, fx, fy, fw, fh, ui.COL_SUMI0, ui.COL_SPRING_BLUE, 1.0)
+	ui.push_clip(r, fx + 1, fy + 1, fw - 2, fh - 2)
+	defer ui.pop_clip(r)
+
+	// Header
+	ui.draw_text(r, fx + 14, fy + 10, "AI Provider Usage (Esc / q / u to close)", ui.COL_SPRING_BLUE, .Small)
+	backend_lbl := fmt.tprintf("active: %s", agent.pool_backend_label(&app.agent_pool))
+	bw := ui.measure_text(r, backend_lbl, .Small)
+	ui.draw_text(r, fx + fw - bw - 14, fy + 10, backend_lbl, ui.COL_CARP_YELLOW, .Small)
+	ui.draw_rect(r, fx + 1, fy + 32, fw - 2, 1, ui.COL_SUMI4)
+
+	// Column offsets
+	col_prov   := fx + 14.0
+	col_active := fx + 126.0
+	col_reqs   := fx + 194.0
+	col_tokens := fx + 296.0
+	col_cost   := fx + 446.0
+	col_avg    := fx + 536.0
+	col_last   := fx + 622.0
+
+	hy := fy + 42.0
+	ui.draw_text(r, col_prov,   hy, "PROVIDER",        ui.COL_FUJI_GRAY, .Small)
+	ui.draw_text(r, col_active, hy, "ACTIVE",          ui.COL_FUJI_GRAY, .Small)
+	ui.draw_text(r, col_reqs,   hy, "REQUESTS",        ui.COL_FUJI_GRAY, .Small)
+	ui.draw_text(r, col_tokens, hy, "TOKENS (IN/OUT)", ui.COL_FUJI_GRAY, .Small)
+	ui.draw_text(r, col_cost,   hy, "COST",            ui.COL_FUJI_GRAY, .Small)
+	ui.draw_text(r, col_avg,    hy, "AVG TIME",        ui.COL_FUJI_GRAY, .Small)
+	ui.draw_text(r, col_last,   hy, "LAST USED",       ui.COL_FUJI_GRAY, .Small)
+	ui.draw_rect(r, fx + 12, hy + m_sm.line_height + 4.0, fw - 24, 1, ui.COL_SUMI4)
+
+	now := vault.now_ms()
+	tot_active: i32 = 0
+	tot_reqs: i64 = 0
+	tot_errs: i64 = 0
+	tot_in: i64 = 0
+	tot_out: i64 = 0
+	tot_cost: f64 = 0.0
+	tot_ms: i64 = 0
+
+	y := hy + m_sm.line_height + 12.0
+	for row, idx in rows {
+		if idx % 2 == 1 {
+			ui.draw_rect(r, fx + 8, y - 3.0, fw - 16, row_h, ui.with_alpha(ui.COL_SUMI1, 0.75))
+		}
+
+		pcol := provider_accent_color(row.provider)
+		dot := row.active_agents > 0 ? "● " : "○ "
+		dot_col := row.active_agents > 0 ? pcol : ui.COL_FUJI_GRAY
+		dx := ui.draw_text(r, col_prov, y, dot, dot_col, .Small)
+		ui.draw_text(r, col_prov + dx, y, row.provider, pcol, .Small)
+
+		active_s := row.active_agents > 0 ? fmt.tprintf("%d", row.active_agents) : "0"
+		active_col := row.active_agents > 0 ? ui.COL_SPRING_GREEN : ui.COL_FUJI_GRAY
+		ui.draw_text(r, col_active, y, active_s, active_col, .Small)
+
+		req_s := row.errors > 0 ? fmt.tprintf("%d (%d err)", row.requests, row.errors) : fmt.tprintf("%d", row.requests)
+		req_col := row.errors > 0 ? ui.COL_RONIN_YELLOW : (row.requests > 0 ? ui.COL_FUJI_WHITE : ui.COL_FUJI_GRAY)
+		ui.draw_text(r, col_reqs, y, req_s, req_col, .Small)
+
+		tok_s := (row.input_tokens > 0 || row.output_tokens > 0) ? fmt.tprintf("%s / %s", format_compact_tokens(row.input_tokens), format_compact_tokens(row.output_tokens)) : "—"
+		tok_col := (row.input_tokens > 0 || row.output_tokens > 0) ? ui.COL_OLD_WHITE : ui.COL_FUJI_GRAY
+		ui.draw_text(r, col_tokens, y, tok_s, tok_col, .Small)
+
+		cost_s := row.cost_usd > 0 ? fmt.tprintf("$%.4f", row.cost_usd) : "—"
+		cost_col := row.cost_usd > 0 ? ui.COL_CARP_YELLOW : ui.COL_FUJI_GRAY
+		ui.draw_text(r, col_cost, y, cost_s, cost_col, .Small)
+
+		avg_ms := row.requests > 0 ? (row.total_ms / row.requests) : 0
+		avg_s := format_duration_compact(avg_ms)
+		ui.draw_text(r, col_avg, y, avg_s, avg_ms > 0 ? ui.COL_OLD_WHITE : ui.COL_FUJI_GRAY, .Small)
+
+		last_s := format_relative_time(row.last_used_at, now)
+		ui.draw_text(r, col_last, y, last_s, row.last_used_at > 0 ? ui.COL_OLD_WHITE : ui.COL_FUJI_GRAY, .Small)
+
+		tot_active += row.active_agents
+		tot_reqs += row.requests
+		tot_errs += row.errors
+		tot_in += row.input_tokens
+		tot_out += row.output_tokens
+		tot_cost += row.cost_usd
+		tot_ms += row.total_ms
+
+		y += row_h
+	}
+
+	// Totals divider & row
+	ui.draw_rect(r, fx + 12, y, fw - 24, 1, ui.COL_SUMI4)
+	y += 8.0
+	ui.draw_text(r, col_prov, y, "TOTAL", ui.COL_FUJI_WHITE, .Small)
+	ui.draw_text(r, col_active, y, fmt.tprintf("%d", tot_active), tot_active > 0 ? ui.COL_SPRING_GREEN : ui.COL_FUJI_GRAY, .Small)
+	tot_req_s := tot_errs > 0 ? fmt.tprintf("%d (%d err)", tot_reqs, tot_errs) : fmt.tprintf("%d", tot_reqs)
+	ui.draw_text(r, col_reqs, y, tot_req_s, tot_reqs > 0 ? ui.COL_FUJI_WHITE : ui.COL_FUJI_GRAY, .Small)
+	tot_tok_s := (tot_in > 0 || tot_out > 0) ? fmt.tprintf("%s / %s", format_compact_tokens(tot_in), format_compact_tokens(tot_out)) : "—"
+	ui.draw_text(r, col_tokens, y, tot_tok_s, (tot_in > 0 || tot_out > 0) ? ui.COL_FUJI_WHITE : ui.COL_FUJI_GRAY, .Small)
+	tot_cost_s := tot_cost > 0 ? fmt.tprintf("$%.4f", tot_cost) : "—"
+	ui.draw_text(r, col_cost, y, tot_cost_s, tot_cost > 0 ? ui.COL_CARP_YELLOW : ui.COL_FUJI_GRAY, .Small)
+	tot_avg_ms := tot_reqs > 0 ? (tot_ms / tot_reqs) : 0
+	ui.draw_text(r, col_avg, y, format_duration_compact(tot_avg_ms), tot_avg_ms > 0 ? ui.COL_OLD_WHITE : ui.COL_FUJI_GRAY, .Small)
+
+	// Footer hint
+	ui.draw_text(r, fx + 14, fy + fh - 22, "Switch provider: :backend <agy|claude|codex> [model]   ·   Toggle: <Space>u or :usage", ui.COL_FUJI_GRAY, .Small)
 }

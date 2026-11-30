@@ -33,11 +33,13 @@ foreign sqlite3_lib {
 	sqlite3_bind_text      :: proc(stmt: ^Stmt, idx: c.int, val: rawptr, nBytes: c.int, destructor: rawptr) -> c.int ---
 	sqlite3_bind_int       :: proc(stmt: ^Stmt, idx: c.int, val: c.int) -> c.int ---
 	sqlite3_bind_int64     :: proc(stmt: ^Stmt, idx: c.int, val: i64) -> c.int ---
+	sqlite3_bind_double    :: proc(stmt: ^Stmt, idx: c.int, val: f64) -> c.int ---
 	sqlite3_bind_null      :: proc(stmt: ^Stmt, idx: c.int) -> c.int ---
 	sqlite3_column_text    :: proc(stmt: ^Stmt, iCol: c.int) -> [^]u8 ---
 	sqlite3_column_bytes   :: proc(stmt: ^Stmt, iCol: c.int) -> c.int ---
 	sqlite3_column_int     :: proc(stmt: ^Stmt, iCol: c.int) -> c.int ---
 	sqlite3_column_int64   :: proc(stmt: ^Stmt, iCol: c.int) -> i64 ---
+	sqlite3_column_double  :: proc(stmt: ^Stmt, iCol: c.int) -> f64 ---
 	sqlite3_last_insert_rowid :: proc(db: ^DB) -> i64 ---
 	sqlite3_changes        :: proc(db: ^DB) -> c.int ---
 }

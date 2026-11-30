@@ -795,13 +795,192 @@ run_cmd_cancelable :: proc(repo_root: string, stop_flag: ^bool, cmd: []string, a
 }
 
 @(private)
-run_agent_structured :: proc(pool: ^Pool, stop_flag: ^bool, schema_path: string, schema_json: string, prompt: string, is_review: bool, allocator := context.temp_allocator) -> (stdout_str: string, stderr_str: string, exit_code: int, cancelled: bool, ok: bool) {
+Invocation_Usage :: struct {
+	input_tokens:  i64,
+	output_tokens: i64,
+	cost_usd:      f64,
+	model:         string,
+}
+
+@(private)
+json_get_i64 :: proc(obj: json.Object, key: string) -> (i64, bool) {
+	v, exists := obj[key]
+	if !exists do return 0, false
+	#partial switch val in v {
+	case json.Integer:
+		return i64(val), true
+	case json.Float:
+		return i64(val), true
+	}
+	return 0, false
+}
+
+@(private)
+json_get_f64 :: proc(obj: json.Object, key: string) -> (f64, bool) {
+	v, exists := obj[key]
+	if !exists do return 0, false
+	#partial switch val in v {
+	case json.Float:
+		return f64(val), true
+	case json.Integer:
+		return f64(val), true
+	}
+	return 0, false
+}
+
+@(private)
+extract_tokens_from_obj :: proc(obj: json.Object) -> (in_tok: i64, out_tok: i64) {
+	if v, ok := json_get_i64(obj, "input_tokens"); ok {
+		in_tok += v
+	} else if v, ok := json_get_i64(obj, "prompt_tokens"); ok {
+		in_tok += v
+	} else if v, ok := json_get_i64(obj, "input"); ok {
+		in_tok += v
+	} else if v, ok := json_get_i64(obj, "prompt"); ok {
+		in_tok += v
+	}
+
+	if v, ok := json_get_i64(obj, "cache_read_input_tokens"); ok {
+		in_tok += v
+	}
+	if v, ok := json_get_i64(obj, "cache_creation_input_tokens"); ok {
+		in_tok += v
+	}
+
+	if v, ok := json_get_i64(obj, "output_tokens"); ok {
+		out_tok += v
+	} else if v, ok := json_get_i64(obj, "completion_tokens"); ok {
+		out_tok += v
+	} else if v, ok := json_get_i64(obj, "candidates_tokens"); ok {
+		out_tok += v
+	} else if v, ok := json_get_i64(obj, "output"); ok {
+		out_tok += v
+	} else if v, ok := json_get_i64(obj, "candidates"); ok {
+		out_tok += v
+	}
+	return
+}
+
+@(private)
+extract_cost_from_obj :: proc(obj: json.Object) -> (f64, bool) {
+	for key in ([?]string{"total_cost_usd", "cost_usd", "cost"}) {
+		if c, ok := json_get_f64(obj, key); ok && c > 0 {
+			return c, true
+		}
+	}
+	return 0, false
+}
+
+@(private)
+parse_usage_from_object :: proc(root: json.Object, allocator := context.temp_allocator) -> (u: Invocation_Usage) {
+	if m, ok := root["model"].(json.String); ok && len(strings.trim_space(m)) > 0 {
+		u.model = strings.clone(strings.trim_space(m), allocator)
+	}
+	if c, ok := extract_cost_from_obj(root); ok {
+		u.cost_usd = c
+	}
+
+	// Check nested usage/metrics/token_usage/tokens objects first
+	for key in ([?]string{"usage", "token_usage", "tokens", "metrics"}) {
+		if sub, is_obj := root[key].(json.Object); is_obj {
+			in_t, out_t := extract_tokens_from_obj(sub)
+			if in_t > 0 || out_t > 0 {
+				u.input_tokens = in_t
+				u.output_tokens = out_t
+			}
+			if u.cost_usd == 0 {
+				if c, ok := extract_cost_from_obj(sub); ok {
+					u.cost_usd = c
+				}
+			}
+		}
+	}
+
+	// Check stats object (e.g. stats.tokens or stats.models.<model>.tokens)
+	if stats, is_stats := root["stats"].(json.Object); is_stats {
+		if u.cost_usd == 0 {
+			if c, ok := extract_cost_from_obj(stats); ok {
+				u.cost_usd = c
+			}
+		}
+		if u.input_tokens == 0 && u.output_tokens == 0 {
+			if st_tok, ok := stats["tokens"].(json.Object); ok {
+				u.input_tokens, u.output_tokens = extract_tokens_from_obj(st_tok)
+			} else if models, ok := stats["models"].(json.Object); ok {
+				for _, mv in models {
+					if mobj, is_mo := mv.(json.Object); is_mo {
+						if mtok, has_t := mobj["tokens"].(json.Object); has_t {
+							in_t, out_t := extract_tokens_from_obj(mtok)
+							u.input_tokens += in_t
+							u.output_tokens += out_t
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Fallback to top-level token fields
+	if u.input_tokens == 0 && u.output_tokens == 0 {
+		u.input_tokens, u.output_tokens = extract_tokens_from_obj(root)
+	}
+	return
+}
+
+@(private)
+parse_usage_from_output :: proc(raw_stdout: string, allocator := context.temp_allocator) -> (u: Invocation_Usage) {
+	trimmed := strings.trim_space(raw_stdout)
+	if len(trimmed) == 0 do return
+
+	if val, err := json.parse_string(trimmed, allocator = context.temp_allocator); err == .None {
+		if root, is_obj := val.(json.Object); is_obj {
+			return parse_usage_from_object(root, allocator)
+		}
+	}
+
+	// Scan JSONL lines if output is newline-delimited JSON
+	lines := strings.split_lines(trimmed, context.temp_allocator)
+	for line in lines {
+		lt := strings.trim_space(line)
+		if len(lt) < 2 || lt[0] != '{' do continue
+		if val, err := json.parse_string(lt, allocator = context.temp_allocator); err == .None {
+			if root, is_obj := val.(json.Object); is_obj {
+				cand := parse_usage_from_object(root, allocator)
+				if cand.input_tokens > 0 || cand.output_tokens > 0 || cand.cost_usd > 0 {
+					u = cand
+				}
+			}
+		}
+	}
+	return
+}
+
+@(private)
+record_invocation_usage :: proc(
+	db: ^vault.DB,
+	provider: string,
+	default_model: string,
+	agent_name: string,
+	role: string,
+	raw_stdout: string,
+	duration_ms: i64,
+	status: string,
+) {
+	u := parse_usage_from_output(raw_stdout, context.temp_allocator)
+	model := len(u.model) > 0 ? u.model : default_model
+	_ = vault.record_provider_usage(db, provider, model, agent_name, role, u.input_tokens, u.output_tokens, u.cost_usd, duration_ms, status)
+}
+
+@(private)
+run_agent_structured :: proc(pool: ^Pool, stop_flag: ^bool, schema_path: string, schema_json: string, prompt: string, is_review: bool, allocator := context.temp_allocator) -> (stdout_str: string, stderr_str: string, exit_code: int, cancelled: bool, ok: bool, provider: string, model: string, duration_ms: i64) {
 	backend, model_override := pool_get_backend(pool, context.temp_allocator)
+	provider = backend_to_string(backend)
+	start_ms := vault.now_ms()
 
 	switch backend {
 	case .Agy:
-		model := len(model_override) > 0 ? model_override : (is_review ? REVIEW_MODEL : AGENT_MODEL)
-		return run_cmd_cancelable(
+		model = len(model_override) > 0 ? model_override : (is_review ? REVIEW_MODEL : AGENT_MODEL)
+		stdout_str, stderr_str, exit_code, cancelled, ok = run_cmd_cancelable(
 			pool.repo_root,
 			stop_flag,
 			[]string{
@@ -816,6 +995,7 @@ run_agent_structured :: proc(pool: ^Pool, stop_flag: ^bool, schema_path: string,
 		)
 
 	case .Claude:
+		model = len(model_override) > 0 ? model_override : "claude"
 		cmd := make([dynamic]string, 0, 12, context.temp_allocator)
 		append(&cmd,
 			"claude",
@@ -827,9 +1007,10 @@ run_agent_structured :: proc(pool: ^Pool, stop_flag: ^bool, schema_path: string,
 		if len(model_override) > 0 {
 			append(&cmd, "--model", model_override)
 		}
-		return run_cmd_cancelable(pool.repo_root, stop_flag, cmd[:], allocator)
+		stdout_str, stderr_str, exit_code, cancelled, ok = run_cmd_cancelable(pool.repo_root, stop_flag, cmd[:], allocator)
 
 	case .Codex:
+		model = len(model_override) > 0 ? model_override : "codex"
 		seq := sync.atomic_add(&pool.tmp_seq, 1)
 		tmp_out := fmt.tprintf("/tmp/specify_codex_out_%d_%d.json", time.now()._nsec, seq)
 		defer _ = os.remove(tmp_out)
@@ -850,24 +1031,27 @@ run_agent_structured :: proc(pool: ^Pool, stop_flag: ^bool, schema_path: string,
 
 		out_s, err_s, code, was_cancelled, ran_ok := run_cmd_cancelable(pool.repo_root, stop_flag, cmd[:], allocator)
 		if was_cancelled || !ran_ok || code != 0 {
-			return out_s, err_s, code, was_cancelled, ran_ok
+			stdout_str, stderr_str, exit_code, cancelled, ok = out_s, err_s, code, was_cancelled, ran_ok
+		} else if data, rerr := os.read_entire_file(tmp_out, allocator); rerr == nil && len(strings.trim_space(string(data))) > 0 {
+			stdout_str, stderr_str, exit_code, cancelled, ok = string(data), err_s, code, false, true
+		} else {
+			stdout_str, stderr_str, exit_code, cancelled, ok = out_s, err_s, code, false, true
 		}
-		if data, rerr := os.read_entire_file(tmp_out, allocator); rerr == nil && len(strings.trim_space(string(data))) > 0 {
-			return string(data), err_s, code, false, true
-		}
-		return out_s, err_s, code, false, true
 	}
-	return "", "", -1, false, false
+	duration_ms = max(vault.now_ms() - start_ms, 0)
+	return
 }
 
 @(private)
-run_agent_work :: proc(pool: ^Pool, wt_path: string, stop_flag: ^bool, prompt: string, allocator := context.temp_allocator) -> (stdout_str: string, stderr_str: string, exit_code: int, cancelled: bool, ok: bool) {
+run_agent_work :: proc(pool: ^Pool, wt_path: string, stop_flag: ^bool, prompt: string, allocator := context.temp_allocator) -> (stdout_str: string, stderr_str: string, exit_code: int, cancelled: bool, ok: bool, provider: string, model: string, duration_ms: i64) {
 	backend, model_override := pool_get_backend(pool, context.temp_allocator)
+	provider = backend_to_string(backend)
+	start_ms := vault.now_ms()
 
 	switch backend {
 	case .Agy:
-		model := len(model_override) > 0 ? model_override : AGENT_MODEL
-		return run_cmd_cancelable(
+		model = len(model_override) > 0 ? model_override : AGENT_MODEL
+		stdout_str, stderr_str, exit_code, cancelled, ok = run_cmd_cancelable(
 			wt_path,
 			stop_flag,
 			[]string{
@@ -881,6 +1065,7 @@ run_agent_work :: proc(pool: ^Pool, wt_path: string, stop_flag: ^bool, prompt: s
 		)
 
 	case .Claude:
+		model = len(model_override) > 0 ? model_override : "claude"
 		cmd := make([dynamic]string, 0, 10, context.temp_allocator)
 		append(&cmd,
 			"claude",
@@ -890,9 +1075,10 @@ run_agent_work :: proc(pool: ^Pool, wt_path: string, stop_flag: ^bool, prompt: s
 		if len(model_override) > 0 {
 			append(&cmd, "--model", model_override)
 		}
-		return run_cmd_cancelable(wt_path, stop_flag, cmd[:], allocator)
+		stdout_str, stderr_str, exit_code, cancelled, ok = run_cmd_cancelable(wt_path, stop_flag, cmd[:], allocator)
 
 	case .Codex:
+		model = len(model_override) > 0 ? model_override : "codex"
 		cmd := make([dynamic]string, 0, 14, context.temp_allocator)
 		append(&cmd,
 			"codex", "exec",
@@ -905,9 +1091,10 @@ run_agent_work :: proc(pool: ^Pool, wt_path: string, stop_flag: ^bool, prompt: s
 			append(&cmd, "-m", model_override)
 		}
 		append(&cmd, prompt)
-		return run_cmd_cancelable(wt_path, stop_flag, cmd[:], allocator)
+		stdout_str, stderr_str, exit_code, cancelled, ok = run_cmd_cancelable(wt_path, stop_flag, cmd[:], allocator)
 	}
-	return "", "", -1, false, false
+	duration_ms = max(vault.now_ms() - start_ms, 0)
+	return
 }
 
 @(private)
@@ -1168,7 +1355,7 @@ audit_block :: proc(slot: ^Agent_Slot, db: ^vault.DB, reason: string, blk: vault
 	push_ui_wakeup()
 
 	prompt := build_audit_prompt(db, slot.name, slot.pool.repo_root, reason, blk, extra_context, context.temp_allocator)
-	stdout_str, stderr_str, exit_code, cancelled, ran_ok := run_agent_structured(
+	stdout_str, stderr_str, exit_code, cancelled, ran_ok, provider, run_model, duration_ms := run_agent_structured(
 		slot.pool,
 		&slot.stop_flag,
 		slot.pool.audit_schema_path,
@@ -1177,8 +1364,12 @@ audit_block :: proc(slot: ^Agent_Slot, db: ^vault.DB, reason: string, blk: vault
 		is_review = false,
 		allocator = context.temp_allocator,
 	)
-	if cancelled do return false, false
+	if cancelled {
+		record_invocation_usage(db, provider, run_model, slot.name, "spec", stdout_str, duration_ms, "cancelled")
+		return false, false
+	}
 	if !ran_ok || exit_code != 0 {
+		record_invocation_usage(db, provider, run_model, slot.name, "spec", stdout_str, duration_ms, "error")
 		log_agent_error(slot.name, fmt.tprintf("audit failed (exit=%d): %s", exit_code, strings.trim_space(stderr_str)))
 		vault.register_agent(db, slot.name, model_label, "idle", "audit error (see log)", "", role = "spec")
 		push_ui_wakeup()
@@ -1187,11 +1378,13 @@ audit_block :: proc(slot: ^Agent_Slot, db: ^vault.DB, reason: string, blk: vault
 
 	obj, parsed := extract_structured_object(stdout_str, context.temp_allocator)
 	if !parsed {
+		record_invocation_usage(db, provider, run_model, slot.name, "spec", stdout_str, duration_ms, "parse_error")
 		log_agent_error(slot.name, fmt.tprintf("audit JSON parse failed; stdout len=%d", len(stdout_str)))
 		vault.register_agent(db, slot.name, model_label, "idle", "parse error", "", role = "spec")
 		push_ui_wakeup()
 		return true, false
 	}
+	record_invocation_usage(db, provider, run_model, slot.name, "spec", stdout_str, duration_ms, "ok")
 
 	// Only write results if human didn't edit the block out from under us while we were auditing
 	latest_blk, still_exists := vault.read_block(db, blk.id, context.temp_allocator)
@@ -1240,7 +1433,7 @@ review_draft_proposal :: proc(slot: ^Agent_Slot, db: ^vault.DB, prop: vault.Prop
 	)
 	review_prompt := strings.to_string(sb)
 
-	stdout_str, stderr_str, exit_code, cancelled, ran_ok := run_agent_structured(
+	stdout_str, stderr_str, exit_code, cancelled, ran_ok, provider, run_model, duration_ms := run_agent_structured(
 		slot.pool,
 		&slot.stop_flag,
 		slot.pool.review_schema_path,
@@ -1249,9 +1442,13 @@ review_draft_proposal :: proc(slot: ^Agent_Slot, db: ^vault.DB, prop: vault.Prop
 		is_review = true,
 		allocator = context.temp_allocator,
 	)
-	if cancelled do return
+	if cancelled {
+		record_invocation_usage(db, provider, run_model, slot.name, "spec", stdout_str, duration_ms, "cancelled")
+		return
+	}
 
 	if !ran_ok || exit_code != 0 {
+		record_invocation_usage(db, provider, run_model, slot.name, "spec", stdout_str, duration_ms, "error")
 		log_agent_error(slot.name, fmt.tprintf("review failed (exit=%d): %s", exit_code, strings.trim_space(stderr_str)))
 		vault.register_agent(db, slot.name, model_label, "idle", "review error (see log)", "", role = "spec")
 		push_ui_wakeup()
@@ -1260,6 +1457,7 @@ review_draft_proposal :: proc(slot: ^Agent_Slot, db: ^vault.DB, prop: vault.Prop
 
 	obj, parsed := extract_structured_object(stdout_str, context.temp_allocator)
 	if !parsed {
+		record_invocation_usage(db, provider, run_model, slot.name, "spec", stdout_str, duration_ms, "parse_error")
 		log_agent_error(slot.name, fmt.tprintf("review JSON parse failed; stdout len=%d", len(stdout_str)))
 		vault.register_agent(db, slot.name, model_label, "idle", "review parse error", "", role = "spec")
 		push_ui_wakeup()
@@ -1268,11 +1466,13 @@ review_draft_proposal :: proc(slot: ^Agent_Slot, db: ^vault.DB, prop: vault.Prop
 
 	b, is_b := obj["approved"].(json.Boolean)
 	if !is_b {
+		record_invocation_usage(db, provider, run_model, slot.name, "spec", stdout_str, duration_ms, "parse_error")
 		log_agent_error(slot.name, "review JSON missing boolean 'approved' field")
 		vault.register_agent(db, slot.name, model_label, "idle", "review parse error", "", role = "spec")
 		push_ui_wakeup()
 		return
 	}
+	record_invocation_usage(db, provider, run_model, slot.name, "spec", stdout_str, duration_ms, "ok")
 
 	approved := bool(b)
 	reason_str := ""
@@ -1411,7 +1611,7 @@ resolve_fixed_block :: proc(wa: ^Work_Agent, db: ^vault.DB, block_id: string, ex
 
 	fmt.sbprintf(&sb, "## Assigned Spec Block (%s)\n%s\n\n## Implemented Proposal\n%s\n\nReturn ONLY the JSON object matching the schema.", block_id, blk.body, proposal_payload)
 
-	stdout_str, stderr_str, exit_code, cancelled, ran_ok := run_agent_structured(
+	stdout_str, stderr_str, exit_code, cancelled, ran_ok, provider, run_model, duration_ms := run_agent_structured(
 		wa.pool,
 		&wa.stop_flag,
 		wa.pool.resolve_schema_path,
@@ -1420,17 +1620,23 @@ resolve_fixed_block :: proc(wa: ^Work_Agent, db: ^vault.DB, block_id: string, ex
 		is_review = true,
 		allocator = context.temp_allocator,
 	)
-	if cancelled do return false
+	if cancelled {
+		record_invocation_usage(db, provider, run_model, wa.name, "work", stdout_str, duration_ms, "cancelled")
+		return false
+	}
 	if !ran_ok || exit_code != 0 {
+		record_invocation_usage(db, provider, run_model, wa.name, "work", stdout_str, duration_ms, "error")
 		log_agent_error(wa.name, fmt.tprintf("post-fix resolve failed (exit=%d): %s", exit_code, strings.trim_space(stderr_str)))
 		return true
 	}
 
 	obj, parsed := extract_structured_object(stdout_str, context.temp_allocator)
 	if !parsed {
+		record_invocation_usage(db, provider, run_model, wa.name, "work", stdout_str, duration_ms, "parse_error")
 		log_agent_error(wa.name, fmt.tprintf("post-fix resolve JSON parse failed; stdout len=%d", len(stdout_str)))
 		return true
 	}
+	record_invocation_usage(db, provider, run_model, wa.name, "work", stdout_str, duration_ms, "ok")
 
 	// Re-check human override before emitting a proposal
 	latest_blk, still_exists := vault.read_block(db, block_id, context.temp_allocator)
@@ -1791,14 +1997,18 @@ execute_approved_action :: proc(wa: ^Work_Agent, db: ^vault.DB) -> (completed: b
 	)
 	exec_prompt := strings.to_string(sb)
 
-	_, stderr_str, exit_code, cancelled, ran_ok := run_agent_work(
+	stdout_str, stderr_str, exit_code, cancelled, ran_ok, provider, run_model, duration_ms := run_agent_work(
 		wa.pool,
 		wt_path,
 		&wa.stop_flag,
 		exec_prompt,
 		context.temp_allocator,
 	)
-	if cancelled do return false
+	if cancelled {
+		record_invocation_usage(db, provider, run_model, wa.name, "work", stdout_str, duration_ms, "cancelled")
+		return false
+	}
+	record_invocation_usage(db, provider, run_model, wa.name, "work", stdout_str, duration_ms, (ran_ok && exit_code == 0) ? "ok" : "error")
 	if ran_ok && exit_code == 0 {
 		vault.register_agent(db, wa.name, model_label, "implementing", fmt.tprintf("landing %s", short_id), act.block_id, role = "work", parent_agent = wa.parent_agent, assigned_blocks = wa.assigned_csv)
 		push_ui_wakeup()

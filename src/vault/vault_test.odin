@@ -945,3 +945,57 @@ test_save_inbox_order_prevents_reordering_on_edit_and_agent_lock :: proc(t: ^tes
 		testing.expect_value(t, p.items[2].block_id, b3)
 	}
 }
+
+@(test)
+test_provider_usage_recording_and_aggregation :: proc(t: ^testing.T) {
+	tmp_dir := "/tmp/specify_vault_test"
+	_ = os.make_directory_all(tmp_dir)
+	db_path := fmt.tprintf("%s/test_provider_usage_%d.db", tmp_dir, now_ms())
+	defer {
+		_ = os.remove(db_path)
+		_ = os.remove(fmt.tprintf("%s-wal", db_path))
+		_ = os.remove(fmt.tprintf("%s-shm", db_path))
+	}
+
+	db, ok := open(db_path)
+	testing.expect(t, ok, "vault.open should succeed")
+	defer close(db)
+
+	testing.expect(t, record_provider_usage(db, "agy", "gemini-4-neon-medium", "Clara", "spec", 1200, 350, 0.0125, 1800, "ok"), "record agy ok")
+	testing.expect(t, record_provider_usage(db, "agy", "gemini-4-neon-low", "Marco", "spec", 400, 100, 0.0025, 600, "error"), "record agy error")
+	testing.expect(t, record_provider_usage(db, "claude", "claude-sonnet-4", "Work-1", "work", 5000, 1200, 0.0450, 4200, "ok"), "record claude ok")
+
+	// Register one active claude agent and one idle agy agent
+	register_agent(db, "Work-1", "claude:claude-sonnet-4", "implementing", "working", "", role = "work")
+	register_agent(db, "Clara", "gemini-4-neon-medium", "idle", "ready", "", role = "spec")
+
+	usages := list_provider_usage(db, context.temp_allocator)
+	testing.expect_value(t, len(usages), 2)
+
+	found_agy := false
+	found_claude := false
+	for u in usages {
+		if u.provider == "agy" {
+			found_agy = true
+			testing.expect_value(t, u.requests, i64(2))
+			testing.expect_value(t, u.errors, i64(1))
+			testing.expect_value(t, u.input_tokens, i64(1600))
+			testing.expect_value(t, u.output_tokens, i64(450))
+			testing.expect_value(t, u.total_ms, i64(2400))
+			testing.expect_value(t, u.active_agents, i32(0))
+			testing.expect(t, u.cost_usd > 0.0149 && u.cost_usd < 0.0151, "agy cost should sum to ~0.015")
+			testing.expect(t, u.last_used_at > 0, "agy last_used_at should be set")
+		} else if u.provider == "claude" {
+			found_claude = true
+			testing.expect_value(t, u.requests, i64(1))
+			testing.expect_value(t, u.errors, i64(0))
+			testing.expect_value(t, u.input_tokens, i64(5000))
+			testing.expect_value(t, u.output_tokens, i64(1200))
+			testing.expect_value(t, u.total_ms, i64(4200))
+			testing.expect_value(t, u.active_agents, i32(1))
+			testing.expect(t, u.cost_usd > 0.0449 && u.cost_usd < 0.0451, "claude cost should be ~0.045")
+		}
+	}
+	testing.expect(t, found_agy, "should find agy usage summary")
+	testing.expect(t, found_claude, "should find claude usage summary")
+}

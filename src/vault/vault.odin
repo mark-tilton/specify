@@ -133,6 +133,19 @@ Block_Search_Hit :: struct {
 	page_slug: string,
 }
 
+Provider_Usage_Summary :: struct {
+	provider:      string,
+	models:        string,
+	requests:      i64,
+	errors:        i64,
+	input_tokens:  i64,
+	output_tokens: i64,
+	cost_usd:      f64,
+	total_ms:      i64,
+	active_agents: i32,
+	last_used_at:  i64,
+}
+
 @(private)
 SCHEMA_SQL :: `
 PRAGMA journal_mode = WAL;
@@ -272,6 +285,20 @@ CREATE TABLE IF NOT EXISTS work_jobs (
 	payload_json    TEXT NOT NULL DEFAULT '{}',
 	created_at      INTEGER NOT NULL,
 	updated_at      INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS provider_usage (
+	id            INTEGER PRIMARY KEY AUTOINCREMENT,
+	provider      TEXT NOT NULL,
+	model         TEXT NOT NULL DEFAULT '',
+	agent_name    TEXT NOT NULL DEFAULT '',
+	role          TEXT NOT NULL DEFAULT 'spec',
+	input_tokens  INTEGER NOT NULL DEFAULT 0,
+	output_tokens INTEGER NOT NULL DEFAULT 0,
+	cost_usd      REAL NOT NULL DEFAULT 0.0,
+	duration_ms   INTEGER NOT NULL DEFAULT 0,
+	status        TEXT NOT NULL DEFAULT 'ok',
+	created_at    INTEGER NOT NULL
 );
 `
 
@@ -2963,4 +2990,117 @@ export_markdown :: proc(db: ^DB, out_dir: string) -> (exported_files: int, ok: b
 		}
 	}
 	return exported_files, true
+}
+
+@(private)
+infer_provider_from_model :: proc(model: string) -> string {
+	low := strings.to_lower(strings.trim_space(model), context.temp_allocator)
+	if strings.has_prefix(low, "claude") || strings.contains(low, "claude") {
+		return "claude"
+	}
+	if strings.has_prefix(low, "codex") || strings.contains(low, "codex") {
+		return "codex"
+	}
+	return "agy"
+}
+
+record_provider_usage :: proc(
+	db: ^DB,
+	provider: string,
+	model: string,
+	agent_name: string,
+	role: string,
+	input_tokens: i64,
+	output_tokens: i64,
+	cost_usd: f64,
+	duration_ms: i64,
+	status: string = "ok",
+) -> bool {
+	if db == nil do return false
+	prov := strings.to_lower(strings.trim_space(provider), context.temp_allocator)
+	if len(prov) == 0 do prov = "agy"
+	r := strings.trim_space(role)
+	if len(r) == 0 do r = "spec"
+	st := strings.trim_space(status)
+	if len(st) == 0 do st = "ok"
+
+	stmt: ^Stmt
+	sql :: `
+		INSERT INTO provider_usage
+			(provider, model, agent_name, role, input_tokens, output_tokens, cost_usd, duration_ms, status, created_at)
+		VALUES
+			(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10);
+	`
+	if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) != SQLITE_OK {
+		return false
+	}
+	defer sqlite3_finalize(stmt)
+
+	bind_str(stmt, 1, prov)
+	bind_str(stmt, 2, strings.trim_space(model))
+	bind_str(stmt, 3, strings.trim_space(agent_name))
+	bind_str(stmt, 4, r)
+	sqlite3_bind_int64(stmt, 5, max(input_tokens, 0))
+	sqlite3_bind_int64(stmt, 6, max(output_tokens, 0))
+	sqlite3_bind_double(stmt, 7, max(cost_usd, 0.0))
+	sqlite3_bind_int64(stmt, 8, max(duration_ms, 0))
+	bind_str(stmt, 9, st)
+	sqlite3_bind_int64(stmt, 10, now_ms())
+
+	return sqlite3_step(stmt) == SQLITE_DONE
+}
+
+list_provider_usage :: proc(db: ^DB, allocator := context.allocator) -> [dynamic]Provider_Usage_Summary {
+	out := make([dynamic]Provider_Usage_Summary, allocator)
+	if db == nil do return out
+
+	// Count currently active (non-idle) agents per provider
+	active_counts := make(map[string]i32, 8, context.temp_allocator)
+	{
+		astmt: ^Stmt
+		if sqlite3_prepare_v2(db, "SELECT model FROM agents WHERE state != 'idle';", -1, &astmt, nil) == SQLITE_OK {
+			defer sqlite3_finalize(astmt)
+			for sqlite3_step(astmt) == SQLITE_ROW {
+				m := col_str(astmt, 0, context.temp_allocator)
+				p := infer_provider_from_model(m)
+				active_counts[p] = active_counts[p] + 1
+			}
+		}
+	}
+
+	stmt: ^Stmt
+	sql :: `
+		SELECT
+			provider,
+			COALESCE(GROUP_CONCAT(DISTINCT NULLIF(model, '')), ''),
+			COUNT(*),
+			COALESCE(SUM(CASE WHEN status != 'ok' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(input_tokens), 0),
+			COALESCE(SUM(output_tokens), 0),
+			COALESCE(SUM(cost_usd), 0.0),
+			COALESCE(SUM(duration_ms), 0),
+			COALESCE(MAX(created_at), 0)
+		FROM provider_usage
+		GROUP BY provider
+		ORDER BY MAX(created_at) DESC, provider ASC;
+	`
+	if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+		defer sqlite3_finalize(stmt)
+		for sqlite3_step(stmt) == SQLITE_ROW {
+			prov := col_str(stmt, 0, allocator)
+			append(&out, Provider_Usage_Summary{
+				provider      = prov,
+				models        = col_str(stmt, 1, allocator),
+				requests      = sqlite3_column_int64(stmt, 2),
+				errors        = sqlite3_column_int64(stmt, 3),
+				input_tokens  = sqlite3_column_int64(stmt, 4),
+				output_tokens = sqlite3_column_int64(stmt, 5),
+				cost_usd      = sqlite3_column_double(stmt, 6),
+				total_ms      = sqlite3_column_int64(stmt, 7),
+				active_agents = active_counts[prov],
+				last_used_at  = sqlite3_column_int64(stmt, 8),
+			})
+		}
+	}
+	return out
 }
