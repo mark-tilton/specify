@@ -3,6 +3,8 @@ package specify_agent
 import "core:encoding/json"
 import "core:fmt"
 import "core:os"
+import "core:slice"
+import "core:strconv"
 import "core:strings"
 
 import vault "specify:vault"
@@ -11,6 +13,7 @@ import vault "specify:vault"
 
 Schema :: enum {
 	Review,
+	Revalidate,
 	Triage,
 	Reply,
 	Answer,
@@ -41,6 +44,20 @@ SCHEMA_JSON := [Schema]string{
         "summary": { "type": "string" }
       } } },
     "target_repo": { "type": "string" }
+  }
+}`,
+	.Revalidate = `{
+  "type": "object", "additionalProperties": false,
+  "required": ["resolve", "reanchor"],
+  "properties": {
+    "resolve": { "type": "array", "items": { "type": "integer" } },
+    "reanchor": { "type": "array", "items": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "section"],
+      "properties": {
+        "id": { "type": "integer" },
+        "section": { "type": "string" }
+      } } }
   }
 }`,
 	.Triage = `{
@@ -123,6 +140,15 @@ json_str :: proc(obj: json.Object, key: string) -> string {
 }
 
 @(private)
+json_int :: proc(v: json.Value) -> (i64, bool) {
+	#partial switch n in v {
+	case json.Integer: return i64(n), true
+	case json.Float:   return i64(n), true
+	}
+	return 0, false
+}
+
+@(private)
 json_strs :: proc(obj: json.Object, key: string) -> string {
 	arr, ok := obj[key].(json.Array)
 	if !ok do return ""
@@ -162,18 +188,54 @@ write_context_intro :: proc(sb: ^strings.Builder, p: ^Pool) {
 
 // --- review ---
 
+@(private)
+resolve_comment :: proc(db: ^vault.DB, cm: vault.Comment, reopen_section := false) {
+	vault.set_comment_status(db, cm.id, "resolved")
+	vault.resolve_reports_for_comment(db, cm.id)
+	if cm.kind == "work" && cm.job_id > 0 do vault.withdraw_job(db, cm.job_id, "withdrawn")
+	if reopen_section && vault.is_blocking_kind(cm.kind) && vault.count_blocking_comments(db, cm.page, cm.section) == 0 {
+		vault.mark_reviewed(db, cm.page, cm.section, "")
+	}
+}
+
+// Re-anchors open comments whose quoted text moved to a different section (e.g. after a
+// section rename or paragraph move) so they stay attached to their text.
+@(private)
+reanchor_page_comments :: proc(db: ^vault.DB, slug: string, text: string, secs: []vault.Section) {
+	for cm in vault.list_open_comments(db, slug, context.temp_allocator) {
+		q := strings.trim_space(cm.quote)
+		if len(q) == 0 do continue
+		si := vault.find_section(secs, cm.section)
+		if si >= 0 && strings.contains(text[secs[si].start:secs[si].end], q) do continue
+		if s, _, found := vault.find_quote(text, q); found {
+			if ni := vault.section_at(secs, s); ni >= 0 && secs[ni].key != cm.section {
+				vault.set_comment_section(db, cm.id, secs[ni].key)
+			}
+		}
+	}
+}
+
 review_next_section :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
 	p := slot.pool
 	now := vault.now_ms()
-	for pg in vault.list_pages(p.root, context.temp_allocator) {
-		if now - pg.mtime_ms < SETTLE_MS || is_being_edited(p, pg.slug) do continue
+	pages := vault.list_pages(p.root, context.temp_allocator)
+	all_settled := true
+	has_unreviewed := false
+	for pg in pages {
+		if now - pg.mtime_ms < SETTLE_MS || is_being_edited(p, pg.slug) {
+			all_settled = false
+			continue
+		}
 		text, ok := vault.read_page(p.root, pg.slug, context.temp_allocator)
 		if !ok do continue
-		for sec in vault.parse_sections(text, context.temp_allocator) {
+		secs := vault.parse_sections(text, context.temp_allocator)
+		reanchor_page_comments(db, pg.slug, text, secs[:])
+		for sec in secs {
 			sec_text := text[sec.start:sec.end]
 			if len(strings.trim_space(sec_text)) == 0 do continue
 			st, _ := vault.get_section_state(db, pg.slug, sec.key, context.temp_allocator)
 			if st.reviewed_text == sec_text do continue
+			has_unreviewed = true
 			claim := fmt.tprintf("review:%s\x00%s", pg.slug, sec.key)
 			if !vault.try_claim(db, claim, slot.name) do continue
 			defer vault.release_claim(db, claim)
@@ -181,6 +243,9 @@ review_next_section :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
 			review_section(slot, db, pg, sec, sec_text, st)
 			return true
 		}
+	}
+	if all_settled && !has_unreviewed {
+		return revalidate_comments(slot, db, pages[:])
 	}
 	return false
 }
@@ -249,16 +314,11 @@ review_section :: proc(slot: ^Agent_Slot, db: ^vault.DB, pg: vault.Page_File, se
 	}
 	if arr, is_arr := obj["resolve"].(json.Array); is_arr {
 		for v in arr {
-			id: i64
-			#partial switch n in v {
-			case json.Integer: id = i64(n)
-			case json.Float:   id = i64(n)
-			}
+			id, id_ok := json_int(v)
+			if !id_ok do continue
 			for cm in open {
 				if cm.id != id do continue
-				vault.set_comment_status(db, id, "resolved")
-				vault.resolve_reports_for_comment(db, id)
-				if cm.kind == "work" && cm.job_id > 0 do vault.withdraw_job(db, cm.job_id, "withdrawn")
+				resolve_comment(db, cm)
 			}
 		}
 	}
@@ -288,6 +348,196 @@ review_section :: proc(slot: ^Agent_Slot, db: ^vault.DB, pg: vault.Page_File, se
 	}
 	if len(new_work) == 0 || vault.count_blocking_comments(db, pg.slug, sec.key) > 0 || vault.has_active_job(db, pg.slug, sec.key) do return
 	vault.enqueue_job(db, pg.slug, sec.key, sec_text, st.worked_text, strings.join(new_work[:], "\n", context.temp_allocator), repo)
+}
+
+@(private)
+Page_Snapshot :: struct {
+	pg:   vault.Page_File,
+	text: string,
+	secs: [dynamic]vault.Section,
+}
+
+@(private)
+Revalidate_Candidate :: struct {
+	cm:     vault.Comment,
+	orphan: bool,
+}
+
+@(private)
+build_spec_snapshots :: proc(root: string, pages: []vault.Page_File, allocator := context.temp_allocator) -> (snaps: [dynamic]Page_Snapshot, page_idx: map[string]int, spec_hash: string, max_mtime: i64, ok: bool) {
+	snaps = make([dynamic]Page_Snapshot, 0, len(pages), allocator)
+	page_idx = make(map[string]int, len(pages), allocator)
+	for pg in pages {
+		text, read_ok := vault.read_page(root, pg.slug, allocator)
+		if !read_ok do return snaps, page_idx, "", 0, false
+		if pg.mtime_ms > max_mtime do max_mtime = pg.mtime_ms
+		append(&snaps, Page_Snapshot{
+			pg   = pg,
+			text = text,
+			secs = vault.parse_sections(text, allocator),
+		})
+	}
+	slice.sort_by(snaps[:], proc(a, b: Page_Snapshot) -> bool {
+		return a.pg.slug < b.pg.slug
+	})
+	hb := strings.builder_make(allocator)
+	for s, i in snaps {
+		page_idx[s.pg.slug] = i
+		strings.write_string(&hb, s.pg.slug)
+		strings.write_byte(&hb, 0)
+		strings.write_string(&hb, s.text)
+		strings.write_byte(&hb, 0)
+	}
+	spec_hash = vault.hash_text(strings.to_string(hb), allocator)
+	return snaps, page_idx, spec_hash, max_mtime, true
+}
+
+// Resolves comments on deleted pages directly, and returns all remaining open comments
+// that need revalidation (orphaned comments from renamed/deleted sections, plus comments
+// in sections not already reviewed after the latest spec change).
+@(private)
+collect_revalidation_candidates :: proc(
+	db: ^vault.DB,
+	snaps: []Page_Snapshot,
+	page_idx: map[string]int,
+	max_mtime: i64,
+	prev_validated_at: i64,
+	allocator := context.temp_allocator,
+) -> (candidates: [dynamic]Revalidate_Candidate, resolved_deleted: bool) {
+	candidates = make([dynamic]Revalidate_Candidate, 0, 16, allocator)
+	mtime_advanced := max_mtime > prev_validated_at
+
+	for cm in vault.list_open_comments(db, "", allocator) {
+		pi, page_ok := page_idx[cm.page]
+		if !page_ok {
+			resolve_comment(db, cm, reopen_section = false)
+			resolved_deleted = true
+			continue
+		}
+		if cm.kind == "answer" do continue
+		snap := snaps[pi]
+		is_orphan := vault.find_section(snap.secs[:], cm.section) < 0
+		if !is_orphan && mtime_advanced {
+			st, _ := vault.get_section_state(db, cm.page, cm.section, allocator)
+			if st.reviewed_at >= max_mtime do continue
+		}
+		append(&candidates, Revalidate_Candidate{cm = cm, orphan = is_orphan})
+	}
+	return candidates, resolved_deleted
+}
+
+@(private)
+apply_revalidation_result :: proc(
+	db: ^vault.DB,
+	snaps: []Page_Snapshot,
+	page_idx: map[string]int,
+	candidates: []Revalidate_Candidate,
+	obj: json.Object,
+) {
+	resolved_ids := make(map[i64]bool, len(candidates), context.temp_allocator)
+	if arr, is_arr := obj["resolve"].(json.Array); is_arr {
+		for v in arr {
+			id, id_ok := json_int(v)
+			if !id_ok do continue
+			for c in candidates {
+				if c.cm.id != id do continue
+				if cur, cur_ok := vault.get_comment(db, id, context.temp_allocator); cur_ok && cur.status == "open" {
+					resolve_comment(db, cur, reopen_section = !c.orphan)
+				}
+				resolved_ids[id] = true
+				break
+			}
+		}
+	}
+	if arr, is_arr := obj["reanchor"].(json.Array); is_arr {
+		for v in arr {
+			item, is_obj := v.(json.Object)
+			if !is_obj do continue
+			id, id_ok := json_int(item["id"])
+			if !id_ok || resolved_ids[id] do continue
+			new_sec := json_str(item, "section")
+			for c in candidates {
+				if c.cm.id != id do continue
+				pi, page_ok := page_idx[c.cm.page]
+				if !page_ok do break
+				if vault.find_section(snaps[pi].secs[:], new_sec) < 0 do break
+				if cur, cur_ok := vault.get_comment(db, id, context.temp_allocator); cur_ok && cur.status == "open" {
+					vault.set_comment_section(db, id, new_sec)
+				}
+				break
+			}
+		}
+	}
+}
+
+// Revalidates open comments across other sections/pages and orphaned comments from
+// renamed or deleted sections whenever the settled spec changes.
+@(private)
+revalidate_comments :: proc(slot: ^Agent_Slot, db: ^vault.DB, pages: []vault.Page_File) -> bool {
+	p := slot.pool
+	snaps, page_idx, spec_hash, max_mtime, snap_ok := build_spec_snapshots(p.root, pages)
+	if !snap_ok do return false
+
+	if prev, _ := vault.kv_get(db, "comments_validated_hash", context.temp_allocator); prev == spec_hash {
+		return false
+	}
+	if !vault.try_claim(db, "revalidate:comments", slot.name) do return false
+	defer vault.release_claim(db, "revalidate:comments")
+	if prev, _ := vault.kv_get(db, "comments_validated_hash", context.temp_allocator); prev == spec_hash {
+		return false
+	}
+
+	prev_at_str, _ := vault.kv_get(db, "comments_validated_at", context.temp_allocator)
+	prev_validated_at, _ := strconv.parse_i64(prev_at_str)
+
+	candidates, resolved_deleted := collect_revalidation_candidates(db, snaps[:], page_idx, max_mtime, prev_validated_at)
+	if len(candidates) == 0 {
+		vault.kv_set(db, "comments_validated_hash", spec_hash)
+		vault.kv_set(db, "comments_validated_at", fmt.tprintf("%d", max_mtime))
+		return resolved_deleted
+	}
+
+	commit_pages(p, "revalidate comments")
+	set_busy(slot, db, .Review, "revalidating", "revalidating open comments")
+
+	sb := strings.builder_make(context.temp_allocator)
+	fmt.sbprintf(&sb, "You are %s, revalidating open comments across the user's spec pages after a spec change.\n\n", slot.name)
+	write_context_intro(&sb, p)
+	strings.write_string(&sb,
+		"The spec was recently edited. Read the current pages (and relevant code when needed) and check whether each open comment below is still valid.\n\n" +
+		"- Put in `resolve` the ids of comments that no longer apply: e.g. a contradiction or duplicate resolved by an edit elsewhere, " +
+		"a question answered by another section or page, a work request or note no longer relevant, or an orphaned comment whose section was deleted or rewritten.\n" +
+		"- If a comment is marked `[orphaned]` because its section was renamed and the comment still applies, do NOT resolve it; " +
+		"put `{\"id\": <id>, \"section\": \"<exact section key>\"}` in `reanchor` using a section key listed below for that page.\n" +
+		"- Leave comments open (omit from both `resolve` and `reanchor`) when they still apply to their current section.\n\n" +
+		"## Current pages and sections\n\n")
+	for s in snaps {
+		fmt.sbprintf(&sb, "- `%s` (`%s`): ", s.pg.slug, page_ref(p, s.pg.slug))
+		for sec, i in s.secs {
+			if i > 0 do strings.write_string(&sb, ", ")
+			fmt.sbprintf(&sb, "\"%s\"", sec.key)
+		}
+		strings.write_byte(&sb, '\n')
+	}
+	strings.write_string(&sb, "\n## Open comments to revalidate\n\n")
+	for c in candidates {
+		cm := c.cm
+		fmt.sbprintf(&sb, "- id %d (%s) on `%s` section \"%s\"", cm.id, cm.kind, cm.page, cm.section)
+		if c.orphan do strings.write_string(&sb, " [orphaned — section no longer exists]")
+		if len(cm.quote) > 0 do fmt.sbprintf(&sb, " on \"%s\"", cm.quote)
+		fmt.sbprintf(&sb, ": %s\n", cm.body)
+		for r in vault.list_replies(db, cm.id, context.temp_allocator) {
+			fmt.sbprintf(&sb, "  - %s: %s\n", r.author, r.body)
+		}
+	}
+
+	obj, ok := ask(slot, db, .Revalidate, strings.to_string(sb))
+	if !ok do return true
+
+	apply_revalidation_result(db, snaps[:], page_idx, candidates[:], obj)
+	vault.kv_set(db, "comments_validated_hash", spec_hash)
+	vault.kv_set(db, "comments_validated_at", fmt.tprintf("%d", max_mtime))
+	return true
 }
 
 // --- replies ---

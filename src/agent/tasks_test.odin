@@ -1,0 +1,215 @@
+package specify_agent
+
+import "core:encoding/json"
+import "core:fmt"
+import "core:os"
+import "core:testing"
+
+import vault "specify:vault"
+
+@(private)
+test_temp_root :: proc(t: ^testing.T) -> string {
+	root := fmt.tprintf("/tmp/specify_agent_test_%d_%p", vault.now_ms(), t)
+	_ = os.make_directory_all(root)
+	return root
+}
+
+@(test)
+test_reanchor_page_comments :: proc(t: ^testing.T) {
+	root := test_temp_root(t)
+	defer os.remove_all(root)
+	db, ok := vault.open(vault.state_db_path(root, context.temp_allocator))
+	testing.expect(t, ok)
+	defer vault.close(db)
+
+	text := "# Spec\n\n## Alpha\nShared phrase.\nMoved line.\n\n## Beta Renamed\nShared phrase.\nUnique beta text.\n"
+	secs := vault.parse_sections(text, context.temp_allocator)
+
+	// Comment from renamed section whose quote is still intact -> re-anchored to Beta Renamed.
+	c_renamed := vault.add_comment(db, "spec", "Spec > Beta", "Unique beta text.", "question", "Still unclear?")
+	// Comment whose quoted text moved from Beta Renamed to Alpha -> re-anchored to Alpha.
+	c_moved := vault.add_comment(db, "spec", "Spec > Beta Renamed", "Moved line.", "note", "Note on moved line")
+	// Comment with duplicate quote still present in its own section -> stays in Alpha.
+	c_same := vault.add_comment(db, "spec", "Spec > Alpha", "Shared phrase.", "grammar", "Check phrase")
+	// Orphaned comment whose section was deleted and quote is gone -> stays orphaned.
+	c_orphan := vault.add_comment(db, "spec", "Spec > Deleted", "Gone forever", "question", "Old question")
+
+	reanchor_page_comments(db, "spec", text, secs[:])
+
+	cm1, _ := vault.get_comment(db, c_renamed, context.temp_allocator)
+	testing.expect_value(t, cm1.section, "Spec > Beta Renamed")
+
+	cm2, _ := vault.get_comment(db, c_moved, context.temp_allocator)
+	testing.expect_value(t, cm2.section, "Spec > Alpha")
+
+	cm3, _ := vault.get_comment(db, c_same, context.temp_allocator)
+	testing.expect_value(t, cm3.section, "Spec > Alpha")
+
+	cm4, _ := vault.get_comment(db, c_orphan, context.temp_allocator)
+	testing.expect_value(t, cm4.section, "Spec > Deleted")
+}
+
+@(test)
+test_collect_revalidation_candidates :: proc(t: ^testing.T) {
+	root := test_temp_root(t)
+	defer os.remove_all(root)
+	db, ok := vault.open(vault.state_db_path(root, context.temp_allocator))
+	testing.expect(t, ok)
+	defer vault.close(db)
+
+	testing.expect(t, vault.write_page(root, "a", "# A\n\n## One\nText one.\n"))
+	testing.expect(t, vault.write_page(root, "b", "# B\n\n## Two\nText two.\n"))
+
+	pages := vault.list_pages(root, context.temp_allocator)
+	// Simulate page B edited more recently than page A was reviewed.
+	now := vault.now_ms()
+	for &pg in pages {
+		pg.mtime_ms = pg.slug == "b" ? now + 10_000 : now - 10_000
+	}
+
+	// Mark A > One reviewed BEFORE B's edit, and B > Two reviewed AFTER B's edit.
+	vault.mark_reviewed(db, "a", "A > One", "## One\nText one.\n")
+	// Force reviewed_at on B > Two to be >= max_mtime via direct SQL.
+	vault.mark_reviewed(db, "b", "B > Two", "## Two\nText two.\n")
+	_ = vault.exec_sql(db, fmt.tprintf("UPDATE sections SET reviewed_at = %d WHERE page = 'b' AND section = 'B > Two';", now + 20_000))
+
+	c_deleted_page := vault.add_comment(db, "gone", "Gone > Sec", "old", "note", "On deleted page")
+	c_answer := vault.add_comment(db, "a", "A > One", "Why?", "answer", "Because")
+	c_other_sec := vault.add_comment(db, "a", "A > One", "Text one.", "contradiction", "Contradicts B")
+	c_just_reviewed := vault.add_comment(db, "b", "B > Two", "Text two.", "question", "Fresh question")
+	c_orphan := vault.add_comment(db, "b", "B > Removed", "gone", "question", "Orphaned question")
+
+	snaps, page_idx, _, max_mtime, snap_ok := build_spec_snapshots(root, pages[:])
+	testing.expect(t, snap_ok)
+
+	// Case 1: mtime advanced (prev_validated_at < max_mtime)
+	cands, resolved_deleted := collect_revalidation_candidates(db, snaps[:], page_idx, max_mtime, now - 5_000)
+	testing.expect(t, resolved_deleted)
+
+	// Deleted page comment was resolved immediately.
+	cm_del, _ := vault.get_comment(db, c_deleted_page, context.temp_allocator)
+	testing.expect_value(t, cm_del.status, "resolved")
+
+	// Candidates should contain c_other_sec (not orphan) and c_orphan (orphan),
+	// skipping c_answer and c_just_reviewed.
+	testing.expect_value(t, len(cands), 2)
+	found_other := false
+	found_orphan := false
+	for c in cands {
+		if c.cm.id == c_other_sec {
+			found_other = true
+			testing.expect(t, !c.orphan)
+		}
+		if c.cm.id == c_orphan {
+			found_orphan = true
+			testing.expect(t, c.orphan)
+		}
+		testing.expect(t, c.cm.id != c_answer)
+		testing.expect(t, c.cm.id != c_just_reviewed)
+	}
+	testing.expect(t, found_other)
+	testing.expect(t, found_orphan)
+
+	// Case 2: page deleted without advancing max_mtime (prev_validated_at >= max_mtime)
+	// All open non-answer comments (including c_just_reviewed) should be candidates.
+	cands2, resolved_deleted2 := collect_revalidation_candidates(db, snaps[:], page_idx, max_mtime, max_mtime)
+	testing.expect(t, !resolved_deleted2)
+	testing.expect_value(t, len(cands2), 3)
+}
+
+@(test)
+test_apply_revalidation_result :: proc(t: ^testing.T) {
+	root := test_temp_root(t)
+	defer os.remove_all(root)
+	db, ok := vault.open(vault.state_db_path(root, context.temp_allocator))
+	testing.expect(t, ok)
+	defer vault.close(db)
+
+	testing.expect(t, vault.write_page(root, "spec", "# Spec\n\n## Alpha\nAlpha body.\n\n## Beta New\nBeta body.\n"))
+	pages := vault.list_pages(root, context.temp_allocator)
+	snaps, page_idx, _, _, snap_ok := build_spec_snapshots(root, pages[:])
+	testing.expect(t, snap_ok)
+
+	vault.mark_reviewed(db, "spec", "Spec > Alpha", "## Alpha\nAlpha body.\n")
+
+	// Blocking comment on Alpha linked to a gap report.
+	c_block := vault.add_comment(db, "spec", "Spec > Alpha", "Alpha body.", "contradiction", "Contradicts something")
+	rep_id := vault.add_report(db, "something broke")
+	vault.set_report(db, rep_id, "gap", "asked", "spec", c_block)
+
+	// Proposed work comment on Alpha.
+	job_id := vault.enqueue_job(db, "spec", "Spec > Alpha", "## Alpha\nAlpha body.\n", "", "change it", "/repo", status = "proposed")
+	c_work := vault.add_comment(db, "spec", "Spec > Alpha", "Alpha body.", "work", "change it", job_id = job_id)
+
+	// Orphaned comment to resolve.
+	c_orphan_res := vault.add_comment(db, "spec", "Spec > Deleted", "", "question", "Was deleted")
+
+	// Orphaned comment to reanchor to Beta New.
+	c_orphan_move := vault.add_comment(db, "spec", "Spec > Beta Old", "", "question", "Still applies")
+
+	// Comment dismissed by user while agent was running -> must stay dismissed.
+	c_dismissed := vault.add_comment(db, "spec", "Spec > Alpha", "", "note", "User dismissed")
+
+	// Orphaned comment with invalid target section -> must not change.
+	c_bad_reanchor := vault.add_comment(db, "spec", "Spec > Gamma Old", "", "note", "Bad target")
+
+	cands := [?]Revalidate_Candidate{
+		{cm = vault.get_comment(db, c_block, context.temp_allocator) or_else {}, orphan = false},
+		{cm = vault.get_comment(db, c_work, context.temp_allocator) or_else {}, orphan = false},
+		{cm = vault.get_comment(db, c_orphan_res, context.temp_allocator) or_else {}, orphan = true},
+		{cm = vault.get_comment(db, c_orphan_move, context.temp_allocator) or_else {}, orphan = true},
+		{cm = vault.get_comment(db, c_dismissed, context.temp_allocator) or_else {}, orphan = false},
+		{cm = vault.get_comment(db, c_bad_reanchor, context.temp_allocator) or_else {}, orphan = true},
+	}
+
+	// Simulate user dismissing c_dismissed concurrently.
+	vault.set_comment_status(db, c_dismissed, "dismissed")
+
+	raw := fmt.tprintf(`{{
+		"resolve": [%d, %d, %d, %d],
+		"reanchor": [
+			{{"id": %d, "section": "Spec > Beta New"}},
+			{{"id": %d, "section": "Spec > Does Not Exist"}},
+			{{"id": %d, "section": "Spec > Beta New"}}
+		]
+	}}`, c_block, c_work, c_orphan_res, c_dismissed, c_orphan_move, c_bad_reanchor, c_orphan_res)
+	parsed, perr := json.parse_string(raw, allocator = context.temp_allocator)
+	testing.expect(t, perr == .None)
+	obj := parsed.(json.Object)
+
+	apply_revalidation_result(db, snaps[:], page_idx, cands[:], obj)
+
+	// Blocking comment resolved, gap report resolved, Alpha reopened for review.
+	cm_block, _ := vault.get_comment(db, c_block, context.temp_allocator)
+	testing.expect_value(t, cm_block.status, "resolved")
+	testing.expect_value(t, len(vault.list_active_reports(db, context.temp_allocator)), 0)
+	st_alpha, _ := vault.get_section_state(db, "spec", "Spec > Alpha", context.temp_allocator)
+	testing.expect_value(t, st_alpha.reviewed_text, "")
+
+	// Work comment resolved and proposed job withdrawn.
+	cm_work, _ := vault.get_comment(db, c_work, context.temp_allocator)
+	testing.expect_value(t, cm_work.status, "resolved")
+	jobs := vault.list_jobs(db, 10, context.temp_allocator)
+	testing.expect_value(t, len(jobs), 1)
+	testing.expect_value(t, jobs[0].status, "withdrawn")
+
+	// Orphaned comment resolved, not reanchored, and no section state created for Deleted.
+	cm_ores, _ := vault.get_comment(db, c_orphan_res, context.temp_allocator)
+	testing.expect_value(t, cm_ores.status, "resolved")
+	testing.expect_value(t, cm_ores.section, "Spec > Deleted")
+	_, has_del := vault.get_section_state(db, "spec", "Spec > Deleted", context.temp_allocator)
+	testing.expect(t, !has_del)
+
+	// Orphaned comment reanchored to Beta New.
+	cm_omove, _ := vault.get_comment(db, c_orphan_move, context.temp_allocator)
+	testing.expect_value(t, cm_omove.status, "open")
+	testing.expect_value(t, cm_omove.section, "Spec > Beta New")
+
+	// Dismissed comment stays dismissed.
+	cm_dis, _ := vault.get_comment(db, c_dismissed, context.temp_allocator)
+	testing.expect_value(t, cm_dis.status, "dismissed")
+
+	// Invalid reanchor target ignored.
+	cm_bad, _ := vault.get_comment(db, c_bad_reanchor, context.temp_allocator)
+	testing.expect_value(t, cm_bad.section, "Spec > Gamma Old")
+}
