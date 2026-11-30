@@ -350,3 +350,55 @@ test_job_request_quote_and_migration :: proc(t: ^testing.T) {
 	testing.expect_value(t, claimed.id, jid)
 	testing.expect_value(t, claimed.request_quote, "Please add a toast on save.")
 }
+
+@(test)
+test_move_comment_fields_and_migration :: proc(t: ^testing.T) {
+	root := temp_root(t)
+	defer os.remove_all(root)
+	db_path := state_db_path(root, context.temp_allocator)
+
+	// Simulate a legacy DB whose comments table predates target_page and target_content.
+	db0, ok0 := open(db_path)
+	testing.expect(t, ok0)
+	testing.expect(t, exec_sql(db0, `
+		DROP TABLE replies;
+		DROP TABLE comments;
+		CREATE TABLE comments (
+			id             INTEGER PRIMARY KEY AUTOINCREMENT,
+			page           TEXT NOT NULL,
+			section        TEXT NOT NULL DEFAULT '',
+			quote          TEXT NOT NULL DEFAULT '',
+			kind           TEXT NOT NULL,
+			body           TEXT NOT NULL,
+			options        TEXT NOT NULL DEFAULT '',
+			status         TEXT NOT NULL DEFAULT 'open',
+			author         TEXT NOT NULL DEFAULT '',
+			job_id         INTEGER NOT NULL DEFAULT 0,
+			awaiting_agent INTEGER NOT NULL DEFAULT 0,
+			created_at     INTEGER NOT NULL,
+			updated_at     INTEGER NOT NULL
+		);`))
+	close(db0)
+
+	// Reopening migrates the comments table cleanly.
+	db, ok := open(db_path)
+	testing.expect(t, ok)
+	defer close(db)
+
+	cid := add_comment(
+		db, "spec", "Spec > Pages", "## Pages\nLong section.", "move",
+		"Split Pages into its own page.",
+		options        = "",
+		author         = "Clara",
+		target_page    = "pages",
+		target_content = "# Pages\n\nLong section.",
+	)
+	testing.expect(t, cid > 0)
+
+	cm, got := get_comment(db, cid, context.temp_allocator)
+	testing.expect(t, got)
+	testing.expect_value(t, cm.kind, "move")
+	testing.expect_value(t, cm.target_page, "pages")
+	testing.expect_value(t, cm.target_content, "# Pages\n\nLong section.")
+	testing.expect_value(t, cm.options, "")
+}

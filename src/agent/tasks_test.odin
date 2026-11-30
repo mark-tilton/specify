@@ -544,3 +544,66 @@ test_note_categorization_review_and_request_landing :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, found_landed_edit)
 }
+
+@(test)
+test_review_moves_schema_and_apply :: proc(t: ^testing.T) {
+	parsed_schema, serr := json.parse_string(SCHEMA_JSON[.Review], allocator = context.temp_allocator)
+	testing.expect(t, serr == .None)
+	s_root := parsed_schema.(json.Object)
+	s_props := s_root["properties"].(json.Object)
+	moves_prop := s_props["moves"].(json.Object)
+	move_item_props := moves_prop["items"].(json.Object)["properties"].(json.Object)
+	_, has_quote := move_item_props["quote"]
+	_, has_repl := move_item_props["replacement"]
+	_, has_tpage := move_item_props["target_page"]
+	_, has_tcontent := move_item_props["target_content"]
+	_, has_summary := move_item_props["summary"]
+	testing.expect(t, has_quote && has_repl && has_tpage && has_tcontent && has_summary)
+
+	root := test_temp_root(t)
+	defer os.remove_all(root)
+	testing.expect(t, vault.write_page(root, "existing", "# Existing\n\nAlready here.\n"))
+
+	db, ok := vault.open(vault.state_db_path(root, context.temp_allocator))
+	testing.expect(t, ok)
+	defer vault.close(db)
+
+	raw := `{
+		"moves": [
+			{
+				"quote": "## Storage\nDetailed storage architecture.",
+				"replacement": "",
+				"target_page": "Storage Architecture",
+				"target_content": "# Storage Architecture\n\nDetailed storage architecture.",
+				"summary": "Move Storage into its own page."
+			},
+			{
+				"quote": "## Duplicate\nText.",
+				"replacement": "",
+				"target_page": "existing",
+				"target_content": "# Existing\n\nText.",
+				"summary": "Should be skipped because page exists."
+			},
+			{
+				"quote": "## Self\nText.",
+				"replacement": "",
+				"target_page": "spec",
+				"target_content": "# Spec\n\nText.",
+				"summary": "Should be skipped because target is same page."
+			}
+		]
+	}`
+	parsed, perr := json.parse_string(raw, allocator = context.temp_allocator)
+	testing.expect(t, perr == .None)
+
+	apply_review_moves(db, root, "spec", "Spec > Storage", "Clara", parsed.(json.Object))
+
+	cms := vault.list_section_comments(db, "spec", "Spec > Storage", context.temp_allocator)
+	testing.expect_value(t, len(cms), 1)
+	testing.expect_value(t, cms[0].kind, "move")
+	testing.expect_value(t, cms[0].quote, "## Storage\nDetailed storage architecture.")
+	testing.expect_value(t, cms[0].options, "")
+	testing.expect_value(t, cms[0].target_page, "storage-architecture")
+	testing.expect_value(t, cms[0].target_content, "# Storage Architecture\n\nDetailed storage architecture.")
+	testing.expect_value(t, cms[0].body, "Move Storage into its own page.")
+}

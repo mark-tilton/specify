@@ -97,6 +97,9 @@ Anchor :: struct {
 	found:   bool,
 }
 
+PAGE_CARD_GAP_TOP    :: f32(8)
+PAGE_CARD_GAP_BOTTOM :: f32(8)
+
 Active_Diff_Preview :: struct {
 	comment_id:        i64,
 	kind:              string,
@@ -108,6 +111,8 @@ Active_Diff_Preview :: struct {
 	base_color:        ui.Color,
 	is_heading:        bool,
 	layout:            editor.Inline_Diff_Layout,
+	has_page_card:     bool,
+	page_card:         editor.New_Page_Card_Layout,
 }
 
 Session_Snapshot :: struct {
@@ -690,7 +695,7 @@ vis_card_width :: proc(pane_w: f32) -> f32 {
 
 @(private)
 is_text_suggestion :: proc(kind: string) -> bool {
-	return kind == "suggestion" || kind == "grammar" || kind == "edit"
+	return kind == "suggestion" || kind == "grammar" || kind == "edit" || kind == "move"
 }
 
 @(private)
@@ -707,6 +712,13 @@ comment_options :: proc(options: string, allocator := context.temp_allocator) ->
 
 @(private)
 comment_options_for :: proc(cm: vault.Comment, allocator := context.temp_allocator) -> [dynamic]string {
+	if cm.kind == "move" {
+		out := make([dynamic]string, 0, 1, allocator)
+		if len(strings.trim_space(cm.target_page)) > 0 && len(strings.trim_space(cm.target_content)) > 0 {
+			append(&out, cm.options)
+		}
+		return out
+	}
 	if cm.kind == "edit" {
 		out := make([dynamic]string, 0, 1, allocator)
 		if len(strings.trim_space(cm.options)) > 0 {
@@ -732,6 +744,12 @@ comment_option :: proc(options: string, opt_idx: int) -> (string, bool) {
 
 @(private)
 comment_option_for :: proc(cm: vault.Comment, opt_idx: int) -> (string, bool) {
+	if cm.kind == "move" {
+		if opt_idx == 0 && len(strings.trim_space(cm.target_page)) > 0 && len(strings.trim_space(cm.target_content)) > 0 {
+			return cm.options, true
+		}
+		return "", false
+	}
 	if cm.kind == "edit" {
 		if opt_idx == 0 && len(strings.trim_space(cm.options)) > 0 {
 			return cm.options, true
@@ -794,11 +812,12 @@ active_diff_preview :: proc(app: ^App_State, r: ^ui.Renderer, pane_w: f32, text:
 	base_color := ui.COL_FUJI_WHITE
 	is_heading := false
 	if len(original) > 0 {
+		single_hard_line := anchor_first_line == anchor_last_line
 		for vl in app.buf.lines {
 			if vl.hard_start >= anchor_first_line && vl.hard_start <= anchor_last_line && vl.replaced {
 				return {}, false
 			}
-			if vl.hard_start == anchor_first_line {
+			if single_hard_line && vl.hard_start == anchor_first_line {
 				style = vl.style
 				base_color = line_color(vl)
 				is_heading = vl.kind == .Heading
@@ -816,6 +835,19 @@ active_diff_preview :: proc(app: ^App_State, r: ^ui.Renderer, pane_w: f32, text:
 		r.atlas.metrics[style],
 		context.temp_allocator,
 	)
+	has_page_card := false
+	page_card: editor.New_Page_Card_Layout
+	if cm.kind == "move" && len(strings.trim_space(cm.target_page)) > 0 && len(strings.trim_space(cm.target_content)) > 0 {
+		has_page_card = true
+		page_card = editor.layout_new_page_card(
+			cm.target_page,
+			cm.target_content,
+			avail_w,
+			r.atlas.metrics[.Small],
+			r.atlas.metrics[.Small],
+			context.temp_allocator,
+		)
+	}
 	return Active_Diff_Preview{
 		comment_id        = cm.id,
 		kind              = cm.kind,
@@ -827,14 +859,17 @@ active_diff_preview :: proc(app: ^App_State, r: ^ui.Renderer, pane_w: f32, text:
 		base_color        = base_color,
 		is_heading        = is_heading,
 		layout            = layout,
+		has_page_card     = has_page_card,
+		page_card         = page_card,
 	}, true
 }
 
 @(private)
 diff_extra_height :: proc(b: ^editor.Doc_Buffer, diff: Active_Diff_Preview, has_diff: bool) -> f32 {
 	if !has_diff do return 0
+	card_extra := diff.has_page_card ? (PAGE_CARD_GAP_TOP + diff.page_card.total_h + PAGE_CARD_GAP_BOTTOM) : 0
 	if diff.layout.insertion_only {
-		return diff.layout.total_h + 6.0
+		return diff.layout.total_h + 6.0 + card_extra
 	}
 	first_y := f32(-1)
 	last_bottom := f32(-1)
@@ -844,9 +879,9 @@ diff_extra_height :: proc(b: ^editor.Doc_Buffer, diff: Active_Diff_Preview, has_
 			last_bottom = vl.y + vl.h
 		}
 	}
-	if first_y < 0 do return 0
+	if first_y < 0 do return card_extra
 	orig_h := last_bottom - first_y
-	return max(diff.layout.total_h - orig_h, 0)
+	return max(diff.layout.total_h + card_extra - orig_h, 0)
 }
 
 @(private)
@@ -861,6 +896,44 @@ accept_suggestion :: proc(app: ^App_State, cm: vault.Comment, opt_idx := 0) -> b
 	secs := vault.parse_sections(text, context.temp_allocator)
 	ss, se := 0, len(text)
 	if si := vault.find_section(secs[:], cm.section); si >= 0 do ss, se = secs[si].start, secs[si].end
+
+	if cm.kind == "move" {
+		target_slug := vault.slugify(cm.target_page, context.temp_allocator)
+		if len(target_slug) == 0 || len(strings.trim_space(cm.target_content)) == 0 {
+			set_toast(app, "move suggestion is missing target page content")
+			return false
+		}
+		if target_slug == app.buf.slug || vault.page_exists(app.root, target_slug) {
+			set_toast(app, fmt.tprintf("page '%s' already exists", target_slug))
+			return false
+		}
+		qs, qe, found := vault.find_quote(text, cm.quote, ss, se)
+		if !found || len(strings.trim_space(cm.quote)) == 0 {
+			set_toast(app, "quoted text not found in page")
+			return false
+		}
+		new_text := cm.target_content
+		if !strings.has_suffix(new_text, "\n") {
+			new_text = fmt.tprintf("%s\n", new_text)
+		}
+		if !vault.write_page(app.root, target_slug, new_text) {
+			set_toast(app, fmt.tprintf("couldn't create %s.md", target_slug))
+			return false
+		}
+		if len(replacement) == 0 {
+			rs, re := editor.move_removal_range(text, qs, qe)
+			editor.buffer_replace_at(&app.buf, rs, re, "")
+		} else {
+			editor.buffer_replace_at(&app.buf, qs, qe, replacement)
+		}
+		save_page(app)
+		vault.add_reply(app.db, cm.id, "You", "human", fmt.tprintf("Moved to %s.md", target_slug))
+		vault.set_comment_status(app.db, cm.id, "approved")
+		vault.resolve_reports_for_comment(app.db, cm.id)
+		set_toast(app, fmt.tprintf("moved section to %s.md", target_slug))
+		return true
+	}
+
 	if cm.kind == "edit" && len(strings.trim_space(cm.quote)) == 0 {
 		pos := se
 		for pos > ss && text[pos - 1] == '\n' do pos -= 1
@@ -921,6 +994,7 @@ dismiss_comment :: proc(app: ^App_State, cm: vault.Comment) {
 	case "decision": set_toast(app, "decision accepted")
 	case "work":     set_toast(app, "work denied")
 	case "edit":     set_toast(app, "edit request rejected")
+	case "move":     set_toast(app, "page move rejected")
 	case:            set_toast(app, "comment dismissed")
 	}
 }
@@ -2008,6 +2082,7 @@ kind_style :: proc(kind: string) -> (sign: string, col: ui.Color) {
 	switch kind {
 	case "grammar", "structure", "suggestion": return "~", ui.COL_SPRING_BLUE
 	case "edit":                               return "~", ui.COL_SPRING_GREEN
+	case "move":                               return "→", ui.COL_SPRING_GREEN
 	case "question":                           return "?", ui.COL_CARP_YELLOW
 	case "decision":                           return "◆", ui.COL_CARP_YELLOW
 	case "duplicate":                          return "=", ui.COL_ONI_VIOLET
@@ -2239,7 +2314,11 @@ render_inline_diff :: proc(app: ^App_State, r: ^ui.Renderer, px, py, ph: f32, di
 	if base_y < 0 do return
 
 	top_y := py + base_y - b.scroll_y
-	if top_y > py + ph || top_y + layout.total_h < py do return
+	total_visual_h := layout.total_h
+	if diff.has_page_card {
+		total_visual_h += PAGE_CARD_GAP_TOP + diff.page_card.total_h
+	}
+	if top_y > py + ph || top_y + total_visual_h < py do return
 
 	tx := px + ui.GUTTER_TOTAL_W
 	m := r.atlas.metrics[diff.style]
@@ -2279,6 +2358,69 @@ render_inline_diff :: proc(app: ^App_State, r: ^ui.Renderer, px, py, ph: f32, di
 				ui.draw_rect(r, sx, ry + 1, sw, layout.line_h - 2, ui.COL_SPRING_GREEN)
 				ui.draw_text(r, sx, ry, seg.text, ui.COL_SUMI0, .Bold)
 			}
+		}
+	}
+
+	if diff.has_page_card {
+		card_top := top_y + layout.total_h + PAGE_CARD_GAP_TOP
+		render_new_page_card(r, tx, card_top, py, ph, diff.page_card)
+	}
+}
+
+@(private)
+new_page_card_line_color :: proc(ln: editor.New_Page_Card_Line) -> ui.Color {
+	if ln.truncated do return ui.COL_FUJI_GRAY
+	#partial switch ln.kind {
+	case .Heading:
+		switch {
+		case ln.level <= 1: return ui.COL_CRYSTAL_BLUE
+		case ln.level == 2: return ui.COL_CARP_YELLOW
+		case ln.level == 3: return ui.COL_WAVE_AQUA
+		}
+		return ui.COL_ONI_VIOLET
+	case .Fence:
+		return fence_color(ln.fence, 0.6, ui.COL_SUMI6)
+	case .Code:
+		return fence_color(ln.fence, 0.85, ui.COL_OLD_WHITE)
+	}
+	return ui.COL_FUJI_WHITE
+}
+
+@(private)
+render_new_page_card :: proc(r: ^ui.Renderer, cx, cy, py, ph: f32, card: editor.New_Page_Card_Layout) {
+	if cy > py + ph || cy + card.total_h < py do return
+
+	ui.draw_box(r, cx, cy, card.card_w, card.total_h, ui.COL_SUMI1, ui.COL_SUMI5, 1.0)
+	ui.draw_rect(r, cx, cy, 3, card.total_h, ui.COL_SPRING_GREEN)
+
+	// Header row
+	ui.draw_text(r, cx + editor.NEW_PAGE_CARD_PAD_X, cy + 5, card.header, ui.COL_SPRING_GREEN, .Small)
+	hint := "y accept · n reject"
+	hw := ui.measure_text(r, hint, .Small)
+	if card.card_w - hw - editor.NEW_PAGE_CARD_PAD_X * 2 > ui.measure_text(r, card.header, .Small) + 12 {
+		ui.draw_text(r, cx + card.card_w - hw - editor.NEW_PAGE_CARD_PAD_X, cy + 5, hint, ui.COL_FUJI_GRAY, .Small)
+	}
+	ui.draw_rect(r, cx + 3, cy + card.header_h, card.card_w - 4, 1, ui.COL_SUMI4)
+
+	// Content lines
+	tx := cx + editor.NEW_PAGE_CARD_PAD_X
+	for ln in card.lines {
+		ry := cy + ln.y
+		if ry + card.line_h < py || ry > py + ph do continue
+		if len(ln.text) == 0 do continue
+		col := new_page_card_line_color(ln)
+		if ln.kind == .Heading && ln.first_in_hard {
+			n := 0
+			for n < len(ln.text) && ln.text[n] == '#' do n += 1
+			for n < len(ln.text) && ln.text[n] == ' ' do n += 1
+			if n > 0 {
+				w := ui.draw_text(r, tx, ry, ln.text[:n], ui.COL_SUMI6, .Small)
+				ui.draw_text(r, tx + w, ry, ln.text[n:], col, .Small)
+			} else {
+				ui.draw_text(r, tx, ry, ln.text, col, .Small)
+			}
+		} else {
+			ui.draw_text(r, tx, ry, ln.text, col, .Small)
 		}
 	}
 }
@@ -2520,6 +2662,8 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 	case .Panel:
 		if sel_cm, _, ok := comment_by_id(app, app.selected_comment); ok && sel_cm.kind == "edit" {
 			hint = "j/k  y approve  n reject  a edit  r reply  Esc"
+		} else if ok && sel_cm.kind == "move" {
+			hint = "j/k  y move to new page  n reject  r reply  Esc"
 		} else if ok && is_text_suggestion(sel_cm.kind) {
 			hint = "j/k  y/1-9 apply  n/x dismiss  a edit  r reply  Esc"
 		} else if ok && sel_cm.kind == "work" {
@@ -2563,7 +2707,20 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 		shown := min(len(body_lines), max_body)
 		card_h := m.line_height * f32(1 + shown) + 12
 		opt_lines := make([dynamic]string, 0, 4, context.temp_allocator)
-		if selected && len(cm.options) > 0 {
+		if selected && cm.kind == "move" && len(strings.trim_space(cm.target_page)) > 0 {
+			for ln in wrap_input_lines(r, fmt.tprintf("→ new page: %s.md", cm.target_page), inner - 24, .Small) {
+				append(&opt_lines, ln)
+			}
+			if len(strings.trim_space(cm.options)) > 0 {
+				for raw_ln, idx in strings.split_lines(cm.options, context.temp_allocator) {
+					prefix := idx == 0 ? "→ " : "  "
+					for ln in wrap_input_lines(r, fmt.tprintf("%s%s", prefix, raw_ln), inner - 24, .Small) {
+						append(&opt_lines, ln)
+					}
+				}
+			}
+			if len(opt_lines) > 0 do card_h += f32(len(opt_lines)) * m.line_height + 4
+		} else if selected && len(cm.options) > 0 {
 			if cm.kind == "edit" {
 				for raw_ln, idx in strings.split_lines(cm.options, context.temp_allocator) {
 					prefix := idx == 0 ? "→ " : "  "

@@ -1,7 +1,10 @@
 package specify_editor
 
+import "core:fmt"
+import "core:strings"
 import "core:testing"
 import ui "specify:ui"
+import vault "specify:vault"
 
 @(test)
 test_compute_diff_span_word_replacement :: proc(t: ^testing.T) {
@@ -125,4 +128,71 @@ test_layout_inline_diff_insertion_only :: proc(t: ^testing.T) {
 	testing.expect_value(t, l.lines[0].segs[0].kind, Inline_Diff_Kind.Added)
 	testing.expect_value(t, l.lines[0].segs[0].text, "New paragraph added from answer.")
 	testing.expect_value(t, l.total_h, m_reg.line_height)
+}
+
+@(test)
+test_layout_inline_diff_pure_removal_for_move :: proc(t: ^testing.T) {
+	m_reg := ui.Font_Metrics{line_height = 20, cell_w = 10}
+
+	opts := [?]string{""}
+	l := layout_inline_diff("", "## Section\nBody line.", "", opts[:], 600, m_reg)
+	testing.expect_value(t, l.opt_count, 1)
+	testing.expect_value(t, l.insertion_only, false)
+	testing.expect_value(t, len(l.lines), 2)
+	testing.expect_value(t, len(l.lines[0].segs), 1)
+	testing.expect_value(t, l.lines[0].segs[0].kind, Inline_Diff_Kind.Removed)
+	testing.expect_value(t, l.lines[0].segs[0].text, "## Section")
+	testing.expect_value(t, len(l.lines[1].segs), 1)
+	testing.expect_value(t, l.lines[1].segs[0].kind, Inline_Diff_Kind.Removed)
+	testing.expect_value(t, l.lines[1].segs[0].text, "Body line.")
+}
+
+@(test)
+test_layout_new_page_card_and_truncation :: proc(t: ^testing.T) {
+	m_small := ui.Font_Metrics{line_height = 16, cell_w = 8}
+	content := "# Pages\n\nA long sentence that should wrap cleanly inside the preview card.\n\n```\ncode()\n```\n"
+	card := layout_new_page_card("Pages Spec", content, 280, m_small, m_small)
+
+	testing.expect_value(t, card.target_page, "pages-spec")
+	testing.expect_value(t, card.header, "new page · pages-spec.md")
+	testing.expect(t, len(card.lines) >= 7)
+	testing.expect_value(t, card.lines[0].kind, vault.Line_Kind.Heading)
+	testing.expect_value(t, card.lines[0].level, 1)
+	testing.expect_value(t, card.lines[0].text, "# Pages")
+	testing.expect(t, card.total_h > card.header_h)
+
+	// Content exceeding NEW_PAGE_CARD_MAX_LINES is capped with a summary footer line.
+	sb := strings.builder_make(context.temp_allocator)
+	for i in 0 ..< NEW_PAGE_CARD_MAX_LINES + 5 {
+		fmt.sbprintf(&sb, "line %d\n", i)
+	}
+	big := layout_new_page_card("big", strings.to_string(sb), 400, m_small, m_small)
+	testing.expect_value(t, len(big.lines), NEW_PAGE_CARD_MAX_LINES)
+	last := big.lines[len(big.lines) - 1]
+	testing.expect(t, last.truncated)
+	testing.expect_value(t, last.text, "… +6 more lines")
+}
+
+@(test)
+test_move_removal_range :: proc(t: ^testing.T) {
+	// Middle section removes trailing blank lines cleanly.
+	doc1 := "# Page\n\n## Keep\n\n## Move\nText.\n\n## After\nMore.\n"
+	q := "## Move\nText."
+	qs := strings.index(doc1, q)
+	rs, re := move_removal_range(doc1, qs, qs + len(q))
+	after1 := strings.concatenate({doc1[:rs], doc1[re:]}, context.temp_allocator)
+	testing.expect_value(t, after1, "# Page\n\n## Keep\n\n## After\nMore.\n")
+
+	// Trailing section trims extra preceding blank lines, leaving one trailing newline.
+	doc2 := "# Page\n\n## Keep\n\n## Move\nText.\n"
+	qs2 := strings.index(doc2, q)
+	rs2, re2 := move_removal_range(doc2, qs2, qs2 + len(q))
+	after2 := strings.concatenate({doc2[:rs2], doc2[re2:]}, context.temp_allocator)
+	testing.expect_value(t, after2, "# Page\n\n## Keep\n")
+
+	// Mid-line quote is untouched.
+	doc3 := "prefix target suffix\n"
+	rs3, re3 := move_removal_range(doc3, 7, 13)
+	testing.expect_value(t, rs3, 7)
+	testing.expect_value(t, re3, 13)
 }

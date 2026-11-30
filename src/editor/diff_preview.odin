@@ -6,6 +6,7 @@ import "core:strings"
 import "core:unicode"
 import "core:unicode/utf8"
 import ui "specify:ui"
+import vault "specify:vault"
 
 Inline_Diff_Kind :: enum u8 {
 	Normal,
@@ -337,4 +338,147 @@ layout_inline_diff :: proc(
 
 	out.total_h = wrap_inline_runs(&out.lines, runs[:], max_cols, line_h, allocator)
 	return out
+}
+
+NEW_PAGE_CARD_MAX_LINES :: 48
+NEW_PAGE_CARD_PAD_X     :: f32(12)
+NEW_PAGE_CARD_PAD_Y     :: f32(8)
+
+New_Page_Card_Line :: struct {
+	text:          string,
+	y:             f32, // relative to the top of the card
+	kind:          vault.Line_Kind,
+	level:         int,
+	fence:         vault.Fence_Kind,
+	first_in_hard: bool,
+	truncated:     bool,
+}
+
+New_Page_Card_Layout :: struct {
+	target_page: string,
+	header:      string,
+	lines:       [dynamic]New_Page_Card_Line,
+	card_w:      f32,
+	header_h:    f32,
+	line_h:      f32,
+	total_h:     f32,
+}
+
+// Lays out a preview card showing the content of a proposed new page beneath an inline diff.
+layout_new_page_card :: proc(
+	target_page: string,
+	content: string,
+	max_w: f32,
+	m_body: ui.Font_Metrics,
+	m_header: ui.Font_Metrics,
+	allocator := context.temp_allocator,
+) -> New_Page_Card_Layout {
+	slug := vault.slugify(target_page, allocator)
+	card_w := max(min(max_w, 760.0), 200.0)
+	inner_w := max(card_w - NEW_PAGE_CARD_PAD_X * 2 - 3.0, m_body.cell_w * 12.0)
+	max_cols := max(int(math.floor(inner_w / max(m_body.cell_w, 1.0))), 12)
+	header_h := m_header.line_height + 10.0
+
+	out := New_Page_Card_Layout{
+		target_page = slug,
+		header      = fmt.aprintf("new page · %s.md", slug, allocator = allocator),
+		lines       = make([dynamic]New_Page_Card_Line, 0, 16, allocator),
+		card_w      = card_w,
+		header_h    = header_h,
+		line_h      = m_body.line_height,
+	}
+
+	trimmed := strings.trim_right(content, "\n")
+	if len(trimmed) == 0 {
+		out.total_h = header_h + NEW_PAGE_CARD_PAD_Y * 2 + m_body.line_height
+		return out
+	}
+
+	scanned := vault.scan_lines(trimmed, context.temp_allocator)
+	all_lines := make([dynamic]New_Page_Card_Line, 0, len(scanned), allocator)
+	for li in scanned {
+		hard := trimmed[li.start:li.end]
+		if len(hard) == 0 {
+			append(&all_lines, New_Page_Card_Line{
+				text          = "",
+				kind          = li.kind,
+				level         = li.level,
+				fence         = li.fence,
+				first_in_hard = true,
+			})
+			continue
+		}
+		pos := 0
+		first := true
+		for pos < len(hard) {
+			cur := pos
+			cols := 0
+			last_space := -1
+			for cur < len(hard) && cols < max_cols {
+				if hard[cur] == ' ' do last_space = cur
+				cur = next_rune_offset(hard, cur)
+				cols += 1
+			}
+			line_end := cur
+			if cur < len(hard) && last_space > pos {
+				line_end = last_space + 1
+			}
+			append(&all_lines, New_Page_Card_Line{
+				text          = strings.clone(strings.trim_right(hard[pos:line_end], " "), allocator),
+				kind          = li.kind,
+				level         = li.level,
+				fence         = li.fence,
+				first_in_hard = first,
+			})
+			first = false
+			pos = line_end
+		}
+	}
+
+	y := header_h + NEW_PAGE_CARD_PAD_Y
+	if len(all_lines) > NEW_PAGE_CARD_MAX_LINES {
+		keep := NEW_PAGE_CARD_MAX_LINES - 1
+		hidden := len(all_lines) - keep
+		for i in 0 ..< keep {
+			ln := all_lines[i]
+			ln.y = y
+			append(&out.lines, ln)
+			y += m_body.line_height
+		}
+		append(&out.lines, New_Page_Card_Line{
+			text      = fmt.aprintf("… +%d more lines", hidden, allocator = allocator),
+			y         = y,
+			truncated = true,
+		})
+		y += m_body.line_height
+	} else {
+		for ln in all_lines {
+			item := ln
+			item.y = y
+			append(&out.lines, item)
+			y += m_body.line_height
+		}
+	}
+
+	out.total_h = y + NEW_PAGE_CARD_PAD_Y
+	return out
+}
+
+// Expands a line-aligned removal range [qs, qe] to consume redundant blank lines when
+// moving a section out of a page with an empty replacement.
+move_removal_range :: proc(text: string, qs, qe: int) -> (start, end: int) {
+	start = clamp(qs, 0, len(text))
+	end = clamp(qe, start, len(text))
+	if start > 0 && text[start - 1] != '\n' {
+		return start, end
+	}
+	for end < len(text) && text[end] == '\n' {
+		end += 1
+	}
+	if end == len(text) {
+		for start > 1 && text[start - 1] == '\n' && text[start - 2] == '\n' {
+			start -= 1
+		}
+	}
+	return start, end
 }

@@ -31,6 +31,8 @@ CREATE TABLE IF NOT EXISTS comments (
 	kind           TEXT NOT NULL,
 	body           TEXT NOT NULL,
 	options        TEXT NOT NULL DEFAULT '',
+	target_page    TEXT NOT NULL DEFAULT '',
+	target_content TEXT NOT NULL DEFAULT '',
 	status         TEXT NOT NULL DEFAULT 'open',
 	author         TEXT NOT NULL DEFAULT '',
 	job_id         INTEGER NOT NULL DEFAULT 0,
@@ -138,9 +140,11 @@ Comment :: struct {
 	page:           string,
 	section:        string,
 	quote:          string,
-	kind:           string, // grammar | structure | note | suggestion | edit | question | decision | duplicate | work | answer | contradiction
+	kind:           string, // grammar | structure | note | suggestion | edit | move | question | decision | duplicate | work | answer | contradiction
 	body:           string,
-	options:        string, // newline-separated choices, or exact replacement text for edit
+	options:        string, // newline-separated choices, or exact replacement text for edit/move
+	target_page:    string, // destination page slug for kind == "move"
+	target_content: string, // full Markdown content of the new page for kind == "move"
 	status:         string, // open | answered | approved | dismissed | resolved
 	author:         string,
 	job_id:         i64,
@@ -258,7 +262,9 @@ open :: proc(path: string) -> (^DB, bool) {
 		sqlite3_close(db)
 		return nil, false
 	}
-	if !ensure_column(db, "jobs", "request_quote", "TEXT NOT NULL DEFAULT ''") {
+	if !ensure_column(db, "jobs", "request_quote", "TEXT NOT NULL DEFAULT ''") ||
+	   !ensure_column(db, "comments", "target_page", "TEXT NOT NULL DEFAULT ''") ||
+	   !ensure_column(db, "comments", "target_content", "TEXT NOT NULL DEFAULT ''") {
 		sqlite3_close(db)
 		return nil, false
 	}
@@ -405,7 +411,7 @@ reset_transient_state :: proc(db: ^DB) {
 
 // --- comments ---
 
-COMMENT_COLS :: "id, page, section, quote, kind, body, options, status, author, job_id, awaiting_agent, created_at, updated_at"
+COMMENT_COLS :: "id, page, section, quote, kind, body, options, target_page, target_content, status, author, job_id, awaiting_agent, created_at, updated_at"
 
 @(private)
 read_comment :: proc(stmt: ^Stmt, allocator: runtime.Allocator) -> Comment {
@@ -417,20 +423,30 @@ read_comment :: proc(stmt: ^Stmt, allocator: runtime.Allocator) -> Comment {
 		kind           = col_str(stmt, 4, allocator),
 		body           = col_str(stmt, 5, allocator),
 		options        = col_str(stmt, 6, allocator),
-		status         = col_str(stmt, 7, allocator),
-		author         = col_str(stmt, 8, allocator),
-		job_id         = col_i64(stmt, 9),
-		awaiting_agent = col_i64(stmt, 10) != 0,
-		created_at     = col_i64(stmt, 11),
-		updated_at     = col_i64(stmt, 12),
+		target_page    = col_str(stmt, 7, allocator),
+		target_content = col_str(stmt, 8, allocator),
+		status         = col_str(stmt, 9, allocator),
+		author         = col_str(stmt, 10, allocator),
+		job_id         = col_i64(stmt, 11),
+		awaiting_agent = col_i64(stmt, 12) != 0,
+		created_at     = col_i64(stmt, 13),
+		updated_at     = col_i64(stmt, 14),
 	}
 }
 
-add_comment :: proc(db: ^DB, page, section, quote, kind, body: string, options := "", author := "", job_id: i64 = 0) -> i64 {
+add_comment :: proc(
+	db: ^DB,
+	page, section, quote, kind, body: string,
+	options := "",
+	author := "",
+	job_id: i64 = 0,
+	target_page := "",
+	target_content := "",
+) -> i64 {
 	now := now_ms()
 	if !exec_args(db,
-		"INSERT INTO comments (page, section, quote, kind, body, options, author, job_id, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9);",
-		page, section, quote, kind, body, options, author, job_id, now) {
+		"INSERT INTO comments (page, section, quote, kind, body, options, target_page, target_content, author, job_id, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11);",
+		page, section, quote, kind, body, options, target_page, target_content, author, job_id, now) {
 		return 0
 	}
 	return sqlite3_last_insert_rowid(db)

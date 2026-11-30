@@ -24,7 +24,7 @@ Schema :: enum {
 SCHEMA_JSON := [Schema]string{
 	.Review = `{
   "type": "object", "additionalProperties": false,
-  "required": ["notes", "comments", "edits", "resolve", "work", "target_repo"],
+  "required": ["notes", "comments", "edits", "moves", "resolve", "work", "target_repo"],
   "properties": {
     "notes": { "type": "array", "items": {
       "type": "object", "additionalProperties": false,
@@ -48,6 +48,16 @@ SCHEMA_JSON := [Schema]string{
       "properties": {
         "quote": { "type": "string" },
         "replacement": { "type": "string" },
+        "summary": { "type": "string" }
+      } } },
+    "moves": { "type": "array", "items": {
+      "type": "object", "additionalProperties": false,
+      "required": ["quote", "replacement", "target_page", "target_content", "summary"],
+      "properties": {
+        "quote": { "type": "string" },
+        "replacement": { "type": "string" },
+        "target_page": { "type": "string" },
+        "target_content": { "type": "string" },
         "summary": { "type": "string" }
       } } },
     "resolve": { "type": "array", "items": { "type": "integer" } },
@@ -323,6 +333,7 @@ review_section :: proc(slot: ^Agent_Slot, db: ^vault.DB, pg: vault.Page_File, se
 		"- `duplicate`: another page already says this.\n" +
 		"- `note`: anything else worth knowing.\n" +
 		"`edits` proposes concrete edit requests (`quote`, `replacement`, `summary`) for converting user-written questions or already-satisfied requests into declarative statements, approved with y/n.\n" +
+		"`moves` proposes moving a self-contained section into its own new page (`quote` for the exact section text to remove or replace, `replacement` for what remains in this page or `\"\"` to remove it, `target_page` for the new page slug, `target_content` for the full Markdown content of the new page, and `summary`). Use `moves` only when a section clearly warrants its own page and that page does not already exist.\n" +
 		"`quote` must be an exact substring of the section. Never repeat an open comment or open work request, " +
 		"and leave out any work that an item under \"Other work\" already covers, even when it came from another section or page. " +
 		"List in `resolve` the ids of open comments and work requests that the current text or code now settles.\n\n")
@@ -336,7 +347,11 @@ review_section :: proc(slot: ^Agent_Slot, db: ^vault.DB, pg: vault.Page_File, se
 	if len(open) > 0 {
 		strings.write_string(&sb, "## Open comments on this section\n\n")
 		for cm in open {
-			fmt.sbprintf(&sb, "- id %d (%s) on \"%s\": %s\n", cm.id, cm.kind, cm.quote, cm.body)
+			if cm.kind == "move" && len(cm.target_page) > 0 {
+				fmt.sbprintf(&sb, "- id %d (move -> %s.md) on \"%s\": %s\n", cm.id, cm.target_page, cm.quote, cm.body)
+			} else {
+				fmt.sbprintf(&sb, "- id %d (%s) on \"%s\": %s\n", cm.id, cm.kind, cm.quote, cm.body)
+			}
 			for r in vault.list_replies(db, cm.id, context.temp_allocator) {
 				fmt.sbprintf(&sb, "  - %s: %s\n", r.author, r.body)
 			}
@@ -356,6 +371,7 @@ review_section :: proc(slot: ^Agent_Slot, db: ^vault.DB, pg: vault.Page_File, se
 
 	apply_review_comments(db, pg.slug, sec.key, slot.name, obj)
 	apply_review_edits(db, pg.slug, sec.key, slot.name, obj)
+	apply_review_moves(db, p.root, pg.slug, sec.key, slot.name, obj)
 	if arr, is_arr := obj["resolve"].(json.Array); is_arr {
 		for v in arr {
 			id, id_ok := json_int(v)
@@ -396,6 +412,34 @@ apply_review_edits :: proc(db: ^vault.DB, slug, sec_key, author: string, obj: js
 			summary := json_str(e, "summary")
 			if len(summary) == 0 do summary = "Convert note into a statement."
 			vault.add_comment(db, slug, sec_key, quote, "edit", summary, replacement, author)
+		}
+	}
+}
+
+@(private)
+apply_review_moves :: proc(db: ^vault.DB, root, slug, sec_key, author: string, obj: json.Object) {
+	if arr, is_arr := obj["moves"].(json.Array); is_arr {
+		for v in arr {
+			m, is_obj := v.(json.Object)
+			if !is_obj do continue
+			quote := json_str(m, "quote")
+			replacement := json_str(m, "replacement")
+			raw_page := json_str(m, "target_page")
+			content := json_str(m, "target_content")
+			if len(quote) == 0 || len(raw_page) == 0 || len(content) == 0 do continue
+			target_slug := vault.slugify(raw_page, context.temp_allocator)
+			if target_slug == slug || vault.page_exists(root, target_slug) do continue
+			summary := json_str(m, "summary")
+			if len(summary) == 0 {
+				summary = fmt.tprintf("Move section to new page `%s.md`.", target_slug)
+			}
+			vault.add_comment(
+				db, slug, sec_key, quote, "move", summary,
+				options        = replacement,
+				author         = author,
+				target_page    = target_slug,
+				target_content = content,
+			)
 		}
 	}
 }
