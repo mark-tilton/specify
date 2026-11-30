@@ -1,0 +1,2753 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Specify — Odin Architecture &amp; Product Spec (v0.2)</title>
+<style>
+  :root {
+    --bg-canvas: #0d1017;
+    --bg-panel: #131822;
+    --bg-card: #171e2b;
+    --bg-card-hover: #1b2333;
+    --bg-elevated: #1e2738;
+    --bg-code: #0b0f17;
+    --border: #242e42;
+    --border-strong: #32415c;
+    --text-primary: #e2e8f0;
+    --text-secondary: #94a3b8;
+    --text-muted: #64748b;
+    --accent-agy: #38bdf8;
+    --accent-claude: #a78bfa;
+    --accent-codex: #fb923c;
+    --emerald: #22c55e;
+    --amber: #f59e0b;
+    --rose: #f43f5e;
+    --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    --font-mono: 'JetBrains Mono', 'Fira Code', 'Iosevka', 'Cascadia Code', ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    width: 100%;
+    overflow: hidden;
+    background: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    font-size: 13.5px;
+    line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* Layout Shell */
+  .app-shell {
+    display: grid;
+    grid-template-rows: 40px 1fr 28px;
+    height: 100vh;
+    width: 100vw;
+    overflow: hidden;
+  }
+
+  /* Top Titlebar (L0) */
+  .titlebar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 12px;
+    background: #0f141e;
+    border-bottom: 1px solid var(--border);
+    gap: 12px;
+    user-select: none;
+    z-index: 30;
+  }
+  .titlebar-left, .titlebar-center, .titlebar-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+  .win-dots {
+    display: flex;
+    gap: 6px;
+    margin-right: 4px;
+  }
+  .win-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: #2b354b;
+  }
+  .win-dot.close { background: #ef4444aa; }
+  .win-dot.min { background: #f59e0baa; }
+  .win-dot.max { background: #22c55eaa; }
+
+  .repo-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 9px;
+    border-radius: 6px;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+  .repo-pill .branch { color: var(--emerald); font-weight: 600; }
+  .sync-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--emerald);
+    box-shadow: 0 0 8px rgba(34, 197, 94, 0.7);
+  }
+  .sync-dot.saving {
+    background: var(--amber);
+    box-shadow: 0 0 8px rgba(245, 158, 11, 0.8);
+  }
+  .titlebar-title {
+    font-weight: 600;
+    font-size: 12.5px;
+    color: var(--text-primary);
+    letter-spacing: 0.01em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .titlebar-title span {
+    color: var(--text-muted);
+    font-weight: 400;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    margin-left: 6px;
+  }
+
+  .tb-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--bg-card);
+    color: var(--text-secondary);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    cursor: pointer;
+    transition: background 0.14s, border-color 0.14s, color 0.14s;
+    white-space: nowrap;
+  }
+  .tb-btn:hover {
+    background: var(--bg-elevated);
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+  }
+  .tb-btn.active {
+    background: rgba(34, 197, 94, 0.14);
+    border-color: rgba(34, 197, 94, 0.5);
+    color: #86efac;
+  }
+  .tb-btn.active-sky {
+    background: rgba(56, 189, 248, 0.14);
+    border-color: rgba(56, 189, 248, 0.5);
+    color: #7dd3fc;
+  }
+  .tb-btn.active-amber {
+    background: rgba(245, 158, 11, 0.14);
+    border-color: rgba(245, 158, 11, 0.5);
+    color: #fcd34d;
+  }
+  .damage-hud {
+    display: none;
+    align-items: center;
+    gap: 8px;
+    padding: 3px 9px;
+    border-radius: 6px;
+    background: rgba(34, 197, 94, 0.1);
+    border: 1px solid rgba(34, 197, 94, 0.4);
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: #86efac;
+    white-space: nowrap;
+  }
+  .damage-hud.visible { display: inline-flex; }
+
+  /* Main 3-Column Workspace */
+  .workspace {
+    display: grid;
+    grid-template-columns: 262px 1fr 332px;
+    height: 100%;
+    overflow: hidden;
+    position: relative;
+  }
+
+  /* Left Sidebar (L0) */
+  .sidebar {
+    background: var(--bg-panel);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    z-index: 10;
+  }
+  .sidebar-section {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .sidebar-section.outline-sec { flex: 1.45; }
+  .sidebar-section.agents-sec { flex: 0 0 auto; }
+  .sidebar-section.git-sec { flex: 0.9; border-bottom: none; }
+
+  .sec-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 12px 6px;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--text-muted);
+    user-select: none;
+  }
+  .sec-header .pill {
+    font-size: 10px;
+    padding: 1px 6px;
+    border-radius: 99px;
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+    letter-spacing: 0;
+    text-transform: none;
+  }
+  .sec-body {
+    overflow-y: auto;
+    padding: 0 8px 8px;
+  }
+
+  .outline-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 5px 8px;
+    border-radius: 6px;
+    cursor: pointer;
+    border: 1px solid transparent;
+    margin-bottom: 2px;
+    transition: background 0.12s, border-color 0.12s;
+  }
+  .outline-item:hover {
+    background: var(--bg-card);
+  }
+  .outline-item.focused {
+    background: rgba(56, 189, 248, 0.1);
+    border-color: rgba(56, 189, 248, 0.35);
+  }
+  .outline-main {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .kind-tag {
+    font-family: var(--font-mono);
+    font-size: 9px;
+    font-weight: 700;
+    padding: 1px 4px;
+    border-radius: 3px;
+    flex-shrink: 0;
+  }
+  .kind-prose { background: rgba(148, 163, 184, 0.15); color: #cbd5e1; }
+  .kind-viz { background: rgba(56, 189, 248, 0.18); color: #7dd3fc; }
+  .outline-name {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .outline-badges {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+  .badge-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    display: inline-block;
+  }
+  .badge-stale { background: var(--amber); box-shadow: 0 0 6px rgba(245, 158, 11, 0.8); }
+  .badge-count {
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    padding: 0 4px;
+    border-radius: 4px;
+    line-height: 15px;
+  }
+  .badge-sugg { background: rgba(167, 139, 250, 0.2); color: #c4b5fd; }
+  .badge-comm { background: rgba(56, 189, 248, 0.18); color: #7dd3fc; }
+
+  /* Agent Roster */
+  .agent-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 8px;
+    border-radius: 6px;
+    cursor: pointer;
+    border: 1px solid transparent;
+    margin-bottom: 3px;
+    transition: background 0.12s, border-color 0.12s;
+  }
+  .agent-row:hover {
+    background: var(--bg-card);
+    border-color: var(--border);
+  }
+  .agent-avatar {
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 700;
+    flex-shrink: 0;
+  }
+  .agent-info { min-width: 0; flex: 1; }
+  .agent-name-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11.5px;
+    font-weight: 600;
+  }
+  .agent-role {
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    color: var(--text-muted);
+    font-weight: 400;
+  }
+  .agent-status {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: var(--text-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* Git Auto-Commit Log */
+  .commit-row {
+    padding: 5px 8px;
+    border-radius: 5px;
+    margin-bottom: 3px;
+    background: rgba(13, 16, 23, 0.45);
+    border: 1px solid rgba(36, 46, 66, 0.65);
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+  }
+  .commit-row.new-commit {
+    border-color: rgba(34, 197, 94, 0.55);
+    background: rgba(34, 197, 94, 0.08);
+  }
+  .commit-top {
+    display: flex;
+    justify-content: space-between;
+    color: var(--text-muted);
+    font-size: 9.5px;
+    margin-bottom: 2px;
+  }
+  .commit-sha { color: var(--emerald); }
+  .commit-msg { color: var(--text-secondary); line-height: 1.35; }
+
+  /* Center Document Canvas (L1 + L2 + L3) */
+  .canvas-scroll {
+    position: relative;
+    overflow-y: auto;
+    overflow-x: hidden;
+    background:
+      radial-gradient(circle at 20% 0%, rgba(56, 189, 248, 0.045), transparent 40%),
+      radial-gradient(circle at 85% 20%, rgba(167, 139, 250, 0.04), transparent 45%),
+      var(--bg-canvas);
+    scroll-behavior: smooth;
+  }
+  .canvas-inner {
+    position: relative;
+    max-width: 900px;
+    margin: 0 auto;
+    padding: 26px 34px 120px;
+  }
+
+  .doc-hero {
+    margin-bottom: 22px;
+    padding: 20px 22px;
+    border-radius: 10px;
+    background: linear-gradient(135deg, rgba(23, 30, 43, 0.95), rgba(16, 22, 34, 0.95));
+    border: 1px solid var(--border);
+  }
+  .doc-hero-meta {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 10px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+  }
+  .meta-chip {
+    padding: 2px 8px;
+    border-radius: 5px;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border);
+    color: var(--text-secondary);
+  }
+  .meta-chip strong { color: var(--text-primary); }
+  .doc-hero h1 {
+    margin: 0 0 6px;
+    font-size: 22px;
+    letter-spacing: -0.02em;
+    color: #f8fafc;
+  }
+  .doc-hero p {
+    margin: 0;
+    color: var(--text-secondary);
+    font-size: 13.5px;
+  }
+
+  /* Spec Block Card (L1) */
+  .spec-block {
+    position: relative;
+    margin-bottom: 18px;
+    border-radius: 10px;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    transition: border-color 0.14s, box-shadow 0.14s, background 0.14s;
+  }
+  .spec-block:hover {
+    border-color: var(--border-strong);
+  }
+  .spec-block.focused {
+    border-color: rgba(56, 189, 248, 0.65);
+    box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.25), 0 10px 28px rgba(0, 0, 0, 0.35);
+  }
+  .spec-block.inserting {
+    border-color: rgba(56, 189, 248, 0.95);
+    box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.28), 0 12px 32px rgba(0, 0, 0, 0.45);
+  }
+  .spec-block.stale {
+    border-color: rgba(245, 158, 11, 0.7);
+  }
+
+  .block-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 14px;
+    border-bottom: 1px solid rgba(36, 46, 66, 0.75);
+    background: rgba(13, 16, 23, 0.35);
+    border-radius: 10px 10px 0 0;
+    gap: 10px;
+    user-select: none;
+  }
+  .block-id-group {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    min-width: 0;
+  }
+  .block-ulid { color: var(--text-muted); }
+  .block-filename { color: var(--text-primary); font-weight: 600; }
+  .block-hash {
+    color: #64748b;
+    background: rgba(15, 20, 30, 0.8);
+    padding: 1px 6px;
+    border-radius: 4px;
+    border: 1px solid rgba(36, 46, 66, 0.7);
+    font-size: 10px;
+  }
+  .block-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .stale-pill {
+    display: none;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 5px;
+    background: rgba(245, 158, 11, 0.16);
+    border: 1px solid rgba(245, 158, 11, 0.55);
+    color: #fcd34d;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 600;
+  }
+  .spec-block.stale .stale-pill { display: inline-flex; }
+
+  .mini-btn {
+    padding: 2px 8px;
+    border-radius: 5px;
+    border: 1px solid var(--border);
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    cursor: pointer;
+    transition: all 0.12s;
+  }
+  .mini-btn:hover {
+    color: var(--text-primary);
+    border-color: var(--border-strong);
+  }
+  .mini-btn.refresh-btn {
+    display: none;
+    background: rgba(56, 189, 248, 0.15);
+    border-color: rgba(56, 189, 248, 0.5);
+    color: #7dd3fc;
+  }
+  .spec-block.stale .mini-btn.refresh-btn { display: inline-flex; }
+
+  .block-body {
+    padding: 16px 20px 18px;
+    outline: none;
+  }
+  .block-body[contenteditable="true"] {
+    background: rgba(56, 189, 248, 0.03);
+    border-radius: 0 0 10px 10px;
+  }
+
+  /* Typography inside Blocks */
+  .block-body h2 {
+    margin: 0 0 10px;
+    font-size: 16.5px;
+    font-weight: 700;
+    color: #f8fafc;
+    letter-spacing: -0.01em;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .block-body h3 {
+    margin: 14px 0 6px;
+    font-size: 13.5px;
+    font-weight: 600;
+    color: #cbd5e1;
+  }
+  .block-body p {
+    margin: 0 0 10px;
+    color: #cbd5e1;
+  }
+  .block-body ul, .block-body ol {
+    margin: 0 0 12px;
+    padding-left: 20px;
+    color: #cbd5e1;
+  }
+  .block-body li { margin-bottom: 5px; }
+  .block-body strong { color: #f1f5f9; }
+  .block-body code {
+    font-family: var(--font-mono);
+    font-size: 11.8px;
+    background: rgba(11, 15, 23, 0.85);
+    border: 1px solid rgba(36, 46, 66, 0.75);
+    padding: 1px 5px;
+    border-radius: 4px;
+    color: #93c5fd;
+  }
+  .block-body pre {
+    margin: 10px 0 12px;
+    padding: 12px 14px;
+    background: var(--bg-code);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow-x: auto;
+    font-family: var(--font-mono);
+    font-size: 11.8px;
+    line-height: 1.5;
+    color: #cbd5e1;
+  }
+  .block-body pre code {
+    background: none;
+    border: none;
+    padding: 0;
+    color: inherit;
+    font-size: inherit;
+  }
+  .kw { color: #c084fc; }
+  .ty { color: #38bdf8; }
+  .fn { color: #60a5fa; }
+  .cm { color: #64748b; font-style: italic; }
+  .st { color: #86efac; }
+  .nm { color: #fb923c; }
+
+  .spec-table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 10px 0 12px;
+    font-size: 12px;
+  }
+  .spec-table th, .spec-table td {
+    text-align: left;
+    padding: 7px 10px;
+    border: 1px solid var(--border);
+    vertical-align: top;
+  }
+  .spec-table th {
+    background: rgba(11, 15, 23, 0.7);
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-secondary);
+  }
+  .spec-table td { color: #cbd5e1; }
+
+  .callout {
+    padding: 10px 13px;
+    border-radius: 7px;
+    border-left: 3px solid var(--accent-agy);
+    background: rgba(56, 189, 248, 0.07);
+    margin: 10px 0;
+    font-size: 12.5px;
+    color: #cbd5e1;
+  }
+
+  /* Inline Visualization Blocks */
+  .viz-stage {
+    background: #0b0f17;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 14px;
+    overflow-x: auto;
+  }
+  .viz-stage svg {
+    display: block;
+    width: 100%;
+    height: auto;
+    max-width: 820px;
+    margin: 0 auto;
+  }
+  .viz-source {
+    display: none;
+    margin-top: 10px;
+  }
+  .viz-source.visible { display: block; }
+  .tracks-bar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 10px;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+  .track-chip {
+    padding: 1px 7px;
+    border-radius: 4px;
+    background: rgba(30, 39, 56, 0.85);
+    border: 1px solid var(--border);
+    color: #93c5fd;
+  }
+
+  /* Layer L2 — Inline Agent Suggestion Diff Card */
+  .suggestion-card {
+    margin: 12px 20px 16px;
+    border-radius: 8px;
+    border: 1px solid rgba(167, 139, 250, 0.45);
+    background: rgba(167, 139, 250, 0.06);
+    overflow: hidden;
+  }
+  .suggestion-card.sky-sugg {
+    border-color: rgba(56, 189, 248, 0.45);
+    background: rgba(56, 189, 248, 0.06);
+  }
+  .suggestion-card.resolved {
+    opacity: 0.65;
+    border-color: var(--border);
+    background: rgba(15, 20, 30, 0.4);
+  }
+  .sugg-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 7px 12px;
+    background: rgba(11, 15, 23, 0.55);
+    border-bottom: 1px solid rgba(36, 46, 66, 0.7);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    gap: 8px;
+  }
+  .sugg-author { display: flex; align-items: center; gap: 7px; }
+  .sugg-btns { display: flex; gap: 6px; }
+  .btn-accept {
+    padding: 3px 9px;
+    border-radius: 5px;
+    border: 1px solid rgba(34, 197, 94, 0.55);
+    background: rgba(34, 197, 94, 0.16);
+    color: #86efac;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .btn-accept:hover { background: rgba(34, 197, 94, 0.28); }
+  .btn-reject {
+    padding: 3px 9px;
+    border-radius: 5px;
+    border: 1px solid rgba(244, 63, 94, 0.45);
+    background: rgba(244, 63, 94, 0.12);
+    color: #fda4af;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .btn-reject:hover { background: rgba(244, 63, 94, 0.24); }
+  .sugg-body {
+    padding: 10px 12px;
+    font-size: 12.2px;
+  }
+  .diff-line {
+    font-family: var(--font-mono);
+    font-size: 11.2px;
+    padding: 2px 8px;
+    border-radius: 3px;
+    margin: 2px 0;
+  }
+  .diff-del { background: rgba(244, 63, 94, 0.14); color: #fda4af; }
+  .diff-add { background: rgba(34, 197, 94, 0.14); color: #86efac; }
+  .accepted-note {
+    margin-top: 8px;
+    padding: 8px 12px;
+    border-radius: 6px;
+    background: rgba(34, 197, 94, 0.08);
+    border: 1px solid rgba(34, 197, 94, 0.35);
+    font-size: 12.3px;
+    color: #bbf7d0;
+  }
+
+  /* Layer L3 — Floating Animated Agent Cursors & Caret */
+  .l3-overlay {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    z-index: 20;
+    overflow: hidden;
+  }
+  .agent-cursor {
+    position: absolute;
+    top: 0;
+    left: 0;
+    will-change: transform;
+    pointer-events: none;
+    display: flex;
+    align-items: flex-start;
+    gap: 2px;
+  }
+  .cursor-caret {
+    width: 2.5px;
+    height: 20px;
+    border-radius: 2px;
+    box-shadow: 0 0 10px currentColor;
+  }
+  .cursor-pill {
+    padding: 2px 7px;
+    border-radius: 4px 7px 7px 7px;
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 600;
+    color: #0b0f17;
+    white-space: nowrap;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+    transform: translateY(-4px);
+  }
+  .human-caret {
+    position: absolute;
+    width: 8px;
+    height: 17px;
+    background: rgba(34, 197, 94, 0.78);
+    border-radius: 1px;
+    pointer-events: none;
+    animation: vimBlink 1.05s steps(1, end) infinite;
+    box-shadow: 0 0 8px rgba(34, 197, 94, 0.55);
+  }
+  @keyframes vimBlink {
+    0%, 55% { opacity: 1; }
+    56%, 100% { opacity: 0.15; }
+  }
+
+  /* Debug Damage Rects Overlay */
+  .damage-rect-box {
+    position: absolute;
+    border: 1.5px solid #22c55e;
+    background: rgba(34, 197, 94, 0.11);
+    border-radius: 3px;
+    pointer-events: none;
+    box-shadow: inset 0 0 8px rgba(34, 197, 94, 0.2);
+  }
+  .damage-rect-label {
+    position: absolute;
+    top: -15px;
+    left: 0;
+    font-family: var(--font-mono);
+    font-size: 9px;
+    color: #86efac;
+    background: rgba(11, 15, 23, 0.9);
+    padding: 0 4px;
+    border-radius: 2px;
+    white-space: nowrap;
+  }
+
+  /* Right Panel (L4) */
+  .right-panel {
+    background: var(--bg-panel);
+    border-left: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    z-index: 10;
+  }
+  .panel-tabs {
+    display: flex;
+    border-bottom: 1px solid var(--border);
+    padding: 6px 8px 0;
+    gap: 4px;
+    background: #0f141e;
+  }
+  .panel-tab {
+    flex: 1;
+    padding: 7px 8px;
+    border: 1px solid transparent;
+    border-bottom: none;
+    border-radius: 6px 6px 0 0;
+    background: transparent;
+    color: var(--text-muted);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .panel-tab.active {
+    background: var(--bg-panel);
+    color: var(--text-primary);
+    border-color: var(--border);
+  }
+  .panel-content {
+    flex: 1;
+    overflow-y: auto;
+    padding: 12px;
+  }
+  .tab-pane { display: none; }
+  .tab-pane.active { display: block; }
+
+  .thread-card, .task-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+    margin-bottom: 10px;
+  }
+  .thread-card.highlight {
+    border-color: rgba(56, 189, 248, 0.6);
+  }
+  .thread-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 6px;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+  }
+  .thread-anchor {
+    color: var(--accent-agy);
+    cursor: pointer;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  .thread-msg {
+    margin-bottom: 8px;
+    padding-bottom: 7px;
+    border-bottom: 1px solid rgba(36, 46, 66, 0.55);
+    font-size: 12.2px;
+    color: #cbd5e1;
+  }
+  .thread-msg:last-of-type { border-bottom: none; margin-bottom: 6px; padding-bottom: 0; }
+  .thread-author {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 700;
+    margin-bottom: 2px;
+  }
+  .reply-form {
+    display: flex;
+    gap: 6px;
+    margin-top: 8px;
+  }
+  .reply-input {
+    flex: 1;
+    background: var(--bg-canvas);
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    padding: 5px 8px;
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    font-size: 11.8px;
+    outline: none;
+  }
+  .reply-input:focus { border-color: var(--accent-agy); }
+
+  /* Tasks */
+  .task-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: 5px;
+  }
+  .task-id {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 700;
+    color: var(--accent-codex);
+  }
+  .task-status {
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    padding: 1px 6px;
+    border-radius: 99px;
+    border: 1px solid var(--border);
+    color: var(--text-secondary);
+  }
+  .task-status.running {
+    background: rgba(56, 189, 248, 0.16);
+    border-color: rgba(56, 189, 248, 0.5);
+    color: #7dd3fc;
+  }
+  .task-status.done {
+    background: rgba(34, 197, 94, 0.16);
+    border-color: rgba(34, 197, 94, 0.5);
+    color: #86efac;
+  }
+  .task-title {
+    font-weight: 600;
+    font-size: 12.5px;
+    margin-bottom: 5px;
+    color: var(--text-primary);
+  }
+  .task-desc {
+    font-size: 11.8px;
+    color: var(--text-secondary);
+    margin-bottom: 8px;
+  }
+  .task-meta {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 6px;
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: var(--text-muted);
+  }
+  .task-progress {
+    height: 4px;
+    border-radius: 2px;
+    background: var(--bg-canvas);
+    overflow: hidden;
+    margin: 7px 0;
+    display: none;
+  }
+  .task-progress.visible { display: block; }
+  .task-progress-bar {
+    height: 100%;
+    width: 0%;
+    background: linear-gradient(90deg, var(--accent-codex), var(--accent-agy));
+    transition: width 0.35s ease;
+  }
+
+  /* Bottom Neovim Statusline (L0 + L5 Command Line) */
+  .statusline {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    background: #0b0f17;
+    border-top: 1px solid var(--border);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    padding-right: 12px;
+    user-select: none;
+    z-index: 40;
+    position: relative;
+  }
+  .status-left, .status-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    height: 100%;
+  }
+  .vim-mode {
+    height: 100%;
+    display: inline-flex;
+    align-items: center;
+    padding: 0 12px;
+    font-weight: 800;
+    letter-spacing: 0.06em;
+    color: #0b0f17;
+    background: var(--emerald);
+  }
+  .vim-mode.insert { background: var(--accent-agy); }
+  .vim-mode.command { background: var(--amber); }
+  .ctx-crumb { color: var(--text-secondary); }
+  .ctx-crumb span { color: var(--text-muted); margin: 0 4px; }
+  .status-block { color: #cbd5e1; }
+  .status-hints { color: var(--text-muted); font-size: 10.5px; }
+  .status-hints kbd {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 3px;
+    padding: 0 4px;
+    color: var(--text-secondary);
+    font-family: var(--font-mono);
+    font-size: 10px;
+  }
+
+  /* L5 Command Prompt Overlay */
+  .cmd-bar {
+    position: absolute;
+    inset: 0;
+    background: #0f141e;
+    display: none;
+    align-items: center;
+    padding: 0 12px;
+    gap: 8px;
+    z-index: 45;
+  }
+  .cmd-bar.visible { display: flex; }
+  .cmd-prefix { color: var(--amber); font-weight: 700; }
+  .cmd-input {
+    flex: 1;
+    background: transparent;
+    border: none;
+    outline: none;
+    color: var(--text-primary);
+    font-family: var(--font-mono);
+    font-size: 12px;
+  }
+  .cmd-hint { color: var(--text-muted); font-size: 10.5px; }
+
+  /* L5 Help Modal */
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(7, 10, 16, 0.72);
+    backdrop-filter: blur(4px);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 100;
+  }
+  .modal-backdrop.visible { display: flex; }
+  .modal-box {
+    width: 560px;
+    max-width: 92vw;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-strong);
+    border-radius: 12px;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+    overflow: hidden;
+  }
+  .modal-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 12px 16px;
+    background: #0f141e;
+    border-bottom: 1px solid var(--border);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 700;
+  }
+  .modal-body {
+    padding: 14px 16px;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px 18px;
+    font-size: 12px;
+  }
+  .kb-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 4px 0;
+    border-bottom: 1px solid rgba(36, 46, 66, 0.5);
+  }
+  .kb-row kbd {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-strong);
+    padding: 1px 6px;
+    border-radius: 4px;
+    color: var(--accent-agy);
+  }
+
+  /* Toast */
+  .toast {
+    position: fixed;
+    bottom: 42px;
+    right: 348px;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-strong);
+    color: var(--text-primary);
+    padding: 8px 13px;
+    border-radius: 7px;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.5);
+    opacity: 0;
+    transform: translateY(8px);
+    transition: opacity 0.18s, transform 0.18s;
+    pointer-events: none;
+    z-index: 80;
+  }
+  .toast.visible { opacity: 1; transform: translateY(0); }
+
+  /* Scrollbars */
+  ::-webkit-scrollbar { width: 8px; height: 8px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: #232d42; border-radius: 4px; }
+  ::-webkit-scrollbar-thumb:hover { background: #33425f; }
+
+  @media (max-width: 1120px) {
+    .workspace { grid-template-columns: 220px 1fr 280px; }
+    .status-hints { display: none; }
+  }
+  @media (max-width: 860px) {
+    .workspace { grid-template-columns: 1fr; }
+    .sidebar, .right-panel { display: none; }
+  }
+</style>
+</head>
+<body>
+<div class="app-shell">
+  <!-- TOP TITLEBAR (L0) -->
+  <header class="titlebar">
+    <div class="titlebar-left">
+      <div class="win-dots">
+        <span class="win-dot close"></span>
+        <span class="win-dot min"></span>
+        <span class="win-dot max"></span>
+      </div>
+      <div class="repo-pill">
+        <span class="sync-dot" id="syncDot"></span>
+        <span>specify</span>
+        <span>·</span>
+        <span class="branch">⎇ plan/architecture</span>
+        <span>·</span>
+        <span id="syncText">auto-committed</span>
+      </div>
+    </div>
+
+    <div class="titlebar-center">
+      <div class="titlebar-title">
+        Specify — Odin Architecture &amp; Product Spec
+        <span>v0.2 · Living Spec Mockup</span>
+      </div>
+    </div>
+
+    <div class="titlebar-right">
+      <div class="damage-hud" id="damageHud">
+        <span>Static Cache: 0% redrawn</span>
+        <span>·</span>
+        <span id="damagePct">Animated Layer: 0.34% px</span>
+        <span>·</span>
+        <span id="frameMs">0.08ms</span>
+      </div>
+      <button class="tb-btn" id="btnDamage" title="Toggle partial-redraw damage rect visualizer (:debug-damage)">
+        [ ] :debug-damage
+      </button>
+      <button class="tb-btn active-sky" id="btnAgents" title="Toggle floating agent cursors (:quiet / :active)">
+        ● Agents: Active
+      </button>
+      <button class="tb-btn" id="btnHelp" title="Keybindings (?)">? Keys</button>
+    </div>
+  </header>
+
+  <!-- WORKSPACE -->
+  <div class="workspace">
+    <!-- LEFT SIDEBAR (LAYER L0) -->
+    <aside class="sidebar">
+      <section class="sidebar-section outline-sec">
+        <div class="sec-header">
+          <span>Spec Outline</span>
+          <span class="pill" id="outlineCount">10 blocks</span>
+        </div>
+        <div class="sec-body" id="outlineList"></div>
+      </section>
+
+      <section class="sidebar-section agents-sec">
+        <div class="sec-header">
+          <span>Active Agents (MCP)</span>
+          <span class="pill">3 live</span>
+        </div>
+        <div class="sec-body" id="agentRoster"></div>
+      </section>
+
+      <section class="sidebar-section git-sec">
+        <div class="sec-header">
+          <span>plan/architecture</span>
+          <span class="pill" id="commitCountPill">6 commits</span>
+        </div>
+        <div class="sec-body" id="commitLog"></div>
+      </section>
+    </aside>
+
+    <!-- CENTER DOCUMENT CANVAS (LAYERS L1, L2, L3) -->
+    <main class="canvas-scroll" id="canvasScroll">
+      <div class="canvas-inner" id="canvasInner">
+        <!-- LAYER L3: FLOATING ANIMATED AGENT CURSORS + BLINKING CARET + DAMAGE RECTS -->
+        <div class="l3-overlay" id="l3Overlay"></div>
+
+        <!-- DOCUMENT HEADER -->
+        <div class="doc-hero">
+          <div class="doc-hero-meta">
+            <span class="meta-chip"><strong>Language:</strong> Odin (dev-2026-10)</span>
+            <span class="meta-chip"><strong>UI Engine:</strong> Custom GPUI-Inspired Hybrid (Immediate + Retained)</span>
+            <span class="meta-chip"><strong>GPU:</strong> vendor:sdl3 (SDL_GPU · Vulkan/Wayland)</span>
+            <span class="meta-chip"><strong>Agents:</strong> Headless agy · claude · codex via Embedded MCP</span>
+          </div>
+          <h1>Specify — Living Spec Editor for Agentic Coding</h1>
+          <p>
+            Interactive mockup &amp; complete architecture specification. Navigate with <code>j</code>/<code>k</code>,
+            press <code>i</code> to edit any prose block and <code>Esc</code> to auto-commit &amp; trigger live staleness propagation,
+            accept/reject agent suggestions with <code>ga</code>/<code>gr</code>, or toggle <code>:debug-damage</code> to watch partial-redraw rects.
+          </p>
+        </div>
+
+        <!-- BLOCK 01J9A: VISION -->
+        <article class="spec-block focused" data-id="01J9A" data-file="01J9A_vision.md" data-kind="prose" data-hash="a8f41c2">
+          <div class="block-header">
+            <div class="block-id-group">
+              <span class="kind-tag kind-prose">PROSE</span>
+              <span class="block-ulid">01J9A</span>
+              <span class="block-filename">01J9A_vision.md</span>
+              <span class="block-hash">#a8f41c2</span>
+            </div>
+            <div class="block-actions">
+              <button class="mini-btn" onclick="enterInsertFor('01J9A')">i Edit</button>
+            </div>
+          </div>
+          <div class="block-body">
+            <h2>1. Core Concept: Living Spec as the Agent Interface</h2>
+            <p>
+              Instead of juggling throwaway chat windows, stale <code>SPEC.md</code> files, and disconnected diagram artifacts,
+              <strong>Specify turns the living spec document itself into the shared Neovim-like workspace</strong> between the human architect and autonomous planning/builder agents.
+            </p>
+            <ul>
+              <li><strong>No re-explaining context:</strong> Agents run as persistent headless sessions (<code>agy</code>, <code>claude</code>, <code>codex</code>) connected to Specify's embedded local MCP server. They always read live blocks from the current <code>plan/&lt;slug&gt;</code> state.</li>
+              <li><strong>No stale specs or diagrams:</strong> Every block is a separate file with a stable ULID and <code>blake3</code> content hash. Comments, inline visualizations, and builder tasks record <code>tracks_blocks: map[Block_Id]Blake3_Hash</code>. Editing prose immediately flags dependent diagrams and tasks <strong>STALE</strong>.</li>
+              <li><strong>Visualizations live inside the spec:</strong> Diagrams (SVG / Mermaid) are first-class inline blocks rendered natively on the GPU right between prose blocks, versioned in the same git worktree.</li>
+              <li><strong>Zero-friction managed git:</strong> Every Vim <code>&lt;Esc&gt;</code>, block reorder, or suggestion accept silently commits to an isolated <code>plan/&lt;slug&gt;</code> worktree without touching your code branch.</li>
+            </ul>
+          </div>
+        </article>
+
+        <!-- BLOCK 01J9B: CUSTOM ODIN GPUI-INSPIRED UI FRAMEWORK -->
+        <article class="spec-block" data-id="01J9B" data-file="01J9B_ui_hybrid.md" data-kind="prose" data-hash="7f3a91c">
+          <div class="block-header">
+            <div class="block-id-group">
+              <span class="kind-tag kind-prose">PROSE</span>
+              <span class="block-ulid">01J9B</span>
+              <span class="block-filename">01J9B_ui_hybrid.md</span>
+              <span class="block-hash">#7f3a91c</span>
+            </div>
+            <div class="block-actions">
+              <button class="mini-btn" onclick="enterInsertFor('01J9B')">i Edit</button>
+            </div>
+          </div>
+          <div class="block-body">
+            <h2>2. Custom Odin UI Framework (<code>src/ui</code>) — GPUI-Inspired Hybrid Engine</h2>
+            <p>
+              Heavily inspired by Zed's GPUI, <code>src/ui</code> combines <strong>Retained Reactive State</strong>, an <strong>Immediate-Mode Element Tree</strong> rebuilt only for dirty views, and a <strong>Retained GPU Scene with Layer Caching &amp; Damage-Rect Partial Redraw</strong>.
+            </p>
+
+            <h3>Tier 1 — Retained State &amp; Reactive Entity Graph</h3>
+            <ul>
+              <li><code>App</code> owns all typed state inside contiguous generational <code>Slot_Map(T)</code> pools, plus the observer graph, modal focus stack, keymap trie, and animation scheduler.</li>
+              <li><code>Entity(T)</code> / <code>View(T)</code> are lightweight generational handles <code>{index: u32, gen: u32}</code> — zero GC, cache-friendly, no dangling pointers.</li>
+              <li><strong>Surgical Reactivity:</strong> <code>observe(cx, target, subscriber, cb)</code> and <code>notify(cx, entity)</code> mark <em>only</em> subscribed views <code>dirty_render = true</code> and dirty their owning compositor layer. When idle and no animations tick, the event loop sleeps in <code>sdl3.WaitEventTimeout</code> (<strong>0% idle CPU/GPU</strong>).</li>
+            </ul>
+
+            <h3>Tier 2 — Immediate-Mode Element Tree + 3-Phase GPUI Lifecycle</h3>
+            <p>
+              Dirty views run <code>render(self: ^T, cx: ^Window_Context) -&gt; ^Element</code>, allocating elements from a per-view <code>virtual.Arena</code> that resets in O(1) (<code>free_all</code>) only when that view re-renders:
+            </p>
+<pre><code><span class="fn">block_card</span> :: <span class="kw">proc</span>(cx: ^<span class="ty">ui.Window_Context</span>, block: ^<span class="ty">Spec_Block</span>) -&gt; ^<span class="ty">ui.Element</span> {
+    <span class="kw">return</span> ui.<span class="fn">div</span>(cx,
+        ui.<span class="fn">flex_col</span>(),
+        ui.<span class="fn">gap</span>(<span class="nm">8</span>),
+        ui.<span class="fn">p</span>(<span class="nm">12</span>),
+        ui.<span class="fn">bg</span>(cx.theme.surface),
+        ui.<span class="fn">rounded</span>(<span class="nm">6</span>),
+        ui.<span class="fn">border</span>(<span class="nm">1</span>, cx.theme.border),
+        ui.<span class="fn">layer</span>(.Retained_Block, block.id), <span class="cm">// cached independently</span>
+        ui.<span class="fn">children</span>(<span class="fn">block_header</span>(cx, block), <span class="fn">block_body</span>(cx, block)),
+    )
+}</code></pre>
+            <ol>
+              <li><code>request_layout(el, cx) -&gt; Layout_Id</code>: Custom Odin Flexbox solver (~700 LOC, Taffy-inspired) + shaped text metrics via <code>vendor:kb_text_shape</code>.</li>
+              <li><code>prepaint(el, bounds, cx)</code>: Resolves pixel <code>Rect</code>s, scroll offsets, clip rects, hitboxes (<code>Hitbox_Id</code>), and assigns elements to their Compositor Layer.</li>
+              <li><code>paint(el, bounds, cx)</code>: Emits GPU primitives into that layer's Retained Display List (<code>Quad</code>, <code>Shadow</code>, <code>Monochrome_Sprite</code>, <code>Polychrome_Sprite</code>, <code>Path</code>).</li>
+            </ol>
+
+            <h3>Native GPU &amp; Text Stack</h3>
+            <ul>
+              <li><strong>Windowing &amp; GPU:</strong> <code>vendor:sdl3</code> + <code>SDL_GPU</code> (Vulkan on Linux Wayland, Metal on macOS, D3D12 on Windows) with 5 minimal SPIR-V instanced pipelines compiled via <code>glslc</code>/<code>slangc</code>: <code>quad</code> (SDF rounded rects + borders), <code>shadow</code> (analytic Gaussian), <code>mono_sprite</code> (shelf-packed glyph atlas), <code>poly_sprite</code> (SVG diagrams/icons), and <code>path</code>.</li>
+              <li><strong>Text &amp; Markdown:</strong> <code>vendor:kb_text_shape</code> for kerning/ligatures + <strong>FreeType2 FFI</strong> for crisp hinted glyphs (fallback <code>vendor:stb/truetype</code>) + <code>vendor:commonmark</code> for Markdown ASTs.</li>
+            </ul>
+            <div id="acceptedSlot_sugg1"></div>
+          </div>
+
+          <!-- LAYER L2: INTERACTIVE CLAUDE DIFF SUGGESTION -->
+          <div class="suggestion-card" id="suggCard_sugg1" data-sugg-id="sugg1" data-block-id="01J9B">
+            <div class="sugg-header">
+              <div class="sugg-author">
+                <span class="badge-dot" style="background: var(--accent-claude)"></span>
+                <strong style="color: var(--accent-claude)">claude</strong>
+                <span style="color: var(--text-muted)">suggested edit · base #7f3a91c</span>
+              </div>
+              <div class="sugg-btns" id="suggBtns_sugg1">
+                <button class="btn-accept" onclick="resolveSuggestion('sugg1', true)">✓ Accept (ga)</button>
+                <button class="btn-reject" onclick="resolveSuggestion('sugg1', false)">✕ Reject (gr)</button>
+              </div>
+            </div>
+            <div class="sugg-body">
+              <div style="color: var(--text-secondary); margin-bottom: 6px;">
+                <strong>Rationale:</strong> Clarify double-buffered per-view render arenas so <code>prepaint</code> can diff previous vs. current element bounds without copying.
+              </div>
+              <div class="diff-line diff-del">- Dirty views allocate elements from a single per-view virtual.Arena reset on re-render.</div>
+              <div class="diff-line diff-add">+ Dirty views alternate between two ping-pong virtual.Arena buffers so prepaint can compute exact Union(prev_bounds, curr_bounds) damage rects in O(1) before releasing the previous frame's arena.</div>
+            </div>
+          </div>
+        </article>
+
+        <!-- BLOCK 01J9C: INLINE SVG VISUALIZATION — PARTIAL REDRAW PIPELINE -->
+        <article class="spec-block" data-id="01J9C" data-file="01J9C_partial_redraw.viz" data-kind="viz" data-hash="d21e80b" data-tracks="01J9B">
+          <div class="block-header">
+            <div class="block-id-group">
+              <span class="kind-tag kind-viz">VIZ · SVG</span>
+              <span class="block-ulid">01J9C</span>
+              <span class="block-filename">01J9C_partial_redraw.viz</span>
+              <span class="block-hash">#d21e80b</span>
+              <span class="stale-pill">⚠ STALE · upstream 01J9B changed</span>
+            </div>
+            <div class="block-actions">
+              <button class="mini-btn refresh-btn" onclick="refreshStaleViz('01J9C')">↻ Refresh with agy</button>
+              <button class="mini-btn" onclick="toggleVizSource('01J9C')">⏎ Source</button>
+            </div>
+          </div>
+          <div class="block-body">
+            <h2>Tier 3 — Retained Layer Cache &amp; Damage-Rect Partial Redraw Pipeline</h2>
+            <div class="viz-stage">
+              <svg viewBox="0 0 800 285" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Partial Redraw GPU Pipeline Diagram">
+                <defs>
+                  <marker id="arrSky" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                    <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+                  </marker>
+                  <marker id="arrGrn" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                    <path d="M 0 1 L 10 5 L 0 9 z" fill="#22c55e"/>
+                  </marker>
+                  <marker id="arrAmb" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                    <path d="M 0 1 L 10 5 L 0 9 z" fill="#f59e0b"/>
+                  </marker>
+                </defs>
+
+                <!-- Box 1: Static Scene Cache -->
+                <rect x="14" y="20" width="230" height="112" rx="9" fill="#131b2b" stroke="#38bdf8" stroke-width="1.4"/>
+                <text x="28" y="42" fill="#7dd3fc" font-family="monospace" font-size="11.5" font-weight="700">1. STATIC SCENE CACHE</text>
+                <text x="28" y="60" fill="#94a3b8" font-family="monospace" font-size="10">Offscreen GPUTexture (Retained)</text>
+                <text x="28" y="80" fill="#cbd5e1" font-family="sans-serif" font-size="11">• L0 Chrome + L1 Blocks + L2 Diffs</text>
+                <text x="28" y="98" fill="#cbd5e1" font-family="sans-serif" font-size="11">• Repainted ONLY on notify()/scroll</text>
+                <text x="28" y="116" fill="#22c55e" font-family="monospace" font-size="10">0% CPU/GPU on animation frames</text>
+
+                <!-- Box 2: Animation Scheduler -->
+                <rect x="14" y="156" width="230" height="108" rx="9" fill="#131b2b" stroke="#22c55e" stroke-width="1.4"/>
+                <text x="28" y="178" fill="#86efac" font-family="monospace" font-size="11.5" font-weight="700">2. ANIMATION SCHEDULER</text>
+                <text x="28" y="196" fill="#94a3b8" font-family="monospace" font-size="10">Layer L3 · ui.animated(id)</text>
+                <text x="28" y="216" fill="#cbd5e1" font-family="sans-serif" font-size="11">• Spring (x,y) agent cursors &amp; caret</text>
+                <text x="28" y="234" fill="#cbd5e1" font-family="sans-serif" font-size="11">• Damage = Union(prev, curr) + 2px</text>
+                <text x="28" y="252" fill="#f59e0b" font-family="monospace" font-size="10">Skips render/layout/prepaint!</text>
+
+                <!-- Box 3: Persistent Composited Surface -->
+                <rect x="292" y="46" width="286" height="190" rx="10" fill="#162033" stroke="#a78bfa" stroke-width="1.6"/>
+                <text x="308" y="70" fill="#c4b5fd" font-family="monospace" font-size="12" font-weight="700">3. PERSISTENT COMPOSITED FBO</text>
+                <text x="308" y="88" fill="#94a3b8" font-family="monospace" font-size="10">GPULoadOp.LOAD (NO full clear!)</text>
+                <rect x="308" y="102" width="254" height="54" rx="6" fill="#0d1320" stroke="#22c55e" stroke-dasharray="4 3"/>
+                <text x="320" y="121" fill="#86efac" font-family="monospace" font-size="10.5">SetGPUScissor(damage_rect)</text>
+                <text x="320" y="138" fill="#cbd5e1" font-family="sans-serif" font-size="10.5">a) Blit Static Cache[damage_rect]</text>
+                <text x="320" y="151" fill="#cbd5e1" font-family="sans-serif" font-size="10.5">b) Draw ONLY intersecting L3 quads</text>
+                <text x="308" y="182" fill="#cbd5e1" font-family="sans-serif" font-size="11">Solves double/triple swapchain</text>
+                <text x="308" y="198" fill="#cbd5e1" font-family="sans-serif" font-size="11">buffer_age ghosting cleanly.</text>
+                <text x="308" y="220" fill="#7dd3fc" font-family="monospace" font-size="10.5">Touches &lt;1% screen pixels · &lt;0.1ms</text>
+
+                <!-- Box 4: Swapchain -->
+                <rect x="626" y="88" width="160" height="106" rx="9" fill="#131b2b" stroke="#fb923c" stroke-width="1.4"/>
+                <text x="642" y="114" fill="#fdba74" font-family="monospace" font-size="11.5" font-weight="700">4. SWAPCHAIN</text>
+                <text x="642" y="134" fill="#cbd5e1" font-family="sans-serif" font-size="11">BlitGPUTexture</text>
+                <text x="642" y="152" fill="#94a3b8" font-family="monospace" font-size="10">Wayland wl_surface</text>
+                <text x="642" y="170" fill="#86efac" font-family="monospace" font-size="10">120fps · 0% idle</text>
+
+                <!-- Arrows -->
+                <path d="M 244 76 L 290 112" stroke="#38bdf8" stroke-width="1.8" fill="none" marker-end="url(#arrSky)"/>
+                <path d="M 244 210 L 290 156" stroke="#22c55e" stroke-width="1.8" fill="none" marker-end="url(#arrGrn)"/>
+                <path d="M 578 141 L 624 141" stroke="#f59e0b" stroke-width="1.8" fill="none" marker-end="url(#arrAmb)"/>
+              </svg>
+            </div>
+
+            <table class="spec-table">
+              <thead>
+                <tr>
+                  <th>Animation Path</th>
+                  <th>Examples</th>
+                  <th>Pipeline Work Per Tick</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>Fast Path A — Property / Transform</strong></td>
+                  <td>Gliding agent cursor <code>(x,y)</code> spring, blinking Vim caret, pill pulse, popover slide</td>
+                  <td><strong>0 render, 0 layout, 0 prepaint.</strong> Mutates <code>Animated_Transform</code> in-place → scissored static restore + 1–3 instanced quads.</td>
+                </tr>
+                <tr>
+                  <td><strong>Fast Path B — Procedural Custom Paint</strong></td>
+                  <td>Animated build progress bar, animated SVG dataflow edge</td>
+                  <td>Re-runs <strong>only</strong> that element's <code>paint()</code> into its own dynamic primitive slice inside its tight <code>damage_rect</code>.</td>
+                </tr>
+              </tbody>
+            </table>
+
+            <div class="viz-source" id="vizSource_01J9C">
+<pre><code><span class="cm"># 01J9C_partial_redraw.viz (frontmatter + declarative diagram source)</span>
+tracks_blocks = { "01J9B" = "7f3a91c" }
+renderer      = "svg-native"
+
+[pipeline]
+static_cache       -> composited_fbo : "BlitGPUTexture(damage_rect)"
+animation_sched    -> composited_fbo : "GPULoadOp.LOAD + SetGPUScissor(Union(prev, curr))"
+composited_fbo     -> swapchain      : "Present (Wayland Vulkan)"</code></pre>
+            </div>
+            <div class="tracks-bar">
+              <span>tracks_blocks:</span>
+              <span class="track-chip" id="trackChip_01J9C_01J9B">01J9B @ #7f3a91c</span>
+            </div>
+          </div>
+        </article>
+
+        <!-- BLOCK 01J9D: MODAL LAYERED ARCHITECTURE -->
+        <article class="spec-block" data-id="01J9D" data-file="01J9D_modal_layers.md" data-kind="prose" data-hash="4e9b210">
+          <div class="block-header">
+            <div class="block-id-group">
+              <span class="kind-tag kind-prose">PROSE</span>
+              <span class="block-ulid">01J9D</span>
+              <span class="block-filename">01J9D_modal_layers.md</span>
+              <span class="block-hash">#4e9b210</span>
+            </div>
+            <div class="block-actions">
+              <button class="mini-btn" onclick="enterInsertFor('01J9D')">i Edit</button>
+            </div>
+          </div>
+          <div class="block-body">
+            <h2>3. Modal Layered Architecture (<code>src/layers</code> &amp; <code>src/vim</code>)</h2>
+            <p>
+              Both <strong>Neovim modal input dispatch</strong> and <strong>GPU compositor caching</strong> share one explicit <strong>6-Layer Stack (L0–L5)</strong>.
+              Each active layer pushes a <code>Key_Context</code> onto the dispatch stack; multi-keystroke sequences (<code>gg</code>, <code>diw</code>, <code>]s</code>, <code>ga</code>, <code>&lt;Space&gt;v</code>) resolve top-down through a <code>Key_Stroke_Trie</code> into strongly-typed Odin <code>Action</code> unions.
+            </p>
+            <table class="spec-table">
+              <thead>
+                <tr>
+                  <th>Layer</th>
+                  <th>Visual Role</th>
+                  <th>Modal <code>Key_Context</code></th>
+                  <th>Redraw Policy</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr><td><strong>L0 — Workspace Chrome</strong></td><td>Outline rail, agent roster, bottom Vim statusline</td><td><code>Workspace</code></td><td>Cached Static Surface (dirty on outline/mode/git)</td></tr>
+                <tr><td><strong>L1 — Document Canvas</strong></td><td>Scrollable Spec Blocks (Markdown, Viz, CodeRef)</td><td><code>Document</code> + <code>BlockKind</code> + <code>VimMode</code></td><td>Cached Static Surface (per-block dirty rect)</td></tr>
+                <tr><td><strong>L2 — Inline Annotations</strong></td><td>Suggestion diffs, comment pins, staleness badges</td><td><code>Annotation</code> (<code>ga</code>, <code>gr</code>, <code>gc</code>, <code>]s</code>/<code>[s</code>)</td><td>Cached Static Surface (dirty on thread events)</td></tr>
+                <tr><td><strong>L3 — Presence &amp; Carets</strong></td><td>Blinking Vim caret, floating agent cursors + pills</td><td>Non-blocking (click-to-jump hitbox)</td><td><strong>Animated Layer (Fast Path A — damage-rect only)</strong></td></tr>
+                <tr><td><strong>L4 — Contextual Popovers</strong></td><td>Anchored comment drawer, inline diff card</td><td><code>Popover</code> (<code>Esc</code> dismisses; Vim nav inside)</td><td>Cached Layer + Animated slide/fade</td></tr>
+                <tr><td><strong>L5 — Modal Overlays</strong></td><td><code>:command</code> line, fuzzy finder, spawner, history</td><td><code>Modal</code> (captures lower input; <code>Esc</code> pops)</td><td>Topmost Layer + backdrop dim</td></tr>
+              </tbody>
+            </table>
+<pre><code><span class="ty">Action</span> :: <span class="kw">union</span> {
+    <span class="ty">Vim_Motion</span>,              <span class="cm">// h/j/k/l, w/b/e, gg/G, ]b/[b, ]s/[s</span>
+    <span class="ty">Vim_Operator</span>,            <span class="cm">// d/c/y/p + text objects (iw, i", ip)</span>
+    <span class="ty">Vim_Mode_Change</span>,         <span class="cm">// Normal, Insert, Visual, OpPending, Command</span>
+    <span class="ty">Spec_Accept_Suggestion</span>,  <span class="cm">// ga</span>
+    <span class="ty">Spec_Reject_Suggestion</span>,  <span class="cm">// gr</span>
+    <span class="ty">Spec_Open_Comment</span>,       <span class="cm">// gc</span>
+    <span class="ty">Agent_Summon</span>,            <span class="cm">// &lt;Space&gt;p</span>
+    <span class="ty">Agent_Request_Viz</span>,       <span class="cm">// &lt;Space&gt;v</span>
+    <span class="ty">Task_Dispatch_Builder</span>,   <span class="cm">// &lt;Space&gt;b</span>
+    <span class="ty">Layer_Push</span>, <span class="ty">Layer_Pop</span>,
+}</code></pre>
+          </div>
+        </article>
+
+        <!-- BLOCK 01J9E: INLINE SVG VISUALIZATION — LAYER STACK -->
+        <article class="spec-block" data-id="01J9E" data-file="01J9E_layer_stack.viz" data-kind="viz" data-hash="91c0b4e" data-tracks="01J9D">
+          <div class="block-header">
+            <div class="block-id-group">
+              <span class="kind-tag kind-viz">VIZ · SVG</span>
+              <span class="block-ulid">01J9E</span>
+              <span class="block-filename">01J9E_layer_stack.viz</span>
+              <span class="block-hash">#91c0b4e</span>
+              <span class="stale-pill">⚠ STALE · upstream 01J9D changed</span>
+            </div>
+            <div class="block-actions">
+              <button class="mini-btn refresh-btn" onclick="refreshStaleViz('01J9E')">↻ Refresh with agy</button>
+              <button class="mini-btn" onclick="toggleVizSource('01J9E')">⏎ Source</button>
+            </div>
+          </div>
+          <div class="block-body">
+            <h2>Unified L0–L5 Input Dispatch &amp; Compositing Stack</h2>
+            <div class="viz-stage">
+              <svg viewBox="0 0 800 260" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Modal Layer Stack Diagram">
+                <defs>
+                  <marker id="arrDown" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                    <path d="M 0 1 L 10 5 L 0 9 z" fill="#f59e0b"/>
+                  </marker>
+                  <marker id="arrUp" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+                    <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+                  </marker>
+                </defs>
+
+                <!-- Left Rail: Input Top-Down -->
+                <line x1="68" y1="26" x2="68" y2="232" stroke="#f59e0b" stroke-width="2" marker-end="url(#arrDown)"/>
+                <text x="16" y="132" fill="#fcd34d" font-family="monospace" font-size="10.5" transform="rotate(-90 22 132)">INPUT DISPATCH (L5 → L0)</text>
+
+                <!-- Right Rail: Composite Bottom-Up -->
+                <line x1="732" y1="236" x2="732" y2="30" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrUp)"/>
+                <text x="774" y="132" fill="#7dd3fc" font-family="monospace" font-size="10.5" transform="rotate(90 768 132)">GPU COMPOSITE (L0 → L5)</text>
+
+                <!-- 6 Stacked Layer Bars -->
+                <g font-family="monospace" font-size="11">
+                  <rect x="115" y="18" width="570" height="30" rx="6" fill="#231932" stroke="#a78bfa" stroke-width="1.3"/>
+                  <text x="132" y="37" fill="#ddd6fe" font-weight="700">L5 · MODAL OVERLAYS</text>
+                  <text x="345" y="37" fill="#94a3b8">:command · fuzzy finder · help · captures input</text>
+
+                  <rect x="115" y="56" width="570" height="30" rx="6" fill="#182236" stroke="#60a5fa" stroke-width="1.2"/>
+                  <text x="132" y="75" fill="#bfdbfe" font-weight="700">L4 · CONTEXT POPOVERS</text>
+                  <text x="345" y="75" fill="#94a3b8">comment threads · diff cards · Esc dismisses</text>
+
+                  <rect x="115" y="94" width="570" height="34" rx="6" fill="#102920" stroke="#22c55e" stroke-width="1.8" stroke-dasharray="6 3"/>
+                  <text x="132" y="115" fill="#86efac" font-weight="700">L3 · PRESENCE &amp; CARETS</text>
+                  <text x="345" y="115" fill="#86efac">ANIMATED FAST PATH A · damage-rect scissor ONLY</text>
+
+                  <rect x="115" y="136" width="570" height="30" rx="6" fill="#171e2b" stroke="#32415c"/>
+                  <text x="132" y="155" fill="#cbd5e1" font-weight="700">L2 · INLINE ANNOTATIONS</text>
+                  <text x="345" y="155" fill="#94a3b8">diff highlights · stale pins · cached static</text>
+
+                  <rect x="115" y="174" width="570" height="30" rx="6" fill="#171e2b" stroke="#32415c"/>
+                  <text x="132" y="193" fill="#cbd5e1" font-weight="700">L1 · DOCUMENT CANVAS</text>
+                  <text x="345" y="193" fill="#94a3b8">prose + SVG blocks · per-block dirty cache</text>
+
+                  <rect x="115" y="212" width="570" height="30" rx="6" fill="#131822" stroke="#242e42"/>
+                  <text x="132" y="231" fill="#94a3b8" font-weight="700">L0 · WORKSPACE CHROME</text>
+                  <text x="345" y="231" fill="#64748b">outline · agent roster · Vim statusline · static</text>
+                </g>
+              </svg>
+            </div>
+            <div class="viz-source" id="vizSource_01J9E">
+<pre><code><span class="cm"># 01J9E_layer_stack.viz</span>
+tracks_blocks = { "01J9D" = "4e9b210" }
+stack = ["L0:Workspace", "L1:Canvas", "L2:Annotations", "L3:Presence(Animated)", "L4:Popovers", "L5:Modals"]
+input_flow = "L5 -> L0 (Key_Context stack + Key_Stroke_Trie)"
+gpu_flow   = "L0 -> L5 (L3 isolated to damage-rect partial pass)"</code></pre>
+            </div>
+            <div class="tracks-bar">
+              <span>tracks_blocks:</span>
+              <span class="track-chip" id="trackChip_01J9E_01J9D">01J9D @ #4e9b210</span>
+            </div>
+          </div>
+        </article>
+
+        <!-- BLOCK 01J9F: GIT WORKTREE & BLOCK STORAGE -->
+        <article class="spec-block" data-id="01J9F" data-file="01J9F_git_storage.md" data-kind="prose" data-hash="c30a7d1">
+          <div class="block-header">
+            <div class="block-id-group">
+              <span class="kind-tag kind-prose">PROSE</span>
+              <span class="block-ulid">01J9F</span>
+              <span class="block-filename">01J9F_git_storage.md</span>
+              <span class="block-hash">#c30a7d1</span>
+            </div>
+            <div class="block-actions">
+              <button class="mini-btn" onclick="enterInsertFor('01J9F')">i Edit</button>
+            </div>
+          </div>
+          <div class="block-body">
+            <h2>4. Zero-Friction Git Engine &amp; Block Storage (<code>src/spec</code>, <code>src/git</code>)</h2>
+            <p>
+              Specify isolates all planning state inside a dedicated git worktree (<code>.git/specify/worktrees/&lt;slug&gt;</code>) checked out to <code>plan/&lt;slug&gt;</code>. Your working code branch stays completely untouched while you and agents iterate on the spec.
+            </p>
+<pre><code>spec/
+  manifest.toml              <span class="cm"># Spec title, target code branch, ordered block ULIDs</span>
+  blocks/
+    01J9A_vision.md          <span class="cm"># Markdown block (frontmatter: id, kind, blake3)</span>
+    01J9C_partial_redraw.viz <span class="cm"># Inline diagram (tracks_blocks = { "01J9B" = "7f3a91c" })</span>
+    01J9K_renderer.ref.toml  <span class="cm"># Live code-reference block pinned to file/symbol</span>
+  threads/
+    01J9T_buffer_age.toml    <span class="cm"># Anchored comments + pending agent suggestions</span>
+  tasks/
+    TASK-01_sdl_gpu.toml     <span class="cm"># Builder tasks linked to source block hashes</span></code></pre>
+            <ul>
+              <li><strong>Implicit Commit Boundaries:</strong> Leaving Vim Insert mode (<code>&lt;Esc&gt;</code>), reordering blocks, accepting/rejecting a suggestion (<code>ga</code>/<code>gr</code>), or a 3s idle debounce automatically commits with semantic messages (<code>edit(01J9B): ...</code>, <code>accept(claude): ...</code>).</li>
+              <li><strong>Staleness Graph:</strong> Every edit recomputes the block's <code>blake3</code> hash and walks reverse edges in <code>tracks_blocks</code> to mark affected visualizations, comments, and builder tasks <code>STALE</code> in real time.</li>
+            </ul>
+          </div>
+        </article>
+
+        <!-- BLOCK 01J9G: EMBEDDED MCP SERVER & HEADLESS AGENTS -->
+        <article class="spec-block" data-id="01J9G" data-file="01J9G_mcp_agents.md" data-kind="prose" data-hash="5b8e14a">
+          <div class="block-header">
+            <div class="block-id-group">
+              <span class="kind-tag kind-prose">PROSE</span>
+              <span class="block-ulid">01J9G</span>
+              <span class="block-filename">01J9G_mcp_agents.md</span>
+              <span class="block-hash">#5b8e14a</span>
+            </div>
+            <div class="block-actions">
+              <button class="mini-btn" onclick="enterInsertFor('01J9G')">i Edit</button>
+            </div>
+          </div>
+          <div class="block-body">
+            <h2>5. Embedded MCP Server &amp; Headless Agent Orchestration (<code>src/mcp</code>, <code>src/agents</code>)</h2>
+            <p>
+              All three target CLIs natively support <strong>MCP</strong>. Specify runs an embedded local MCP server (Unix socket / localhost HTTP + tiny stdio bridge) and injects it into every spawned headless session automatically:
+            </p>
+            <ul>
+              <li><strong><code>agy</code>:</strong> <code>agy -p --input-format stream-json --output-format stream-json --settings &lt;mcp.json&gt;</code> (or <code>agy acp</code>) with persistent <code>--conversation</code> turns.</li>
+              <li><strong><code>claude</code>:</strong> <code>claude -p --input-format stream-json --output-format stream-json --mcp-config &lt;mcp.json&gt;</code> with <code>--resume &lt;id&gt;</code>.</li>
+              <li><strong><code>codex</code>:</strong> <code>codex exec --json -c mcp_servers.specify=...</code> (or <code>codex app-server</code>) with <code>codex exec resume</code>.</li>
+            </ul>
+
+            <table class="spec-table">
+              <thead>
+                <tr>
+                  <th>Role</th>
+                  <th>MCP Tool</th>
+                  <th>Live Effect in Specify</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr><td>Planner</td><td><code>spec_get_outline()</code> / <code>spec_read_block(id)</code></td><td>Returns block content + hash and <strong>glides that agent's L3 cursor</strong> onto the block.</td></tr>
+                <tr><td>Planner</td><td><code>spec_set_cursor(id, line?, status)</code></td><td>Updates floating cursor position &amp; live status pill via Fast Path A.</td></tr>
+                <tr><td>Planner</td><td><code>spec_add_comment(id, range?, body)</code></td><td>Posts an anchored L4 thread or replies to human feedback.</td></tr>
+                <tr><td>Planner</td><td><code>spec_suggest_edit(id, base_hash, md, why)</code></td><td>Opens an inline L2 diff card (rejects/flags if <code>base_hash</code> is stale).</td></tr>
+                <tr><td>Planner</td><td><code>spec_suggest_visualization(after, fmt, src, tracks)</code></td><td>Proposes an inline SVG/Mermaid diagram linked to tracked prose hashes.</td></tr>
+                <tr><td>Planner</td><td><code>spec_propose_tasks(tasks[])</code></td><td>Crystallizes agreed blocks into structured executable builder tasks.</td></tr>
+                <tr><td>Builder</td><td><code>spec_read_task(id)</code> / <code>spec_update_task(...)</code></td><td>Streams build progress &amp; commit SHAs from isolated <code>build/&lt;task&gt;</code> worktrees.</td></tr>
+                <tr><td>Builder</td><td><code>spec_flag_drift(block_id, proposed_md, why)</code></td><td>Feeds real implementation discoveries back into the spec as a human-reviewable suggestion.</td></tr>
+              </tbody>
+            </table>
+
+            <div class="callout">
+              <strong>Reactive Event Bus (Token-Conscious):</strong> Diff events batch after <code>&lt;Esc&gt;</code> commits and dispatch according to each agent's mode — <strong>Active Watch</strong> (reacts after 10–15s idle) or <strong>On-Demand</strong> (wakes only on <code>&lt;Space&gt;p</code>, <code>&lt;Space&gt;v</code>, or <code>@mention</code>).
+            </div>
+            <div id="acceptedSlot_sugg2"></div>
+          </div>
+
+          <!-- LAYER L2: INTERACTIVE AGY VISUALIZATION SUGGESTION -->
+          <div class="suggestion-card sky-sugg" id="suggCard_sugg2" data-sugg-id="sugg2" data-block-id="01J9G">
+            <div class="sugg-header">
+              <div class="sugg-author">
+                <span class="badge-dot" style="background: var(--accent-agy)"></span>
+                <strong style="color: var(--accent-agy)">agy</strong>
+                <span style="color: var(--text-muted)">suggested inline visualization · tracks [01J9G]</span>
+              </div>
+              <div class="sugg-btns" id="suggBtns_sugg2">
+                <button class="btn-accept" onclick="resolveSuggestion('sugg2', true)">✓ Insert Diagram (ga)</button>
+                <button class="btn-reject" onclick="resolveSuggestion('sugg2', false)">✕ Reject (gr)</button>
+              </div>
+            </div>
+            <div class="sugg-body">
+              <div style="color: var(--text-secondary); margin-bottom: 8px;">
+                <strong>Proposal:</strong> Add a compact <em>Token-Conscious Event Bus</em> mini-diagram showing how debounced <code>&lt;Esc&gt;</code> diffs avoid waking agents on every keystroke.
+              </div>
+              <div class="viz-stage" style="padding: 8px;">
+                <svg viewBox="0 0 680 76" xmlns="http://www.w3.org/2000/svg">
+                  <rect x="8" y="16" width="136" height="44" rx="6" fill="#131b2b" stroke="#22c55e"/>
+                  <text x="20" y="35" fill="#86efac" font-family="monospace" font-size="10" font-weight="700">Vim &lt;Esc&gt; Commit</text>
+                  <text x="20" y="50" fill="#94a3b8" font-family="monospace" font-size="9">blake3 diff batch</text>
+
+                  <rect x="184" y="16" width="150" height="44" rx="6" fill="#131b2b" stroke="#38bdf8"/>
+                  <text x="196" y="35" fill="#7dd3fc" font-family="monospace" font-size="10" font-weight="700">Event Bus Debounce</text>
+                  <text x="196" y="50" fill="#94a3b8" font-family="monospace" font-size="9">10s idle | @mention</text>
+
+                  <rect x="374" y="16" width="136" height="44" rx="6" fill="#131b2b" stroke="#a78bfa"/>
+                  <text x="386" y="35" fill="#c4b5fd" font-family="monospace" font-size="10" font-weight="700">MCP Tool Turn</text>
+                  <text x="386" y="50" fill="#94a3b8" font-family="monospace" font-size="9">stream-json / ACP</text>
+
+                  <rect x="550" y="16" width="122" height="44" rx="6" fill="#131b2b" stroke="#fb923c"/>
+                  <text x="562" y="35" fill="#fdba74" font-family="monospace" font-size="10" font-weight="700">L2/L3 UI Update</text>
+                  <text x="562" y="50" fill="#94a3b8" font-family="monospace" font-size="9">cursor + diff card</text>
+
+                  <line x1="144" y1="38" x2="182" y2="38" stroke="#64748b" stroke-width="1.5"/>
+                  <line x1="334" y1="38" x2="372" y2="38" stroke="#64748b" stroke-width="1.5"/>
+                  <line x1="510" y1="38" x2="548" y2="38" stroke="#64748b" stroke-width="1.5"/>
+                </svg>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <!-- BLOCK 01J9H: INLINE SVG VISUALIZATION — END-TO-END AGENT FLOW -->
+        <article class="spec-block" data-id="01J9H" data-file="01J9H_agent_flow.viz" data-kind="viz" data-hash="6f12d8c" data-tracks="01J9G">
+          <div class="block-header">
+            <div class="block-id-group">
+              <span class="kind-tag kind-viz">VIZ · SVG</span>
+              <span class="block-ulid">01J9H</span>
+              <span class="block-filename">01J9H_agent_flow.viz</span>
+              <span class="block-hash">#6f12d8c</span>
+              <span class="stale-pill">⚠ STALE · upstream 01J9G changed</span>
+            </div>
+            <div class="block-actions">
+              <button class="mini-btn refresh-btn" onclick="refreshStaleViz('01J9H')">↻ Refresh with agy</button>
+              <button class="mini-btn" onclick="toggleVizSource('01J9H')">⏎ Source</button>
+            </div>
+          </div>
+          <div class="block-body">
+            <h2>End-to-End Human ↔ Specify ↔ Embedded MCP ↔ Headless Agents</h2>
+            <div class="viz-stage">
+              <svg viewBox="0 0 800 228" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="End-to-End Agent Orchestration Diagram">
+                <defs>
+                  <marker id="a1" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                    <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+                  </marker>
+                  <marker id="a2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                    <path d="M 0 1 L 10 5 L 0 9 z" fill="#a78bfa"/>
+                  </marker>
+                  <marker id="a3" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                    <path d="M 0 1 L 10 5 L 0 9 z" fill="#fb923c"/>
+                  </marker>
+                </defs>
+
+                <!-- Human + Specify UI -->
+                <rect x="14" y="24" width="176" height="176" rx="9" fill="#131b2b" stroke="#22c55e" stroke-width="1.5"/>
+                <text x="28" y="48" fill="#86efac" font-family="monospace" font-size="11.5" font-weight="700">SPECIFY UI (ODIN)</text>
+                <text x="28" y="68" fill="#cbd5e1" font-family="sans-serif" font-size="11">• Human Vim Editor</text>
+                <text x="28" y="86" fill="#cbd5e1" font-family="sans-serif" font-size="11">• L0–L5 Modal Stack</text>
+                <text x="28" y="104" fill="#cbd5e1" font-family="sans-serif" font-size="11">• L3 Floating Cursors</text>
+                <text x="28" y="122" fill="#cbd5e1" font-family="sans-serif" font-size="11">• L2 Accept/Reject</text>
+                <rect x="26" y="140" width="152" height="46" rx="6" fill="#0d1320" stroke="#242e42"/>
+                <text x="36" y="159" fill="#7dd3fc" font-family="monospace" font-size="10">plan/&lt;slug&gt; worktree</text>
+                <text x="36" y="175" fill="#94a3b8" font-family="monospace" font-size="9.5">auto-commit + blake3</text>
+
+                <!-- Embedded MCP Server -->
+                <rect x="240" y="44" width="172" height="136" rx="9" fill="#162033" stroke="#38bdf8" stroke-width="1.5"/>
+                <text x="254" y="68" fill="#7dd3fc" font-family="monospace" font-size="11.5" font-weight="700">EMBEDDED MCP</text>
+                <text x="254" y="86" fill="#94a3b8" font-family="monospace" font-size="9.5">Unix Socket / Local HTTP</text>
+                <text x="254" y="108" fill="#cbd5e1" font-family="monospace" font-size="10">spec_read_block()</text>
+                <text x="254" y="125" fill="#cbd5e1" font-family="monospace" font-size="10">spec_set_cursor()</text>
+                <text x="254" y="142" fill="#cbd5e1" font-family="monospace" font-size="10">spec_suggest_*()</text>
+                <text x="254" y="159" fill="#cbd5e1" font-family="monospace" font-size="10">spec_propose_tasks()</text>
+
+                <!-- Headless Planning Agents -->
+                <rect x="462" y="18" width="150" height="92" rx="9" fill="#131b2b" stroke="#a78bfa" stroke-width="1.4"/>
+                <text x="476" y="40" fill="#c4b5fd" font-family="monospace" font-size="11" font-weight="700">PLANNING AGENTS</text>
+                <text x="476" y="59" fill="#7dd3fc" font-family="monospace" font-size="10">• agy (stream-json)</text>
+                <text x="476" y="76" fill="#c4b5fd" font-family="monospace" font-size="10">• claude (--resume)</text>
+                <text x="476" y="93" fill="#fdba74" font-family="monospace" font-size="10">• codex (app-server)</text>
+
+                <!-- Headless Builder Agents -->
+                <rect x="462" y="124" width="150" height="86" rx="9" fill="#131b2b" stroke="#fb923c" stroke-width="1.4"/>
+                <text x="476" y="146" fill="#fdba74" font-family="monospace" font-size="11" font-weight="700">BUILDER AGENTS</text>
+                <text x="476" y="165" fill="#cbd5e1" font-family="sans-serif" font-size="10.5">Execute tasks &amp; flag</text>
+                <text x="476" y="181" fill="#cbd5e1" font-family="sans-serif" font-size="10.5">spec drift via MCP</text>
+                <text x="476" y="198" fill="#86efac" font-family="monospace" font-size="9.5">spec_flag_drift()</text>
+
+                <!-- Code Worktrees -->
+                <rect x="652" y="124" width="136" height="86" rx="9" fill="#0d1320" stroke="#fb923c" stroke-dasharray="4 3"/>
+                <text x="664" y="148" fill="#fdba74" font-family="monospace" font-size="10.5" font-weight="700">CODE WORKTREES</text>
+                <text x="664" y="168" fill="#cbd5e1" font-family="monospace" font-size="9.5">build/task-01</text>
+                <text x="664" y="184" fill="#cbd5e1" font-family="monospace" font-size="9.5">build/task-02</text>
+                <text x="664" y="199" fill="#94a3b8" font-family="sans-serif" font-size="9.5">Isolated per builder</text>
+
+                <!-- Connectors -->
+                <path d="M 190 112 L 238 112" stroke="#38bdf8" stroke-width="1.8" marker-start="url(#a1)" marker-end="url(#a1)"/>
+                <path d="M 412 86 L 460 64" stroke="#a78bfa" stroke-width="1.8" marker-start="url(#a2)" marker-end="url(#a2)"/>
+                <path d="M 412 142 L 460 162" stroke="#fb923c" stroke-width="1.8" marker-start="url(#a3)" marker-end="url(#a3)"/>
+                <path d="M 612 167 L 650 167" stroke="#fb923c" stroke-width="1.8" marker-end="url(#a3)"/>
+              </svg>
+            </div>
+            <div class="viz-source" id="vizSource_01J9H">
+<pre><code><span class="cm"># 01J9H_agent_flow.viz</span>
+tracks_blocks = { "01J9G" = "5b8e14a" }
+nodes = ["Specify_UI", "Embedded_MCP", "Planning_Agents", "Builder_Agents", "Code_Worktrees"]
+edges = ["Specify_UI <-> Embedded_MCP", "Embedded_MCP <-> Planning_Agents", "Embedded_MCP <-> Builder_Agents -> Code_Worktrees"]</code></pre>
+            </div>
+            <div class="tracks-bar">
+              <span>tracks_blocks:</span>
+              <span class="track-chip" id="trackChip_01J9H_01J9G">01J9G @ #5b8e14a</span>
+            </div>
+          </div>
+        </article>
+
+        <!-- BLOCK 01J9I: ODIN PROJECT LAYOUT -->
+        <article class="spec-block" data-id="01J9I" data-file="01J9I_odin_layout.md" data-kind="prose" data-hash="3e77c20">
+          <div class="block-header">
+            <div class="block-id-group">
+              <span class="kind-tag kind-prose">PROSE</span>
+              <span class="block-ulid">01J9I</span>
+              <span class="block-filename">01J9I_odin_layout.md</span>
+              <span class="block-hash">#3e77c20</span>
+            </div>
+            <div class="block-actions">
+              <button class="mini-btn" onclick="enterInsertFor('01J9I')">i Edit</button>
+            </div>
+          </div>
+          <div class="block-body">
+            <h2>6. Odin Project &amp; Package Layout</h2>
+<pre><code>specify/
+  ols.json                  <span class="cm"># Odin Language Server configuration</span>
+  build.sh                  <span class="cm"># Compiles SPIR-V shaders (glslc) + odin build</span>
+  shaders/
+    quad.vert / quad.frag     <span class="cm"># SDF rounded rects + borders + clip</span>
+    shadow.vert / shadow.frag <span class="cm"># Analytic Gaussian box shadows</span>
+    sprite.vert / sprite.frag <span class="cm"># Glyph atlas (mono) + SVG/icons (poly)</span>
+    blit.vert / blit.frag     <span class="cm"># Scissored static-cache restore</span>
+  src/
+    main.odin               <span class="cm"># SDL3 event-driven entry loop</span>
+    ui/                     <span class="cm"># Custom GPUI-inspired hybrid UI framework</span>
+      app.odin              <span class="cm"># App, Slot_Map, Entity(T), View(T), observe/notify</span>
+      element.odin          <span class="cm"># Element interface, div() builder, 3-phase lifecycle</span>
+      layout.odin           <span class="cm"># Flexbox solver</span>
+      text.odin             <span class="cm"># kb_text_shape + FreeType2 + GPU glyph atlas</span>
+      compositor.odin       <span class="cm"># Static cache, Animated Layer, damage-rect scheduler</span>
+      renderer_sdl_gpu.odin <span class="cm"># SDL3 GPU backend (pipelines, scissor partial redraw)</span>
+      animation.odin        <span class="cm"># Springs, easing, Fast Path A/B tracking</span>
+      keymap.odin           <span class="cm"># Key_Context stack, Key_Stroke_Trie, Action dispatch</span>
+    layers/                 <span class="cm"># L0–L5 modal layer definitions &amp; stack manager</span>
+    vim/                    <span class="cm"># Gap-buffer/rope + modal state machine + cross-block motions</span>
+    spec/                   <span class="cm"># Block store, manifest, blake3 staleness graph, threads, tasks</span>
+    git/                    <span class="cm"># Worktree manager, auto-commit engine, history/diff</span>
+    viz/                    <span class="cm"># Mermaid/SVG rendering pipeline</span>
+    mcp/                    <span class="cm"># Embedded MCP server + JSON-RPC router</span>
+    agents/                 <span class="cm"># Process supervisor + agy / claude / codex adapters</span>
+    app/                    <span class="cm"># Top-level Specify views (Canvas, Outline, Popovers, Modals)</span></code></pre>
+          </div>
+        </article>
+
+        <!-- BLOCK 01J9J: PHASED ROADMAP -->
+        <article class="spec-block" data-id="01J9J" data-file="01J9J_roadmap.md" data-kind="prose" data-hash="b049f11">
+          <div class="block-header">
+            <div class="block-id-group">
+              <span class="kind-tag kind-prose">PROSE</span>
+              <span class="block-ulid">01J9J</span>
+              <span class="block-filename">01J9J_roadmap.md</span>
+              <span class="block-hash">#b049f11</span>
+            </div>
+            <div class="block-actions">
+              <button class="mini-btn" onclick="enterInsertFor('01J9J')">i Edit</button>
+            </div>
+          </div>
+          <div class="block-body">
+            <h2>7. Phased MVP Implementation Roadmap</h2>
+            <ol>
+              <li>
+                <strong>Phase 1 — UI Engine Core, Partial-Redraw Proof, Vim Block Editor &amp; Auto-Git:</strong>
+                Build <code>src/ui/</code> (Entity/View reactivity, Flexbox <code>div()</code>, <code>SDL_GPU</code> renderer, FreeType2 + <code>kb_text_shape</code> glyph atlas, persistent composited surface + damage-rect fast path + <code>:debug-damage</code> overlay), <code>src/layers/</code> + <code>src/vim/</code> (L0–L5 modal stack), and <code>src/spec/</code> + <code>src/git/</code> (auto-committed <code>plan/&lt;slug&gt;</code> worktree).
+              </li>
+              <li>
+                <strong>Phase 2 — Embedded MCP + Headless <code>agy</code> / <code>claude</code> / <code>codex</code> Presence &amp; Suggestions:</strong>
+                Live floating L3 cursors driven by real MCP tool calls, L4 anchored comment threads, and L2 inline diff suggestions with <code>ga</code>/<code>gr</code>.
+              </li>
+              <li>
+                <strong>Phase 3 — Inline Visualizations &amp; Staleness Propagation:</strong>
+                GPU-rendered SVG/Mermaid blocks on L1, automatic <code>tracks_blocks</code> hash invalidation, and one-key <code>&lt;Space&gt;v</code> diagram generation/refresh.
+              </li>
+              <li>
+                <strong>Phase 4 — Task Crystallization &amp; Isolated Builder Agents:</strong>
+                Planning agents emit structured tasks → dispatch to headless builders in isolated <code>build/&lt;task&gt;</code> worktrees → stream progress and spec-drift suggestions back into the editor.
+              </li>
+            </ol>
+          </div>
+        </article>
+      </div>
+    </main>
+
+    <!-- RIGHT PANEL (LAYER L4: THREADS & BUILDER TASKS) -->
+    <aside class="right-panel">
+      <div class="panel-tabs">
+        <button class="panel-tab active" id="tabBtnThreads" onclick="switchRightTab('threads')">Threads &amp; Diffs (2)</button>
+        <button class="panel-tab" id="tabBtnTasks" onclick="switchRightTab('tasks')">Builder Tasks (4)</button>
+      </div>
+
+      <div class="panel-content">
+        <!-- THREADS PANE -->
+        <div class="tab-pane active" id="paneThreads">
+          <div class="thread-card" data-thread-block="01J9C" id="thread_t1">
+            <div class="thread-top">
+              <span class="thread-anchor" onclick="focusBlock('01J9C', true)"># 01J9C_partial_redraw.viz</span>
+              <span style="color: var(--text-muted)">open</span>
+            </div>
+            <div class="thread-messages" id="threadMsgs_t1">
+              <div class="thread-msg">
+                <div class="thread-author" style="color: var(--accent-agy)">agy · Architect</div>
+                <div>Using a persistent composited FBO before <code>BlitGPUTexture</code> to the swapchain cleanly avoids triple-buffer <code>buffer_age</code> ghosting on Wayland without tracking multi-frame damage rings.</div>
+              </div>
+            </div>
+            <form class="reply-form" onsubmit="postReply(event, 't1')">
+              <input class="reply-input" id="replyInput_t1" type="text" placeholder="Reply to thread (or @agy)..." />
+              <button class="mini-btn" type="submit">Send</button>
+            </form>
+          </div>
+
+          <div class="thread-card" data-thread-block="01J9D" id="thread_t2">
+            <div class="thread-top">
+              <span class="thread-anchor" onclick="focusBlock('01J9D', true)"># 01J9D_modal_layers.md</span>
+              <span style="color: var(--text-muted)">open</span>
+            </div>
+            <div class="thread-messages" id="threadMsgs_t2">
+              <div class="thread-msg">
+                <div class="thread-author" style="color: var(--accent-claude)">claude · UI Systems</div>
+                <div>Should <code>L4</code> popovers (like this comment drawer) automatically push a <code>Popover</code> context so <code>j</code>/<code>k</code> scrolls threads and <code>Esc</code> pops straight back to <code>L1</code>?</div>
+              </div>
+              <div class="thread-msg">
+                <div class="thread-author" style="color: var(--emerald)">human · Mark</div>
+                <div>Yes — every overlay layer pushes its own <code>Key_Context</code> and <code>Esc</code> always pops the topmost layer.</div>
+              </div>
+            </div>
+            <form class="reply-form" onsubmit="postReply(event, 't2')">
+              <input class="reply-input" id="replyInput_t2" type="text" placeholder="Reply to thread..." />
+              <button class="mini-btn" type="submit">Send</button>
+            </form>
+          </div>
+        </div>
+
+        <!-- BUILDER TASKS PANE -->
+        <div class="tab-pane" id="paneTasks">
+          <div class="task-card" id="task_T1">
+            <div class="task-top">
+              <span class="task-id">TASK-01</span>
+              <span class="task-status" id="taskStatus_T1">Ready</span>
+            </div>
+            <div class="task-title">Scaffold Odin SDL_GPU + 5 SPIR-V Shaders</div>
+            <div class="task-desc">Initialize <code>vendor:sdl3</code> GPU device on Wayland, build <code>quad</code>, <code>shadow</code>, <code>sprite</code>, and <code>blit</code> pipelines via <code>glslc</code>.</div>
+            <div class="task-progress" id="taskProg_T1"><div class="task-progress-bar" id="taskBar_T1"></div></div>
+            <div class="task-meta">
+              <span>src: 01J9B #7f3a91c</span>
+              <button class="mini-btn" id="taskBtn_T1" onclick="dispatchTask('T1', 'codex')">▶ Dispatch codex</button>
+            </div>
+          </div>
+
+          <div class="task-card" id="task_T2">
+            <div class="task-top">
+              <span class="task-id">TASK-02</span>
+              <span class="task-status" id="taskStatus_T2">Ready</span>
+            </div>
+            <div class="task-title">Slot_Map Entity/View Graph + Arena Div Builder</div>
+            <div class="task-desc">Implement <code>App</code>, generational <code>Entity(T)</code>, <code>observe</code>/<code>notify</code>, ping-pong <code>virtual.Arena</code>, and Flexbox layout solver.</div>
+            <div class="task-progress" id="taskProg_T2"><div class="task-progress-bar" id="taskBar_T2"></div></div>
+            <div class="task-meta">
+              <span>src: 01J9B #7f3a91c</span>
+              <button class="mini-btn" id="taskBtn_T2" onclick="dispatchTask('T2', 'agy')">▶ Dispatch agy</button>
+            </div>
+          </div>
+
+          <div class="task-card" id="task_T3">
+            <div class="task-top">
+              <span class="task-id">TASK-03</span>
+              <span class="task-status" id="taskStatus_T3">Queued</span>
+            </div>
+            <div class="task-title">Persistent Composited Surface + Damage-Rect Scissor</div>
+            <div class="task-desc">Cache L0–L2 into static <code>GPUTexture</code>, run Fast Path A on L3 with <code>GPULoadOp.LOAD</code> + <code>SetGPUScissor</code>, and add <code>:debug-damage</code>.</div>
+            <div class="task-progress" id="taskProg_T3"><div class="task-progress-bar" id="taskBar_T3"></div></div>
+            <div class="task-meta">
+              <span>src: 01J9C #d21e80b</span>
+              <button class="mini-btn" id="taskBtn_T3" onclick="dispatchTask('T3', 'claude')">▶ Dispatch claude</button>
+            </div>
+          </div>
+
+          <div class="task-card" id="task_T4">
+            <div class="task-top">
+              <span class="task-id">TASK-04</span>
+              <span class="task-status" id="taskStatus_T4">Queued</span>
+            </div>
+            <div class="task-title">L0–L5 Modal Keymap Trie + Auto-Commit Plan Worktree</div>
+            <div class="task-desc">Implement Neovim modal state machine, cross-block motions, and silent <code>plan/&lt;slug&gt;</code> worktree commits on <code>&lt;Esc&gt;</code>.</div>
+            <div class="task-progress" id="taskProg_T4"><div class="task-progress-bar" id="taskBar_T4"></div></div>
+            <div class="task-meta">
+              <span>src: 01J9D, 01J9F</span>
+              <button class="mini-btn" id="taskBtn_T4" onclick="dispatchTask('T4', 'codex')">▶ Dispatch codex</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <!-- BOTTOM NEOVIM STATUSLINE (L0 + L5 COMMAND PROMPT) -->
+  <footer class="statusline">
+    <div class="status-left">
+      <div class="vim-mode" id="vimModeBadge">NORMAL</div>
+      <div class="ctx-crumb" id="ctxCrumb">Workspace<span>›</span>Document<span>›</span>Block::Prose<span>›</span>Vim::Normal</div>
+      <div class="status-block" id="statusBlockInfo">01J9A_vision.md · #a8f41c2</div>
+    </div>
+    <div class="status-right">
+      <div class="status-hints">
+        <kbd>j</kbd>/<kbd>k</kbd> nav ·
+        <kbd>i</kbd> edit ·
+        <kbd>Esc</kbd> commit ·
+        <kbd>ga</kbd>/<kbd>gr</kbd> diff ·
+        <kbd>:</kbd> cmd ·
+        <kbd>?</kbd> help
+      </div>
+    </div>
+
+    <!-- LAYER L5 COMMAND BAR -->
+    <div class="cmd-bar" id="cmdBar">
+      <span class="cmd-prefix">:</span>
+      <input class="cmd-input" id="cmdInput" type="text" autocomplete="off" spellcheck="false" placeholder="debug-damage | quiet | active | tasks | threads | help" />
+      <span class="cmd-hint">Enter to run · Esc to cancel</span>
+    </div>
+  </footer>
+</div>
+
+<!-- LAYER L5 KEYBINDINGS MODAL -->
+<div class="modal-backdrop" id="helpModal" onclick="if(event.target===this) toggleHelp(false)">
+  <div class="modal-box">
+    <div class="modal-head">
+      <span>Layer L5 · Specify Vim &amp; Agent Keybindings</span>
+      <button class="mini-btn" onclick="toggleHelp(false)">Esc</button>
+    </div>
+    <div class="modal-body">
+      <div class="kb-row"><span>Next / Prev block</span><span><kbd>j</kbd> / <kbd>k</kbd></span></div>
+      <div class="kb-row"><span>Top / Bottom block</span><span><kbd>gg</kbd> / <kbd>G</kbd></span></div>
+      <div class="kb-row"><span>Next / Prev suggestion</span><span><kbd>]s</kbd> / <kbd>[s</kbd></span></div>
+      <div class="kb-row"><span>Next / Prev comment</span><span><kbd>]c</kbd> / <kbd>[c</kbd></span></div>
+      <div class="kb-row"><span>Edit focused prose block</span><span><kbd>i</kbd></span></div>
+      <div class="kb-row"><span>Exit mode &amp; auto-commit</span><span><kbd>Esc</kbd></span></div>
+      <div class="kb-row"><span>Accept suggestion</span><span><kbd>ga</kbd></span></div>
+      <div class="kb-row"><span>Reject suggestion</span><span><kbd>gr</kbd></span></div>
+      <div class="kb-row"><span>Toggle diagram source</span><span><kbd>Enter</kbd></span></div>
+      <div class="kb-row"><span>Command line (:debug-damage)</span><span><kbd>:</kbd></span></div>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+(() => {
+  const blocks = Array.from(document.querySelectorAll('.spec-block'));
+  const canvasScroll = document.getElementById('canvasScroll');
+  const canvasInner = document.getElementById('canvasInner');
+  const l3Overlay = document.getElementById('l3Overlay');
+
+  const state = {
+    mode: 'NORMAL', // NORMAL | INSERT | COMMAND
+    focusedIdx: 0,
+    debugDamage: false,
+    agentsActive: true,
+    pendingKey: '',
+    pendingTimer: null,
+    editSnapshot: '',
+    suggestions: {
+      sugg1: { blockId: '01J9B', status: 'pending', author: 'claude' },
+      sugg2: { blockId: '01J9G', status: 'pending', author: 'agy' },
+    },
+    commits: [
+      { sha: 'e7a19c4', msg: 'edit(01J9C): document persistent composited FBO', time: '2m ago' },
+      { sha: '9b44d10', msg: 'accept(agy): add L0–L5 layer stack diagram', time: '6m ago' },
+      { sha: '4c80f2a', msg: 'edit(01J9G): add agy, claude, codex MCP flags', time: '11m ago' },
+      { sha: '1d3e9b7', msg: 'edit(01J9B): switch GPU backend to vendor:sdl3', time: '18m ago' },
+      { sha: '88f2a01', msg: 'feat(spec): migrate architecture spec to Odin v0.2', time: '24m ago' },
+      { sha: '30a7c5e', msg: 'init(plan/architecture): create living spec worktree', time: '31m ago' },
+    ],
+  };
+
+  // Floating Agent Cursor State (Layer L3)
+  const agents = [
+    {
+      id: 'agy',
+      role: 'Architect',
+      color: '#38bdf8',
+      status: 'checking staleness graph',
+      blockId: '01J9C',
+      x: 240, y: 820, vx: 0, vy: 0, tx: 240, ty: 820,
+      prevRect: null,
+      route: [
+        { blockId: '01J9C', status: 'verifying damage-rect FBO', rx: 0.56, ry: 0.34 },
+        { blockId: '01J9E', status: 'tracing L5 → L0 input flow', rx: 0.42, ry: 0.48 },
+        { blockId: '01J9G', status: 'proposing event-bus diagram', rx: 0.62, ry: 0.72 },
+        { blockId: '01J9H', status: 'auditing MCP tool routes', rx: 0.38, ry: 0.52 },
+      ],
+      routeIdx: 0,
+    },
+    {
+      id: 'claude',
+      role: 'UI Systems',
+      color: '#a78bfa',
+      status: 'suggested edit on 01J9B',
+      blockId: '01J9B',
+      x: 420, y: 420, vx: 0, vy: 0, tx: 420, ty: 420,
+      prevRect: null,
+      route: [
+        { blockId: '01J9B', status: 'reviewing ping-pong arenas', rx: 0.58, ry: 0.65 },
+        { blockId: '01J9D', status: 'checking Key_Stroke_Trie', rx: 0.48, ry: 0.42 },
+        { blockId: '01J9I', status: 'verifying src/ui package split', rx: 0.52, ry: 0.48 },
+      ],
+      routeIdx: 0,
+    },
+    {
+      id: 'codex',
+      role: 'Builder Lead',
+      color: '#fb923c',
+      status: 'mapping Phase 1 tasks',
+      blockId: '01J9J',
+      x: 300, y: 2600, vx: 0, vy: 0, tx: 300, ty: 2600,
+      prevRect: null,
+      route: [
+        { blockId: '01J9J', status: 'mapping Phase 1 tasks', rx: 0.50, ry: 0.40 },
+        { blockId: '01J9I', status: 'checking build.sh shader steps', rx: 0.36, ry: 0.35 },
+        { blockId: '01J9F', status: 'validating worktree paths', rx: 0.60, ry: 0.55 },
+      ],
+      routeIdx: 0,
+    },
+  ];
+
+  // Build L3 DOM elements (cursors, human caret, damage boxes)
+  const humanCaretEl = document.createElement('div');
+  humanCaretEl.className = 'human-caret';
+  l3Overlay.appendChild(humanCaretEl);
+
+  const damageLayer = document.createElement('div');
+  damageLayer.style.position = 'absolute';
+  damageLayer.style.inset = '0';
+  damageLayer.style.pointerEvents = 'none';
+  l3Overlay.appendChild(damageLayer);
+
+  agents.forEach((ag) => {
+    const el = document.createElement('div');
+    el.className = 'agent-cursor';
+    el.innerHTML = `
+      <div class="cursor-caret" style="background:${ag.color}; color:${ag.color}"></div>
+      <div class="cursor-pill" style="background:${ag.color}">${ag.id} · <span class="cp-status">${ag.status}</span></div>
+    `;
+    l3Overlay.appendChild(el);
+    ag.el = el;
+    ag.statusEl = el.querySelector('.cp-status');
+  });
+
+  function showToast(msg) {
+    const t = document.getElementById('toast');
+    t.textContent = msg;
+    t.classList.add('visible');
+    clearTimeout(t._timer);
+    t._timer = setTimeout(() => t.classList.remove('visible'), 2600);
+  }
+
+  function shortHash(str) {
+    let h = 2166136261 >>> 0;
+    for (let i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return (h >>> 0).toString(16).padStart(7, '0').slice(0, 7);
+  }
+
+  function renderOutline() {
+    const list = document.getElementById('outlineList');
+    list.innerHTML = '';
+    blocks.forEach((b, idx) => {
+      const id = b.dataset.id;
+      const file = b.dataset.file;
+      const kind = b.dataset.kind;
+      const isStale = b.classList.contains('stale');
+      const suggCount = Object.values(state.suggestions).filter(
+        (s) => s.blockId === id && s.status === 'pending'
+      ).length;
+      const commCount = document.querySelectorAll(`.thread-card[data-thread-block="${id}"]`).length;
+
+      const item = document.createElement('div');
+      item.className = 'outline-item' + (idx === state.focusedIdx ? ' focused' : '');
+      item.onclick = () => focusBlock(id, true);
+      item.innerHTML = `
+        <div class="outline-main">
+          <span class="kind-tag ${kind === 'viz' ? 'kind-viz' : 'kind-prose'}">${kind === 'viz' ? 'VIZ' : 'MD'}</span>
+          <span class="outline-name">${file}</span>
+        </div>
+        <div class="outline-badges">
+          ${isStale ? '<span class="badge-dot badge-stale" title="Stale — upstream prose changed"></span>' : ''}
+          ${suggCount ? `<span class="badge-count badge-sugg" title="Pending suggestion">±${suggCount}</span>` : ''}
+          ${commCount ? `<span class="badge-count badge-comm" title="Comment thread">💬${commCount}</span>` : ''}
+        </div>
+      `;
+      list.appendChild(item);
+    });
+  }
+
+  function renderAgents() {
+    const roster = document.getElementById('agentRoster');
+    roster.innerHTML = '';
+    agents.forEach((ag) => {
+      const row = document.createElement('div');
+      row.className = 'agent-row';
+      row.onclick = () => {
+        focusBlock(ag.blockId, true);
+        showToast(`Jumped to ${ag.id} on ${ag.blockId}`);
+      };
+      row.innerHTML = `
+        <div class="agent-avatar" style="background:${ag.color}22; color:${ag.color}; border:1px solid ${ag.color}55">
+          ${ag.id.slice(0, 2).toUpperCase()}
+        </div>
+        <div class="agent-info">
+          <div class="agent-name-row">
+            <span style="color:${ag.color}">${ag.id}</span>
+            <span class="agent-role">${ag.role}</span>
+          </div>
+          <div class="agent-status">${ag.blockId} · ${ag.status}</div>
+        </div>
+      `;
+      roster.appendChild(row);
+    });
+  }
+
+  function renderCommits() {
+    const log = document.getElementById('commitLog');
+    document.getElementById('commitCountPill').textContent = `${state.commits.length} commits`;
+    log.innerHTML = state.commits
+      .map(
+        (c, i) => `
+      <div class="commit-row ${i === 0 && c.justAdded ? 'new-commit' : ''}">
+        <div class="commit-top">
+          <span class="commit-sha">${c.sha}</span>
+          <span>${c.time}</span>
+        </div>
+        <div class="commit-msg">${c.msg}</div>
+      </div>`
+      )
+      .join('');
+  }
+
+  function appendAutoCommit(msg) {
+    const syncDot = document.getElementById('syncDot');
+    const syncText = document.getElementById('syncText');
+    syncDot.classList.add('saving');
+    syncText.textContent = 'committing...';
+
+    const sha = shortHash(msg + Date.now());
+    state.commits.forEach((c) => (c.justAdded = false));
+    state.commits.unshift({ sha, msg, time: 'just now', justAdded: true });
+    renderCommits();
+
+    setTimeout(() => {
+      syncDot.classList.remove('saving');
+      syncText.textContent = `committed ${sha}`;
+    }, 360);
+  }
+
+  function updateStatusline() {
+    const b = blocks[state.focusedIdx];
+    const badge = document.getElementById('vimModeBadge');
+    badge.textContent = state.mode;
+    badge.className = 'vim-mode' + (state.mode === 'INSERT' ? ' insert' : state.mode === 'COMMAND' ? ' command' : '');
+
+    const kindLabel = b.dataset.kind === 'viz' ? 'Block::Viz' : 'Block::Prose';
+    const crumb = document.getElementById('ctxCrumb');
+    if (state.mode === 'COMMAND') {
+      crumb.innerHTML = `Workspace<span>›</span>Modal::CommandLine`;
+    } else {
+      crumb.innerHTML = `Workspace<span>›</span>Document<span>›</span>${kindLabel}<span>›</span>Vim::${state.mode[0] + state.mode.slice(1).toLowerCase()}`;
+    }
+
+    document.getElementById('statusBlockInfo').textContent = `${b.dataset.file} · #${b.dataset.hash}`;
+    positionHumanCaret();
+  }
+
+  function positionHumanCaret() {
+    const b = blocks[state.focusedIdx];
+    if (!b) return;
+    const body = b.querySelector('.block-body');
+    const top = b.offsetTop + (body ? body.offsetTop + 18 : 48);
+    const left = b.offsetLeft + 10;
+    humanCaretEl.style.transform = `translate3d(${left}px, ${top}px, 0)`;
+    humanCaretEl.style.width = state.mode === 'INSERT' ? '2.5px' : '8px';
+    humanCaretEl.style.background = state.mode === 'INSERT' ? '#38bdf8' : 'rgba(34, 197, 94, 0.78)';
+  }
+
+  window.focusBlock = function focusBlock(blockId, scroll = false) {
+    const idx = blocks.findIndex((b) => b.dataset.id === blockId);
+    if (idx === -1) return;
+    blocks.forEach((b, i) => b.classList.toggle('focused', i === idx));
+    state.focusedIdx = idx;
+    renderOutline();
+    updateStatusline();
+    if (scroll) {
+      blocks[idx].scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  };
+
+  blocks.forEach((b) => {
+    b.addEventListener('click', (e) => {
+      if (e.target.closest('button')) return;
+      if (state.mode === 'NORMAL') {
+        focusBlock(b.dataset.id, false);
+      }
+    });
+  });
+
+  window.enterInsertFor = function enterInsertFor(blockId) {
+    focusBlock(blockId, true);
+    const b = blocks[state.focusedIdx];
+    if (b.dataset.kind !== 'prose') {
+      showToast('Diagram block — press Enter to inspect source');
+      return;
+    }
+    const body = b.querySelector('.block-body');
+    state.mode = 'INSERT';
+    state.editSnapshot = body.innerText;
+    b.classList.add('inserting');
+    body.setAttribute('contenteditable', 'true');
+    body.focus();
+    updateStatusline();
+    showToast(`INSERT mode on ${b.dataset.file} — press Esc to auto-commit`);
+  };
+
+  function exitInsertMode() {
+    const b = blocks[state.focusedIdx];
+    const body = b.querySelector('.block-body');
+    const changed = body.innerText !== state.editSnapshot;
+    body.removeAttribute('contenteditable');
+    b.classList.remove('inserting');
+    state.mode = 'NORMAL';
+
+    if (changed) {
+      const newHash = shortHash(body.innerText);
+      b.dataset.hash = newHash;
+      b.querySelector('.block-hash').textContent = `#${newHash}`;
+      appendAutoCommit(`edit(${b.dataset.id}): update prose block (#${newHash})`);
+
+      // Staleness propagation to downstream visualizations tracking this block
+      let staleCount = 0;
+      blocks.forEach((other) => {
+        const tracks = (other.dataset.tracks || '').split(',').filter(Boolean);
+        if (tracks.includes(b.dataset.id)) {
+          other.classList.add('stale');
+          staleCount++;
+        }
+      });
+      if (staleCount > 0) {
+        showToast(`Auto-committed #${newHash} · ${staleCount} downstream diagram marked STALE`);
+      } else {
+        showToast(`Auto-committed ${b.dataset.file} (#${newHash}) to plan/architecture`);
+      }
+    }
+    renderOutline();
+    updateStatusline();
+  }
+
+  window.refreshStaleViz = function refreshStaleViz(vizId) {
+    const vizBlock = blocks.find((b) => b.dataset.id === vizId);
+    if (!vizBlock) return;
+    const upstreamId = vizBlock.dataset.tracks;
+    const upstream = blocks.find((b) => b.dataset.id === upstreamId);
+    const agy = agents[0];
+    agy.blockId = vizId;
+    agy.status = `refreshing ${vizId} from ${upstreamId}`;
+    moveAgentToBlock(agy, vizId, 0.52, 0.35);
+    renderAgents();
+    showToast(`agy is reconciling ${vizId} with #${upstream.dataset.hash}...`);
+
+    setTimeout(() => {
+      vizBlock.classList.remove('stale');
+      const newHash = shortHash(vizId + upstream.dataset.hash + Date.now());
+      vizBlock.dataset.hash = newHash;
+      vizBlock.querySelector('.block-hash').textContent = `#${newHash}`;
+      const chip = document.getElementById(`trackChip_${vizId}_${upstreamId}`);
+      if (chip) chip.textContent = `${upstreamId} @ #${upstream.dataset.hash}`;
+      appendAutoCommit(`sync(agy): refresh ${vizId} to track ${upstreamId}#${upstream.dataset.hash}`);
+      agy.status = `synced ${vizId} ✓`;
+      renderOutline();
+      renderAgents();
+      updateStatusline();
+      showToast(`${vizId} refreshed & committed by agy`);
+    }, 950);
+  };
+
+  window.toggleVizSource = function toggleVizSource(vizId) {
+    const el = document.getElementById(`vizSource_${vizId}`);
+    if (el) el.classList.toggle('visible');
+  };
+
+  window.resolveSuggestion = function resolveSuggestion(suggId, accept) {
+    const s = state.suggestions[suggId];
+    if (!s || s.status !== 'pending') return;
+    s.status = accept ? 'accepted' : 'rejected';
+
+    const card = document.getElementById(`suggCard_${suggId}`);
+    const btns = document.getElementById(`suggBtns_${suggId}`);
+    card.classList.add('resolved');
+    btns.innerHTML = `<span style="color:${accept ? '#86efac' : '#fda4af'}">${accept ? '✓ Accepted' : '✕ Rejected'}</span>`;
+
+    if (accept) {
+      const slot = document.getElementById(`acceptedSlot_${suggId}`);
+      if (suggId === 'sugg1') {
+        slot.innerHTML = `<div class="accepted-note"><strong>Accepted from claude:</strong> Dirty views alternate between two ping-pong <code>virtual.Arena</code> buffers so <code>prepaint</code> computes exact <code>Union(prev_bounds, curr_bounds)</code> damage rects in O(1) before releasing the previous frame's arena.</div>`;
+        appendAutoCommit(`accept(claude): ping-pong virtual.Arena damage diff on 01J9B`);
+      } else if (suggId === 'sugg2') {
+        slot.innerHTML = `<div class="accepted-note"><strong>Inserted inline visualization from agy:</strong> Event Bus Debounce pipeline promoted into <code>01J9G_mcp_agents.md</code>.</div>`;
+        appendAutoCommit(`accept(agy): insert Event Bus visualization in 01J9G`);
+      }
+      showToast(`Accepted suggestion from ${s.author} — auto-committed`);
+    } else {
+      showToast(`Rejected suggestion from ${s.author}`);
+    }
+    renderOutline();
+  };
+
+  window.switchRightTab = function switchRightTab(tab) {
+    const isThreads = tab === 'threads';
+    document.getElementById('tabBtnThreads').classList.toggle('active', isThreads);
+    document.getElementById('tabBtnTasks').classList.toggle('active', !isThreads);
+    document.getElementById('paneThreads').classList.toggle('active', isThreads);
+    document.getElementById('paneTasks').classList.toggle('active', !isThreads);
+  };
+
+  window.postReply = function postReply(e, threadId) {
+    e.preventDefault();
+    const input = document.getElementById(`replyInput_${threadId}`);
+    const text = input.value.trim();
+    if (!text) return;
+    const container = document.getElementById(`threadMsgs_${threadId}`);
+    const msg = document.createElement('div');
+    msg.className = 'thread-msg';
+    msg.innerHTML = `<div class="thread-author" style="color: var(--emerald)">human · Mark</div><div></div>`;
+    msg.lastElementChild.textContent = text;
+    container.appendChild(msg);
+    input.value = '';
+    appendAutoCommit(`thread(${threadId}): human reply`);
+    showToast('Posted comment reply to plan/architecture');
+  };
+
+  window.dispatchTask = function dispatchTask(taskId, agentName) {
+    const status = document.getElementById(`taskStatus_${taskId}`);
+    const btn = document.getElementById(`taskBtn_${taskId}`);
+    const prog = document.getElementById(`taskProg_${taskId}`);
+    const bar = document.getElementById(`taskBar_${taskId}`);
+    if (btn.disabled) return;
+
+    btn.disabled = true;
+    btn.textContent = `Running (${agentName})...`;
+    status.textContent = `In Progress · build/${taskId.toLowerCase()}`;
+    status.className = 'task-status running';
+    prog.classList.add('visible');
+    bar.style.width = '25%';
+    showToast(`Spawned headless ${agentName} builder in worktree build/${taskId.toLowerCase()}`);
+
+    setTimeout(() => { bar.style.width = '68%'; }, 650);
+    setTimeout(() => {
+      bar.style.width = '100%';
+      status.textContent = 'Ready for Review';
+      status.className = 'task-status done';
+      btn.textContent = '✓ Worktree Ready';
+      appendAutoCommit(`builder(${agentName}): ${taskId} prototype ready on build/${taskId.toLowerCase()}`);
+    }, 1700);
+  };
+
+  function toggleDebugDamage(force) {
+    state.debugDamage = typeof force === 'boolean' ? force : !state.debugDamage;
+    const btn = document.getElementById('btnDamage');
+    const hud = document.getElementById('damageHud');
+    btn.classList.toggle('active', state.debugDamage);
+    btn.textContent = state.debugDamage ? '[✓] :debug-damage' : '[ ] :debug-damage';
+    hud.classList.toggle('visible', state.debugDamage);
+    if (!state.debugDamage) damageLayer.innerHTML = '';
+    showToast(state.debugDamage ? 'Partial-redraw damage rects ON — only L3 animated bounds redraw' : 'Damage-rect visualizer OFF');
+  }
+
+  function toggleAgentsActive(force) {
+    state.agentsActive = typeof force === 'boolean' ? force : !state.agentsActive;
+    const btn = document.getElementById('btnAgents');
+    btn.classList.toggle('active-sky', state.agentsActive);
+    btn.classList.toggle('active-amber', !state.agentsActive);
+    btn.textContent = state.agentsActive ? '● Agents: Active' : '◌ Agents: Quiet';
+    showToast(state.agentsActive ? 'Planning agents set to Active Watch' : 'Planning agents set to Quiet (On-Demand)');
+  }
+
+  window.toggleHelp = function toggleHelp(force) {
+    const m = document.getElementById('helpModal');
+    const show = typeof force === 'boolean' ? force : !m.classList.contains('visible');
+    m.classList.toggle('visible', show);
+  };
+
+  document.getElementById('btnDamage').onclick = () => toggleDebugDamage();
+  document.getElementById('btnAgents').onclick = () => toggleAgentsActive();
+  document.getElementById('btnHelp').onclick = () => toggleHelp();
+
+  // Command Line (Layer L5)
+  const cmdBar = document.getElementById('cmdBar');
+  const cmdInput = document.getElementById('cmdInput');
+  function openCommandBar() {
+    state.mode = 'COMMAND';
+    cmdBar.classList.add('visible');
+    cmdInput.value = '';
+    cmdInput.focus();
+    updateStatusline();
+  }
+  function closeCommandBar() {
+    cmdBar.classList.remove('visible');
+    cmdInput.blur();
+    state.mode = 'NORMAL';
+    updateStatusline();
+  }
+  cmdInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeCommandBar();
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      const raw = cmdInput.value.trim().toLowerCase();
+      closeCommandBar();
+      if (raw === 'debug-damage' || raw === 'damage') toggleDebugDamage();
+      else if (raw === 'quiet') toggleAgentsActive(false);
+      else if (raw === 'active') toggleAgentsActive(true);
+      else if (raw === 'tasks') switchRightTab('tasks');
+      else if (raw === 'threads') switchRightTab('threads');
+      else if (raw === 'help') toggleHelp(true);
+      else if (raw) showToast(`Unknown command :${raw} — try :debug-damage, :quiet, :active, :tasks, :help`);
+    }
+  });
+
+  // Vim Modal Keyboard Dispatcher (Top-Down L5 -> L0)
+  document.addEventListener('keydown', (e) => {
+    const helpOpen = document.getElementById('helpModal').classList.contains('visible');
+    if (helpOpen) {
+      if (e.key === 'Escape' || e.key === '?') {
+        e.preventDefault();
+        toggleHelp(false);
+      }
+      return;
+    }
+
+    if (state.mode === 'INSERT') {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        exitInsertMode();
+      }
+      return;
+    }
+
+    if (state.mode === 'COMMAND') return;
+
+    const tag = (e.target && e.target.tagName) || '';
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || (e.target && e.target.isContentEditable)) {
+      if (e.key === 'Escape') e.target.blur();
+      return;
+    }
+
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+    // Handle 2-keystroke Vim sequences (gg, ga, gr, ]s, [s, ]c, [c)
+    if (state.pendingKey) {
+      const seq = state.pendingKey + e.key;
+      state.pendingKey = '';
+      clearTimeout(state.pendingTimer);
+      if (seq === 'gg') {
+        e.preventDefault();
+        focusBlock(blocks[0].dataset.id, true);
+        return;
+      }
+      if (seq === 'ga' || seq === 'gr') {
+        e.preventDefault();
+        const curId = blocks[state.focusedIdx].dataset.id;
+        const match = Object.entries(state.suggestions).find(
+          ([, s]) => s.blockId === curId && s.status === 'pending'
+        );
+        if (match) resolveSuggestion(match[0], seq === 'ga');
+        else showToast(`No pending suggestion on ${curId}`);
+        return;
+      }
+      if (seq === ']s' || seq === '[s') {
+        e.preventDefault();
+        const pendingIds = Object.values(state.suggestions)
+          .filter((s) => s.status === 'pending')
+          .map((s) => s.blockId);
+        if (!pendingIds.length) return showToast('No pending suggestions');
+        const cur = blocks[state.focusedIdx].dataset.id;
+        const curPos = pendingIds.indexOf(cur);
+        const nextPos = seq === ']s'
+          ? (curPos + 1) % pendingIds.length
+          : (curPos - 1 + pendingIds.length) % pendingIds.length;
+        focusBlock(pendingIds[nextPos], true);
+        return;
+      }
+      if (seq === ']c' || seq === '[c') {
+        e.preventDefault();
+        const threadBlocks = ['01J9C', '01J9D'];
+        const cur = blocks[state.focusedIdx].dataset.id;
+        const idx = threadBlocks.indexOf(cur);
+        const target = threadBlocks[(idx + 1) % threadBlocks.length];
+        switchRightTab('threads');
+        focusBlock(target, true);
+        return;
+      }
+    }
+
+    if (e.key === 'g' || e.key === ']' || e.key === '[') {
+      state.pendingKey = e.key;
+      state.pendingTimer = setTimeout(() => (state.pendingKey = ''), 650);
+      return;
+    }
+
+    if (e.key === 'j') {
+      e.preventDefault();
+      const next = Math.min(blocks.length - 1, state.focusedIdx + 1);
+      focusBlock(blocks[next].dataset.id, true);
+    } else if (e.key === 'k') {
+      e.preventDefault();
+      const prev = Math.max(0, state.focusedIdx - 1);
+      focusBlock(blocks[prev].dataset.id, true);
+    } else if (e.key === 'G') {
+      e.preventDefault();
+      focusBlock(blocks[blocks.length - 1].dataset.id, true);
+    } else if (e.key === 'i') {
+      e.preventDefault();
+      enterInsertFor(blocks[state.focusedIdx].dataset.id);
+    } else if (e.key === 'Enter') {
+      const b = blocks[state.focusedIdx];
+      if (b.dataset.kind === 'viz') {
+        e.preventDefault();
+        toggleVizSource(b.dataset.id);
+      }
+    } else if (e.key === ':') {
+      e.preventDefault();
+      openCommandBar();
+    } else if (e.key === '?') {
+      e.preventDefault();
+      toggleHelp(true);
+    }
+  });
+
+  // Layer L3 Spring Animation Engine + Damage-Rect Visualizer
+  function moveAgentToBlock(ag, blockId, rx = 0.5, ry = 0.45) {
+    const b = blocks.find((el) => el.dataset.id === blockId);
+    if (!b) return;
+    ag.blockId = blockId;
+    ag.tx = b.offsetLeft + Math.max(28, Math.min(b.offsetWidth - 190, b.offsetWidth * rx));
+    ag.ty = b.offsetTop + Math.max(46, Math.min(b.offsetHeight - 36, b.offsetHeight * ry));
+    if (ag.statusEl) ag.statusEl.textContent = ag.status;
+  }
+
+  function initAgentPositions() {
+    agents.forEach((ag) => {
+      const stop = ag.route[0];
+      ag.status = stop.status;
+      moveAgentToBlock(ag, stop.blockId, stop.rx, stop.ry);
+      ag.x = ag.tx;
+      ag.y = ag.ty;
+    });
+  }
+
+  // Periodically advance agents along their spec reading routes
+  setInterval(() => {
+    if (!state.agentsActive) return;
+    const ag = agents[Math.floor(Math.random() * agents.length)];
+    ag.routeIdx = (ag.routeIdx + 1) % ag.route.length;
+    const stop = ag.route[ag.routeIdx];
+    ag.status = stop.status;
+    moveAgentToBlock(ag, stop.blockId, stop.rx, stop.ry);
+    renderAgents();
+  }, 3400);
+
+  function tickAnimations() {
+    let totalDamageArea = 0;
+    const damageRects = [];
+
+    agents.forEach((ag) => {
+      const dx = ag.tx - ag.x;
+      const dy = ag.ty - ag.y;
+      ag.vx = (ag.vx + dx * 0.065) * 0.78;
+      ag.vy = (ag.vy + dy * 0.065) * 0.78;
+      ag.x += ag.vx;
+      ag.y += ag.vy;
+
+      ag.el.style.transform = `translate3d(${ag.x.toFixed(1)}px, ${ag.y.toFixed(1)}px, 0)`;
+
+      const moving = Math.abs(ag.vx) > 0.12 || Math.abs(ag.vy) > 0.12;
+      const w = ag.el.offsetWidth || 150;
+      const h = ag.el.offsetHeight || 22;
+      const curr = { x: ag.x - 3, y: ag.y - 6, w: w + 6, h: h + 10 };
+
+      if (state.debugDamage && moving) {
+        const prev = ag.prevRect || curr;
+        const ux = Math.min(prev.x, curr.x);
+        const uy = Math.min(prev.y, curr.y);
+        const ux2 = Math.max(prev.x + prev.w, curr.x + curr.w);
+        const uy2 = Math.max(prev.y + prev.h, curr.y + curr.h);
+        const uw = ux2 - ux;
+        const uh = uy2 - uy;
+        totalDamageArea += uw * uh;
+        damageRects.push({ x: ux, y: uy, w: uw, h: uh, label: `L3:${ag.id} ${Math.round(uw)}×${Math.round(uh)}` });
+      }
+      ag.prevRect = curr;
+    });
+
+    if (state.debugDamage) {
+      // Include blinking human caret damage rect
+      const b = blocks[state.focusedIdx];
+      if (b) {
+        const cx = b.offsetLeft + 6;
+        const cy = b.offsetTop + 44;
+        damageRects.push({ x: cx, y: cy, w: 16, h: 24, label: 'L3:caret' });
+        totalDamageArea += 16 * 24;
+      }
+
+      damageLayer.innerHTML = damageRects
+        .map(
+          (r) => `
+          <div class="damage-rect-box" style="left:${r.x}px; top:${r.y}px; width:${r.w}px; height:${r.h}px;">
+            <span class="damage-rect-label">${r.label}</span>
+          </div>`
+        )
+        .join('');
+
+      const viewArea = Math.max(1, canvasScroll.clientWidth * canvasScroll.clientHeight);
+      const pct = Math.min(99, (totalDamageArea / viewArea) * 100).toFixed(2);
+      document.getElementById('damagePct').textContent = `Animated Layer: ${pct}% px`;
+      document.getElementById('frameMs').textContent = totalDamageArea > 500 ? '0.09ms' : '0.03ms';
+    }
+
+    requestAnimationFrame(tickAnimations);
+  }
+
+  // Initial boot
+  renderOutline();
+  renderAgents();
+  renderCommits();
+  updateStatusline();
+  initAgentPositions();
+  requestAnimationFrame(tickAnimations);
+  window.addEventListener('resize', () => {
+    positionHumanCaret();
+    agents.forEach((ag) => moveAgentToBlock(ag, ag.blockId, 0.5, 0.45));
+  });
+})();
+</script>
+</body>
+</html>
