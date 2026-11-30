@@ -1074,6 +1074,8 @@ app_event :: proc "c" (state: rawptr, host: ^shared.Host_API, event: ^sdl.Event)
 			if point_in_rect(mx, my, hit.rect) {
 				if editor.buffer_is_visual(&app.buf) do set_mode(app, .Normal)
 				editor.buffer_jump_to(&app.buf, hit.fence_start)
+				_, _, pw, ph := editor_pane_bounds(app, host)
+				ensure_cursor_visible(app, pw, ph)
 				return
 			}
 		}
