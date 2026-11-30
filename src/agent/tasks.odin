@@ -24,24 +24,40 @@ Schema :: enum {
 SCHEMA_JSON := [Schema]string{
 	.Review = `{
   "type": "object", "additionalProperties": false,
-  "required": ["comments", "resolve", "work", "target_repo"],
+  "required": ["notes", "comments", "edits", "resolve", "work", "target_repo"],
   "properties": {
+    "notes": { "type": "array", "items": {
+      "type": "object", "additionalProperties": false,
+      "required": ["quote", "category"],
+      "properties": {
+        "quote": { "type": "string" },
+        "category": { "type": "string", "enum": ["question", "request", "statement"] }
+      } } },
     "comments": { "type": "array", "items": {
       "type": "object", "additionalProperties": false,
       "required": ["kind", "quote", "body", "options"],
       "properties": {
-        "kind": { "type": "string", "enum": ["grammar", "structure", "suggestion", "note", "question", "duplicate", "contradiction"] },
+        "kind": { "type": "string", "enum": ["grammar", "structure", "suggestion", "note", "question", "answer", "duplicate", "contradiction"] },
         "quote": { "type": "string" },
         "body": { "type": "string" },
         "options": { "type": "array", "items": { "type": "string" } }
       } } },
+    "edits": { "type": "array", "items": {
+      "type": "object", "additionalProperties": false,
+      "required": ["quote", "replacement", "summary"],
+      "properties": {
+        "quote": { "type": "string" },
+        "replacement": { "type": "string" },
+        "summary": { "type": "string" }
+      } } },
     "resolve": { "type": "array", "items": { "type": "integer" } },
     "work": { "type": "array", "items": {
       "type": "object", "additionalProperties": false,
-      "required": ["quote", "summary"],
+      "required": ["quote", "summary", "from_request"],
       "properties": {
         "quote": { "type": "string" },
-        "summary": { "type": "string" }
+        "summary": { "type": "string" },
+        "from_request": { "type": "boolean" }
       } } },
     "target_repo": { "type": "string" }
   }
@@ -126,28 +142,32 @@ write_schemas :: proc(p: ^Pool) {
 
 // Runs a read-only agent turn and returns its JSON answer.
 @(private)
-ask :: proc(slot: ^Agent_Slot, db: ^vault.DB, s: Schema, prompt: string) -> (obj: json.Object, ok: bool) {
-	p := slot.pool
+ask_structured :: proc(p: ^Pool, agent_name: string, stop_flag: ^bool, db: ^vault.DB, s: Schema, prompt: string) -> (obj: json.Object, ok: bool) {
 	rb := pool_get_backend(p, .Review)
 	out, errs, code, cancelled, ran, provider, model, dur := run_agent_structured(
-		p, p.root, rb.backend, rb.model, &slot.stop_flag, schema_path(p, s), SCHEMA_JSON[s], prompt)
+		p, p.root, rb.backend, rb.model, stop_flag, schema_path(p, s), SCHEMA_JSON[s], prompt)
 	status := "ok"
-	defer record_invocation_usage(db, provider, model, slot.name, "review", out, dur, status)
+	defer record_invocation_usage(db, provider, model, agent_name, "review", out, dur, status)
 	if cancelled {
 		status = "cancelled"
 		return nil, false
 	}
 	if !ran || code != 0 {
 		status = "error"
-		log_agent_error(slot.name, fmt.tprintf("%v agent failed (exit=%d): %s", s, code, strings.trim_space(errs)))
+		log_agent_error(agent_name, fmt.tprintf("%v agent failed (exit=%d): %s", s, code, strings.trim_space(errs)))
 		return nil, false
 	}
 	obj, ok = extract_structured_object(out)
 	if !ok {
 		status = "parse_error"
-		log_agent_error(slot.name, fmt.tprintf("%v agent returned unparseable output (%d bytes)", s, len(out)))
+		log_agent_error(agent_name, fmt.tprintf("%v agent returned unparseable output (%d bytes)", s, len(out)))
 	}
 	return
+}
+
+@(private)
+ask :: proc(slot: ^Agent_Slot, db: ^vault.DB, s: Schema, prompt: string) -> (obj: json.Object, ok: bool) {
+	return ask_structured(slot.pool, slot.name, &slot.stop_flag, db, s, prompt)
 }
 
 @(private)
@@ -279,12 +299,22 @@ review_section :: proc(slot: ^Agent_Slot, db: ^vault.DB, pg: vault.Page_File, se
 	strings.write_string(&sb,
 		"The page is the user's own writing and their decision about how things should be. Your job is to bring the code in line with it and to help them polish it. " +
 		"Read the relevant code and other pages before judging; verify facts instead of assuming them.\n\n" +
+		"First, categorize each note in the section internally in `notes` as `question`, `request`, or `statement`. " +
+		"This categorization stays internal and never appears in the sidebar — only the resulting comments (`answer`, `edit` from `edits`, and `work` requests) appear to the user. " +
+		"Always look to convert all text into declarative statements by answering questions and starting work:\n" +
+		"- `question` (a question written by the user in the text): read the code and pages to answer it concisely in `comments` with `kind: \"answer\"` anchored on the exact question `quote`. " +
+		"When the answer settles a clear statement, also add an `edits` item replacing `quote` with a concise declarative statement (`replacement`) and one-sentence `summary` for y/n approval.\n" +
+		"- `request` (a request, action item, wish, or imperative asking for a change): if the code does not yet satisfy it, add a `work` item with `from_request: true` and `quote` set to the exact request text — " +
+		"do NOT add an `edits` item for it yet, because converting the request into a statement will be proposed once the work lands. " +
+		"If the code already satisfies the request, add an `edits` item converting the request into a declarative statement.\n" +
+		"- `statement` (a declarative description of how things work or should work): if the code doesn't match it, add a `work` item with `from_request: false`; otherwise no conversion edit is needed.\n\n" +
 		"Where the code doesn't do what the text says, the text wins: that is `work`, never a question about whether they meant it. " +
 		"Every `work` item creates a work request that the user approves or denies. " +
 		"Quote the text each item implements and give a one-line `summary` of the code change. " +
 		"Sections that only record context, motivation or preferences need no work. Set `target_repo` to the absolute path of the git repo the work belongs in.\n\n" +
 		"```vis and ```ask blocks are requests to agents (diagrams and questions) that other agents handle; they aren't spec.\n\n" +
 		"Comments are how you talk to the user:\n" +
+		"- `answer`: a direct, factual answer to a user-written `question` note in the section.\n" +
 		"- `question`: the text leaves open a decision that would change the code, and two reasonable readings diverge. Offer natural `options`. Open questions hold back automatic bug-fix work on the section.\n" +
 		"- `contradiction`: two statements in the pages can't both hold.\n" +
 		"- `grammar`: typos, capitalisation, punctuation that is inconsistent across a list, unfinished sentences, stray characters. Be thorough; each is cheap to fix or dismiss. Put the corrected text in `options`.\n" +
@@ -292,6 +322,7 @@ review_section :: proc(slot: ^Agent_Slot, db: ^vault.DB, pg: vault.Page_File, se
 		"- `structure`: a clearer order, a section that belongs on another page, text worth dropping or splitting.\n" +
 		"- `duplicate`: another page already says this.\n" +
 		"- `note`: anything else worth knowing.\n" +
+		"`edits` proposes concrete edit requests (`quote`, `replacement`, `summary`) for converting user-written questions or already-satisfied requests into declarative statements, approved with y/n.\n" +
 		"`quote` must be an exact substring of the section. Never repeat an open comment or open work request, " +
 		"and leave out any work that an item under \"Other work\" already covers, even when it came from another section or page. " +
 		"List in `resolve` the ids of open comments and work requests that the current text or code now settles.\n\n")
@@ -323,15 +354,8 @@ review_section :: proc(slot: ^Agent_Slot, db: ^vault.DB, pg: vault.Page_File, se
 	obj, ok := ask(slot, db, .Review, strings.to_string(sb))
 	if !ok do return
 
-	if arr, is_arr := obj["comments"].(json.Array); is_arr {
-		for v in arr {
-			c, is_obj := v.(json.Object)
-			if !is_obj do continue
-			body := json_str(c, "body")
-			if len(body) == 0 do continue
-			vault.add_comment(db, pg.slug, sec.key, json_str(c, "quote"), json_str(c, "kind"), body, json_strs(c, "options"), slot.name)
-		}
-	}
+	apply_review_comments(db, pg.slug, sec.key, slot.name, obj)
+	apply_review_edits(db, pg.slug, sec.key, slot.name, obj)
 	if arr, is_arr := obj["resolve"].(json.Array); is_arr {
 		for v in arr {
 			id, id_ok := json_int(v)
@@ -344,6 +368,54 @@ review_section :: proc(slot: ^Agent_Slot, db: ^vault.DB, pg: vault.Page_File, se
 	}
 	vault.mark_reviewed(db, pg.slug, sec.key, sec_text)
 	apply_review_work(db, pg.slug, sec.key, sec_text, st.worked_text, slot.name, obj)
+}
+
+@(private)
+apply_review_comments :: proc(db: ^vault.DB, slug, sec_key, author: string, obj: json.Object) {
+	// `notes` categorization stays strictly internal and is never added as sidebar comments.
+	if arr, is_arr := obj["comments"].(json.Array); is_arr {
+		for v in arr {
+			c, is_obj := v.(json.Object)
+			if !is_obj do continue
+			body := json_str(c, "body")
+			if len(body) == 0 do continue
+			vault.add_comment(db, slug, sec_key, json_str(c, "quote"), json_str(c, "kind"), body, json_strs(c, "options"), author)
+		}
+	}
+}
+
+@(private)
+apply_review_edits :: proc(db: ^vault.DB, slug, sec_key, author: string, obj: json.Object) {
+	if arr, is_arr := obj["edits"].(json.Array); is_arr {
+		for v in arr {
+			e, is_obj := v.(json.Object)
+			if !is_obj do continue
+			quote := json_str(e, "quote")
+			replacement := json_str(e, "replacement")
+			if len(replacement) == 0 || replacement == quote do continue
+			summary := json_str(e, "summary")
+			if len(summary) == 0 do summary = "Convert note into a statement."
+			vault.add_comment(db, slug, sec_key, quote, "edit", summary, replacement, author)
+		}
+	}
+}
+
+@(private)
+is_request_note_quote :: proc(obj: json.Object, quote: string) -> bool {
+	q := strings.trim_space(quote)
+	if len(q) == 0 do return false
+	notes, ok := obj["notes"].(json.Array)
+	if !ok do return false
+	for v in notes {
+		n, is_obj := v.(json.Object)
+		if !is_obj do continue
+		if json_str(n, "category") != "request" do continue
+		nq := json_str(n, "quote")
+		if len(nq) > 0 && (nq == q || strings.contains(nq, q) || strings.contains(q, nq)) {
+			return true
+		}
+	}
+	return false
 }
 
 @(private)
@@ -362,8 +434,11 @@ apply_review_work :: proc(db: ^vault.DB, slug, sec_key, sec_text, worked_text, a
 		if !is_obj do continue
 		summary := json_str(w, "summary")
 		if len(summary) == 0 do continue
-		job := vault.enqueue_job(db, slug, sec_key, sec_text, worked_text, summary, repo, status = "proposed")
-		vault.add_comment(db, slug, sec_key, json_str(w, "quote"), "work", summary, author = author, job_id = job)
+		quote := json_str(w, "quote")
+		from_req, _ := w["from_request"].(json.Boolean)
+		request_quote := (from_req || is_request_note_quote(obj, quote)) ? quote : ""
+		job := vault.enqueue_job(db, slug, sec_key, sec_text, worked_text, summary, repo, status = "proposed", request_quote = request_quote)
+		vault.add_comment(db, slug, sec_key, quote, "work", summary, author = author, job_id = job)
 	}
 }
 
@@ -765,6 +840,20 @@ write_other_work :: proc(sb: ^strings.Builder, db: ^vault.DB, exclude: i64) {
 	if header do strings.write_string(sb, "\n")
 }
 
+@(private)
+resolve_stale_answers :: proc(db: ^vault.DB, slug, text: string, fences: []vault.Agent_Fence) {
+	for cm in vault.list_open_comments(db, slug, context.temp_allocator) {
+		if cm.kind != "answer" do continue
+		asked := false
+		for f in fences do asked ||= f.prompt == cm.quote
+		if !asked {
+			if _, _, found := vault.find_quote(text, cm.quote); !found {
+				vault.set_comment_status(db, cm.id, "resolved")
+			}
+		}
+	}
+}
+
 // Answers ```ask fences as comments anchored on the question, so the answer
 // stays out of the user's text until they choose to add it.
 answer_next_ask :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
@@ -775,12 +864,7 @@ answer_next_ask :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
 		text, ok := vault.read_page(p.root, pg.slug, context.temp_allocator)
 		if !ok do continue
 		fences := vault.parse_fences(text, .Ask, context.temp_allocator)
-		for cm in vault.list_open_comments(db, pg.slug, context.temp_allocator) {
-			if cm.kind != "answer" do continue
-			asked := false
-			for f in fences do asked ||= f.prompt == cm.quote
-			if !asked do vault.set_comment_status(db, cm.id, "resolved")
-		}
+		resolve_stale_answers(db, pg.slug, text, fences[:])
 		if len(fences) == 0 do continue
 		secs := vault.parse_sections(text, context.temp_allocator)
 		for f in fences {
@@ -1109,11 +1193,21 @@ run_job :: proc(slot: ^Work_Slot, db: ^vault.DB, job: vault.Job) {
 		"First confirm the change is still needed: another job may already have made it or be making it now. " +
 		"If the code already does it, change nothing and say so in your summary; if a running job covers part of it, do only the rest.\n\n")
 	write_other_work(&sb, db, job.id)
-	fmt.sbprintf(&sb,
-		"## When done\n\nWrite JSON to `%s`: {\"summary\": \"what you changed, one or two sentences\", " +
-		"\"decisions\": [{\"quote\": \"exact section text it relates to, or empty\", \"body\": \"the choice you made\"}]}. " +
-		"`decisions` lists choices you made that the section doesn't settle, so the user can confirm or override them; leave it empty if there were none.\n",
-		report_path)
+	fmt.sbprintf(&sb, "## When done\n\nWrite JSON to `%s`: ", report_path)
+	if len(job.request_quote) > 0 {
+		strings.write_string(&sb,
+			`{"summary": "what you changed, one or two sentences", ` +
+			`"decisions": [{"quote": "exact section text it relates to, or empty", "body": "the choice you made"}], ` +
+			`"statement_edit": {"quote": "exact request note text from the section", "replacement": "declarative statement describing the implemented behavior", "summary": "brief one-sentence description"}}.` + "\n" +
+			"`decisions` lists choices you made that the section doesn't settle, so the user can confirm or override them; leave it empty if there were none.\n" +
+			"`statement_edit` proposes converting the request note below into a concise declarative statement now that the work is done, keeping the user's writing style.\n\n")
+		fmt.sbprintf(&sb, "Request note to convert into a statement:\n> %s\n", job.request_quote)
+	} else {
+		strings.write_string(&sb,
+			`{"summary": "what you changed, one or two sentences", ` +
+			`"decisions": [{"quote": "exact section text it relates to, or empty", "body": "the choice you made"}]}.` + "\n" +
+			"`decisions` lists choices you made that the section doesn't settle, so the user can confirm or override them; leave it empty if there were none.\n")
+	}
 
 	rb := pool_get_backend(p, .Work)
 	out, errs, code, run_cancelled, ran, provider, model, dur := run_agent_work(p, rb.backend, rb.model, wt, &slot.stop_flag, strings.to_string(sb))
@@ -1130,10 +1224,13 @@ run_job :: proc(slot: ^Work_Slot, db: ^vault.DB, job: vault.Job) {
 
 	summary := job.summary
 	decisions: json.Array
+	statement_edit: json.Object
+	has_statement_edit := false
 	if data, rerr := os.read_entire_file(report_path, context.temp_allocator); rerr == nil {
 		if obj, pok := extract_json_from_text(string(data)); pok {
 			if s := json_str(obj, "summary"); len(s) > 0 do summary = s
 			decisions, _ = obj["decisions"].(json.Array)
+			statement_edit, has_statement_edit = obj["statement_edit"].(json.Object)
 		}
 	}
 
@@ -1161,7 +1258,65 @@ run_job :: proc(slot: ^Work_Slot, db: ^vault.DB, job: vault.Job) {
 			vault.add_comment(db, job.page, job.section, json_str(d, "quote"), "decision", body, author = slot.name, job_id = job.id)
 		}
 	}
+	if len(job.request_quote) > 0 {
+		propose_request_statement_edit(slot, db, job, summary, statement_edit, has_statement_edit)
+	}
 	reopen_if_changed(p, db, job.page, job.section, section_text)
+}
+
+@(private)
+apply_request_statement_edit :: proc(db: ^vault.DB, job: vault.Job, current_section_text, author: string, obj: json.Object) -> bool {
+	req_quote := strings.trim_space(job.request_quote)
+	if len(req_quote) == 0 do return false
+	if _, _, still_present := vault.find_quote(current_section_text, req_quote); !still_present {
+		return false
+	}
+	quote := json_str(obj, "quote")
+	if len(quote) == 0 {
+		quote = req_quote
+	} else if _, _, q_found := vault.find_quote(current_section_text, quote); !q_found {
+		quote = req_quote
+	}
+	replacement := json_str(obj, "replacement")
+	if len(replacement) == 0 || replacement == quote do return false
+	summary := json_str(obj, "summary")
+	if len(summary) == 0 do summary = "Convert implemented request into a statement."
+	vault.add_comment(db, job.page, job.section, quote, "edit", summary, replacement, author, job.id)
+	return true
+}
+
+@(private)
+propose_request_statement_edit :: proc(slot: ^Work_Slot, db: ^vault.DB, job: vault.Job, landed_summary: string, statement_edit: json.Object, has_statement_edit: bool) {
+	p := slot.pool
+	page_text, page_ok := vault.read_page(p.root, job.page, context.temp_allocator)
+	if !page_ok do return
+	secs := vault.parse_sections(page_text, context.temp_allocator)
+	si := vault.find_section(secs[:], job.section)
+	if si < 0 do return
+	cur_sec := page_text[secs[si].start:secs[si].end]
+	if _, _, still_present := vault.find_quote(cur_sec, job.request_quote); !still_present {
+		return
+	}
+	if has_statement_edit && apply_request_statement_edit(db, job, cur_sec, slot.name, statement_edit) {
+		return
+	}
+
+	// Fallback: ask a structured edit-request turn to convert the landed request note into a statement.
+	sb := strings.builder_make(context.temp_allocator)
+	fmt.sbprintf(&sb, "You are %s. A work request from a user's spec page has just landed.\n\n", slot.name)
+	write_context_intro(&sb, p)
+	strings.write_string(&sb,
+		"Propose an edit request converting the user's request note into a concise declarative statement describing how the system now behaves.\n" +
+		"- Keep the edit minimal, natural, and faithful to the user's writing style.\n" +
+		"- Set `quote` to the exact verbatim request note from the section.\n" +
+		"- Set `replacement` to the declarative statement replacing `quote`.\n" +
+		"- Put a brief one-sentence description in `summary`.\n\n")
+	fmt.sbprintf(&sb, "## Page `%s` — section \"%s\"\n\n%s\n\n", page_ref(p, job.page), job.section, cur_sec)
+	fmt.sbprintf(&sb, "## Request note\n\n%s\n\n## Landed change\n\n%s\n", job.request_quote, landed_summary)
+
+	obj, ok := ask_structured(p, slot.name, &slot.stop_flag, db, .Edit_Request, strings.to_string(sb))
+	if !ok do return
+	_ = apply_request_statement_edit(db, job, cur_sec, slot.name, obj)
 }
 
 @(private)

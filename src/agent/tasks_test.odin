@@ -412,3 +412,135 @@ test_bug_job_uses_latest_section_text :: proc(t: ^testing.T) {
 	_, approved_sec := job_section_text(root, approved_job, context.temp_allocator)
 	testing.expect_value(t, approved_sec, "## Work\nApproved snapshot.\n")
 }
+
+@(test)
+test_note_categorization_review_and_request_landing :: proc(t: ^testing.T) {
+	// Schema supports internal note categorization, answer comments, edit requests, and from_request on work items.
+	parsed_schema, serr := json.parse_string(SCHEMA_JSON[.Review], allocator = context.temp_allocator)
+	testing.expect(t, serr == .None)
+	s_root := parsed_schema.(json.Object)
+	s_props := s_root["properties"].(json.Object)
+
+	notes_prop := s_props["notes"].(json.Object)
+	notes_item_props := notes_prop["items"].(json.Object)["properties"].(json.Object)
+	cat_enum := notes_item_props["category"].(json.Object)["enum"].(json.Array)
+	testing.expect_value(t, len(cat_enum), 3)
+
+	comments_enum := s_props["comments"].(json.Object)["items"].(json.Object)["properties"].(json.Object)["kind"].(json.Object)["enum"].(json.Array)
+	has_answer := false
+	for v in comments_enum {
+		if s, ok := v.(json.String); ok && s == "answer" do has_answer = true
+	}
+	testing.expect(t, has_answer)
+
+	_, has_edits := s_props["edits"]
+	testing.expect(t, has_edits)
+
+	work_item_props := s_props["work"].(json.Object)["items"].(json.Object)["properties"].(json.Object)
+	_, has_from_req := work_item_props["from_request"]
+	testing.expect(t, has_from_req)
+
+	root := test_temp_root(t)
+	defer os.remove_all(root)
+	repo := fmt.tprintf("%s/repo", root)
+	_ = os.make_directory_all(fmt.tprintf("%s/.git", repo))
+
+	db, ok := vault.open(vault.state_db_path(root, context.temp_allocator))
+	testing.expect(t, ok)
+	defer vault.close(db)
+
+	sec_text := "## Pages\nDoes the editor support tabs?\nPlease add a toast on save.\nPages are Markdown files.\n"
+	raw := fmt.tprintf(`{{
+		"notes": [
+			{{"quote": "Does the editor support tabs?", "category": "question"}},
+			{{"quote": "Please add a toast on save.", "category": "request"}},
+			{{"quote": "Pages are Markdown files.", "category": "statement"}}
+		],
+		"comments": [
+			{{"kind": "answer", "quote": "Does the editor support tabs?", "body": "Currently tabs insert spaces.", "options": []}}
+		],
+		"edits": [
+			{{"quote": "Does the editor support tabs?", "replacement": "The editor inserts spaces instead of tabs.", "summary": "Convert question into a statement."}}
+		],
+		"resolve": [],
+		"work": [
+			{{"quote": "Please add a toast on save.", "summary": "Show a toast when saving a page", "from_request": true}},
+			{{"quote": "Pages are Markdown files.", "summary": "Sync markdown storage", "from_request": false}}
+		],
+		"target_repo": "%s"
+	}}`, repo)
+	parsed, perr := json.parse_string(raw, allocator = context.temp_allocator)
+	testing.expect(t, perr == .None)
+	obj := parsed.(json.Object)
+
+	apply_review_comments(db, "spec", "Spec > Pages", "Clara", obj)
+	apply_review_edits(db, "spec", "Spec > Pages", "Clara", obj)
+	apply_review_work(db, "spec", "Spec > Pages", sec_text, "", "Clara", obj)
+
+	// Categorization in `notes` stays internal: only answer, edit, and 2 work comments appear.
+	cms := vault.list_section_comments(db, "spec", "Spec > Pages", context.temp_allocator)
+	testing.expect_value(t, len(cms), 4)
+
+	answer_count := 0
+	edit_count := 0
+	work_count := 0
+	for cm in cms {
+		switch cm.kind {
+		case "answer":
+			answer_count += 1
+			testing.expect_value(t, cm.quote, "Does the editor support tabs?")
+		case "edit":
+			edit_count += 1
+			testing.expect_value(t, cm.quote, "Does the editor support tabs?")
+			testing.expect_value(t, cm.options, "The editor inserts spaces instead of tabs.")
+		case "work":
+			work_count += 1
+		}
+	}
+	testing.expect_value(t, answer_count, 1)
+	testing.expect_value(t, edit_count, 1)
+	testing.expect_value(t, work_count, 2)
+
+	// Prose answer stays open while its quote is in the page, and resolves once replaced.
+	resolve_stale_answers(db, "spec", fmt.tprintf("# Spec\n\n%s", sec_text), nil)
+	testing.expect_value(t, len(vault.list_section_comments(db, "spec", "Spec > Pages", context.temp_allocator)), 4)
+	resolve_stale_answers(db, "spec", "# Spec\n\n## Pages\nThe editor inserts spaces instead of tabs.\nPlease add a toast on save.\n", nil)
+	open_after_replace := vault.list_section_comments(db, "spec", "Spec > Pages", context.temp_allocator)
+	testing.expect_value(t, len(open_after_replace), 3)
+
+	// Request work item records request_quote on its job; statement work item does not.
+	jobs := vault.list_jobs(db, 10, context.temp_allocator)
+	testing.expect_value(t, len(jobs), 2)
+	req_job: vault.Job
+	stmt_job: vault.Job
+	for j in jobs {
+		if j.summary == "Show a toast when saving a page" {
+			req_job = j
+		} else {
+			stmt_job = j
+		}
+	}
+	testing.expect_value(t, req_job.request_quote, "Please add a toast on save.")
+	testing.expect_value(t, stmt_job.request_quote, "")
+
+	// Once the request job lands, propose an edit converting the request note into a statement.
+	se_val, se_err := json.parse_string(
+		`{"quote": "Please add a toast on save.", "replacement": "Saving a page shows a toast notification.", "summary": "Convert landed request into a statement."}`,
+		allocator = context.temp_allocator,
+	)
+	testing.expect(t, se_err == .None)
+	testing.expect(t, apply_request_statement_edit(db, req_job, sec_text, "Iris", se_val.(json.Object)))
+
+	// If the user already rewrote/removed the request note before landing, no stale edit is added.
+	testing.expect(t, !apply_request_statement_edit(db, req_job, "## Pages\nAlready rewritten.\n", "Iris", se_val.(json.Object)))
+
+	found_landed_edit := false
+	for cm in vault.list_section_comments(db, "spec", "Spec > Pages", context.temp_allocator) {
+		if cm.kind == "edit" && cm.job_id == req_job.id {
+			found_landed_edit = true
+			testing.expect_value(t, cm.quote, "Please add a toast on save.")
+			testing.expect_value(t, cm.options, "Saving a page shows a toast notification.")
+		}
+	}
+	testing.expect(t, found_landed_edit)
+}

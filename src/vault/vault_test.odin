@@ -307,3 +307,46 @@ test_question_answer_edit_request_flow :: proc(t: ^testing.T) {
 	testing.expect(t, bug_ok)
 	testing.expect_value(t, bug_job.id, bug_jid)
 }
+
+@(test)
+test_job_request_quote_and_migration :: proc(t: ^testing.T) {
+	root := temp_root(t)
+	defer os.remove_all(root)
+	db_path := state_db_path(root, context.temp_allocator)
+
+	// Simulate a legacy DB whose jobs table predates the request_quote column.
+	db0, ok0 := open(db_path)
+	testing.expect(t, ok0)
+	testing.expect(t, exec_sql(db0, `
+		DROP TABLE jobs;
+		CREATE TABLE jobs (
+			id           INTEGER PRIMARY KEY AUTOINCREMENT,
+			page         TEXT NOT NULL DEFAULT '',
+			section      TEXT NOT NULL DEFAULT '',
+			section_text TEXT NOT NULL DEFAULT '',
+			base_text    TEXT NOT NULL DEFAULT '',
+			summary      TEXT NOT NULL DEFAULT '',
+			target_repo  TEXT NOT NULL DEFAULT '',
+			report_id    INTEGER NOT NULL DEFAULT 0,
+			status       TEXT NOT NULL DEFAULT 'queued',
+			agent        TEXT NOT NULL DEFAULT '',
+			result       TEXT NOT NULL DEFAULT '',
+			created_at   INTEGER NOT NULL,
+			updated_at   INTEGER NOT NULL
+		);`))
+	close(db0)
+
+	// Reopening migrates the jobs table to add request_quote cleanly.
+	db, ok := open(db_path)
+	testing.expect(t, ok)
+	defer close(db)
+
+	jid := enqueue_job(db, "spec", "Spec > Pages", "sec", "", "Add toast", "/repo", status = "proposed", request_quote = "Please add a toast on save.")
+	testing.expect(t, jid > 0)
+	approve_job(db, jid, "sec")
+
+	claimed, cok := claim_job(db, "Iris", context.temp_allocator)
+	testing.expect(t, cok)
+	testing.expect_value(t, claimed.id, jid)
+	testing.expect_value(t, claimed.request_quote, "Please add a toast on save.")
+}

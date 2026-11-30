@@ -61,19 +61,20 @@ CREATE TABLE IF NOT EXISTS sections (
 );
 
 CREATE TABLE IF NOT EXISTS jobs (
-	id           INTEGER PRIMARY KEY AUTOINCREMENT,
-	page         TEXT NOT NULL DEFAULT '',
-	section      TEXT NOT NULL DEFAULT '',
-	section_text TEXT NOT NULL DEFAULT '',
-	base_text    TEXT NOT NULL DEFAULT '',
-	summary      TEXT NOT NULL DEFAULT '',
-	target_repo  TEXT NOT NULL DEFAULT '',
-	report_id    INTEGER NOT NULL DEFAULT 0,
-	status       TEXT NOT NULL DEFAULT 'queued',
-	agent        TEXT NOT NULL DEFAULT '',
-	result       TEXT NOT NULL DEFAULT '',
-	created_at   INTEGER NOT NULL,
-	updated_at   INTEGER NOT NULL
+	id            INTEGER PRIMARY KEY AUTOINCREMENT,
+	page          TEXT NOT NULL DEFAULT '',
+	section       TEXT NOT NULL DEFAULT '',
+	section_text  TEXT NOT NULL DEFAULT '',
+	base_text     TEXT NOT NULL DEFAULT '',
+	summary       TEXT NOT NULL DEFAULT '',
+	target_repo   TEXT NOT NULL DEFAULT '',
+	request_quote TEXT NOT NULL DEFAULT '',
+	report_id     INTEGER NOT NULL DEFAULT 0,
+	status        TEXT NOT NULL DEFAULT 'queued',
+	agent         TEXT NOT NULL DEFAULT '',
+	result        TEXT NOT NULL DEFAULT '',
+	created_at    INTEGER NOT NULL,
+	updated_at    INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS reports (
@@ -165,19 +166,20 @@ Section_State :: struct {
 }
 
 Job :: struct {
-	id:           i64,
-	page:         string,
-	section:      string,
-	section_text: string,
-	base_text:    string,
-	summary:      string,
-	target_repo:  string,
-	report_id:    i64,
-	status:       string, // queued | running | landed | failed
-	agent:        string,
-	result:       string,
-	created_at:   i64,
-	updated_at:   i64,
+	id:            i64,
+	page:          string,
+	section:       string,
+	section_text:  string,
+	base_text:     string,
+	summary:       string,
+	target_repo:   string,
+	request_quote: string,
+	report_id:     i64,
+	status:        string, // queued | running | landed | failed
+	agent:         string,
+	result:        string,
+	created_at:    i64,
+	updated_at:    i64,
 }
 
 Report :: struct {
@@ -256,7 +258,25 @@ open :: proc(path: string) -> (^DB, bool) {
 		sqlite3_close(db)
 		return nil, false
 	}
+	if !ensure_column(db, "jobs", "request_quote", "TEXT NOT NULL DEFAULT ''") {
+		sqlite3_close(db)
+		return nil, false
+	}
 	return db, true
+}
+
+@(private)
+ensure_column :: proc(db: ^DB, table, column, col_def: string) -> bool {
+	pragma_sql := fmt.ctprintf("PRAGMA table_info(%s);", table)
+	stmt := prepare(db, pragma_sql)
+	if stmt == nil do return false
+	defer sqlite3_finalize(stmt)
+	for sqlite3_step(stmt) == SQLITE_ROW {
+		if col_str(stmt, 1, context.temp_allocator) == column {
+			return true
+		}
+	}
+	return exec_sql(db, fmt.tprintf("ALTER TABLE %s ADD COLUMN %s %s;", table, column, col_def))
 }
 
 close :: proc(db: ^DB) {
@@ -604,33 +624,34 @@ reset_reviews :: proc(db: ^DB) {
 
 // --- jobs ---
 
-JOB_COLS :: "id, page, section, section_text, base_text, summary, target_repo, report_id, status, agent, result, created_at, updated_at"
+JOB_COLS :: "id, page, section, section_text, base_text, summary, target_repo, request_quote, report_id, status, agent, result, created_at, updated_at"
 
 @(private)
 read_job :: proc(stmt: ^Stmt, allocator: runtime.Allocator) -> Job {
 	return Job{
-		id           = col_i64(stmt, 0),
-		page         = col_str(stmt, 1, allocator),
-		section      = col_str(stmt, 2, allocator),
-		section_text = col_str(stmt, 3, allocator),
-		base_text    = col_str(stmt, 4, allocator),
-		summary      = col_str(stmt, 5, allocator),
-		target_repo  = col_str(stmt, 6, allocator),
-		report_id    = col_i64(stmt, 7),
-		status       = col_str(stmt, 8, allocator),
-		agent        = col_str(stmt, 9, allocator),
-		result       = col_str(stmt, 10, allocator),
-		created_at   = col_i64(stmt, 11),
-		updated_at   = col_i64(stmt, 12),
+		id            = col_i64(stmt, 0),
+		page          = col_str(stmt, 1, allocator),
+		section       = col_str(stmt, 2, allocator),
+		section_text  = col_str(stmt, 3, allocator),
+		base_text     = col_str(stmt, 4, allocator),
+		summary       = col_str(stmt, 5, allocator),
+		target_repo   = col_str(stmt, 6, allocator),
+		request_quote = col_str(stmt, 7, allocator),
+		report_id     = col_i64(stmt, 8),
+		status        = col_str(stmt, 9, allocator),
+		agent         = col_str(stmt, 10, allocator),
+		result        = col_str(stmt, 11, allocator),
+		created_at    = col_i64(stmt, 12),
+		updated_at    = col_i64(stmt, 13),
 	}
 }
 
 // `status` is 'queued' to start right away or 'proposed' to wait for the user's approval.
-enqueue_job :: proc(db: ^DB, page, section, section_text, base_text, summary, target_repo: string, report_id: i64 = 0, status := "queued") -> i64 {
+enqueue_job :: proc(db: ^DB, page, section, section_text, base_text, summary, target_repo: string, report_id: i64 = 0, status := "queued", request_quote := "") -> i64 {
 	now := now_ms()
 	if !exec_args(db,
-		"INSERT INTO jobs (page, section, section_text, base_text, summary, target_repo, report_id, status, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9);",
-		page, section, section_text, base_text, summary, target_repo, report_id, status, now) {
+		"INSERT INTO jobs (page, section, section_text, base_text, summary, target_repo, request_quote, report_id, status, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10);",
+		page, section, section_text, base_text, summary, target_repo, request_quote, report_id, status, now) {
 		return 0
 	}
 	return sqlite3_last_insert_rowid(db)
