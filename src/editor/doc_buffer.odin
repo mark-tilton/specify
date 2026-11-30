@@ -256,7 +256,7 @@ cursor_visual_pos :: proc(b: ^Doc_Buffer) -> (vis_idx: int, col: int) {
 	return visual_pos(b, b.cursor)
 }
 
-buffer_ensure_range_visible :: proc(b: ^Doc_Buffer, start, end: int, view_h: f32) {
+buffer_ensure_range_visible :: proc(b: ^Doc_Buffer, start, end: int, view_h: f32, extra_bottom: f32 = 0) {
 	s_idx, _ := visual_pos(b, start)
 	if s_idx < 0 do return
 	e_idx := s_idx
@@ -268,7 +268,7 @@ buffer_ensure_range_visible :: proc(b: ^Doc_Buffer, start, end: int, view_h: f32
 	bot := b.lines[e_idx]
 	margin := top.h * 2.5
 	y0 := top.y
-	y1 := bot.y + bot.h
+	y1 := bot.y + bot.h + extra_bottom
 	if y1 - y0 + margin * 2 <= view_h {
 		if y0 - margin < b.scroll_y {
 			b.scroll_y = max(y0 - margin, 0)
