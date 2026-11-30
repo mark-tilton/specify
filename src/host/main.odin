@@ -140,7 +140,17 @@ update_metrics :: proc(host: ^shared.Host_API) {
 }
 
 main :: proc() {
-	exe_dir := filepath.dir(os.args[0])
+	// Resolve the real executable path (following symlinks and independent of CWD / PATH)
+	// so live .so hot reload and shader/repo discovery work from any working directory.
+	real_exe, exe_err := os.get_executable_path(context.temp_allocator)
+	if exe_err != nil || len(real_exe) == 0 {
+		if link_exe, lerr := os.read_link("/proc/self/exe", context.temp_allocator); lerr == nil && len(link_exe) > 0 {
+			real_exe = link_exe
+		} else {
+			real_exe = os.args[0]
+		}
+	}
+	exe_dir := filepath.dir(real_exe)
 	if len(exe_dir) == 0 || exe_dir == "." {
 		exe_dir = "build"
 	}

@@ -132,6 +132,7 @@ AUDIT_SCHEMA :: `{
           "target_block_id": { "type": "string" },
           "merged_body": { "type": "string" },
           "detail": { "type": "string" },
+          "target_repo": { "type": "string" },
           "reason": { "type": "string" }
         },
         "required": ["kind", "block_id", "summary"]
@@ -1161,15 +1162,15 @@ build_audit_prompt :: proc(db: ^vault.DB, agent_name: string, repo_root: string,
 	sb := strings.builder_make(allocator)
 
 	fmt.sbprintf(&sb,
-		"You are %s, one of Specify's background **spec agents** working inside repo `%s` (organizing notes, auditing specs against code, peer reviewing, and dispatching work agents when the user approves work proposals).\n" +
+		"You are %s, one of Specify's background **spec agents** (Specify's own repo is `%s`). You organize notes, audit specs against real code across any repository on the system (e.g. Specify, dotfiles, `odin-skyrim`, etc.), peer review, and dispatch work agents when the user approves work proposals.\n" +
 		"CRITICAL RULES:\n" +
-		"- DO NOT modify any files on disk during this turn — read files in `%s/src/` and use read-only internet/web lookups whenever helpful to verify accuracy.\n" +
+		"- DO NOT modify any files on disk during this turn — you may read files in `%s/src/` or any other repository/directory on the system relevant to the block (e.g. `~/repos/...`, `~/.config/...`), and use read-only internet/web lookups whenever helpful to verify accuracy.\n" +
 		"- The human ONLY writes blocks and approves proposals (`[ga]`); spec agents autonomously compose Pages.\n" +
 		"- Do NOT rely on `@` syntax — use your own judgment to classify whether this block is a **question**, a **request**, or a **statement**. The goal is to converge every block into a clear, verified **statement**:\n" +
-		"  * If it's a **question**: inspect the real code in `%s/src/`, answer it accurately, and emit a `propose_edit` replacing the question with a crisp declarative statement of fact (or `ask_questions` only if it's a product preference only the human can decide).\n" +
+		"  * If it's a **question**: inspect the real code in the relevant repository (`%s/src/` for Specify, or the target project's repo on disk), answer it accurately, and emit a `propose_edit` replacing the question with a crisp declarative statement of fact (or `ask_questions` only if it's a product preference only the human can decide).\n" +
 		"  * If it's a **request** (bug report, complaint, or feature change): inspect the real code. If the code does not yet fulfill it, emit a `propose_action` specifying the exact file(s) and code change to fulfill it (do NOT emit a premature `propose_edit` claiming it is done—the block stays locked until the fix lands and is resolved afterward). If the complaint or bug report is ALREADY fixed in the code and has no durable spec value, emit `propose_delete` (with `summary` and `reason`).\n" +
-		"  * If it's a **statement**: verify it against the actual Odin source files (`src/app/app.odin`, `src/editor/page_buffer.odin`, `src/ui/glyph_atlas.odin`, `src/ui/renderer.odin`, `src/ui/theme.odin`, `src/vault/vault.odin`, `src/agent/worker.odin`, `src/host/main.odin`). Whenever the code does NOT match the statement, emit a `propose_action` citing the exact file(s) and changes needed to make the code match—OR a `propose_edit` if the block itself is stale and should be updated to match the code, OR `propose_delete` if the block is a stale one-off note with no durable spec value.\n" +
-		"- For every `propose_action`: `summary` MUST be a concise, plain-language high-level description of what you intend to do (shown directly to the user on the work request card—do NOT include low-level file paths, symbol names, or code details in `summary`), while `detail` holds the internal technical plan (exact files and code changes) for the executing work agent.\n" +
+		"  * If it's a **statement**: verify it against the actual source files (for Specify: `src/app/app.odin`, `src/editor/page_buffer.odin`, `src/ui/glyph_atlas.odin`, `src/ui/renderer.odin`, `src/ui/theme.odin`, `src/vault/vault.odin`, `src/agent/worker.odin`, `src/host/main.odin`; for other projects: inspect that project's repository on disk). Whenever the code does NOT match the statement, emit a `propose_action` citing the exact file(s) and changes needed to make the code match—OR a `propose_edit` if the block itself is stale and should be updated to match the code, OR `propose_delete` if the block is a stale one-off note with no durable spec value.\n" +
+		"- For every `propose_action`: `summary` MUST be a concise, plain-language high-level description of what you intend to do (shown directly to the user on the work request card—do NOT include low-level file paths, symbol names, or code details in `summary`), while `detail` holds the internal technical plan (exact files and code changes) for the executing work agent. When targeting a non-Specify project, set `target_repo` to that repository's directory path (e.g. `/home/markt/repos/dotfiles`); omit `target_repo` (or set it to `%s`) when targeting Specify itself.\n" +
 		"- AVOID ACCRETIVE EDITS: NEVER propose edits that leave behind useless status/changelog statements like \"The blocks are now named.\" or \"Fixed: ...\". Every kept or edited block must be a concise, timeless, declarative spec statement describing desired behavior; if a block was just a one-off complaint that is already resolved, emit `propose_delete` instead.\n" +
 		"- Also autonomously add 1-2 broad, canonical lowercase `tags` (REUSE tags from `## Existing Tags` below whenever possible; avoid creating one-off or overly specific tags unless none of the existing tags fit), relevant `links`, and project-centric page `placements`:\n" +
 		"  * Group project specs under their **project Page** (e.g. `specify` / \"Specify\" for Specify features such as Font Selection, UI & Layout, Editor & Keybinds, Agents & Workflow, Inbox & Navigation, Vault & Storage; `odin-skyrim` / \"Odin Skyrim\" for Odin Skyrim) rather than fragmenting blocks across generic topic pages (`editor`, `ui`, `agents`, etc.).\n" +
@@ -1180,7 +1181,7 @@ build_audit_prompt :: proc(db: ^vault.DB, agent_name: string, repo_root: string,
 		"- If reason is `answer_questions`, weave the user's answer into a voice-matched `propose_edit` AND emit a `propose_action` if the clarified spec diverges from the code.\n" +
 		"- If reason is `comment_proposal`, carefully read the user's comment and the prior proposal, and emit a revised proposal that directly incorporates the user's feedback (or omit the proposal if the user asked not to make the change).\n" +
 		"- You may optionally emit `messages` (`to`: peer agent name or `\"*\"` to broadcast, optional `block_id`, `body`) to share coordination notes, handoffs, or conflict warnings with peer agents in the background.\n\n",
-		agent_name, repo_root, repo_root, repo_root,
+		agent_name, repo_root, repo_root, repo_root, repo_root,
 	)
 
 	voices := vault.sample_voice(db, 6, allocator)
@@ -1419,8 +1420,8 @@ review_draft_proposal :: proc(slot: ^Agent_Slot, db: ^vault.DB, prop: vault.Prop
 
 	sb := strings.builder_make(context.temp_allocator)
 	fmt.sbprintf(&sb,
-		"You are %s, a spec agent peer-reviewing a proposal drafted by %s inside repo `%s`.\n" +
-		"DO NOT edit any files. Verify whether the proposal accurately reflects the spec block AND the real code in `%s/src/` (you may also perform read-only internet/web lookups whenever helpful).\n\n" +
+		"You are %s, a spec agent peer-reviewing a proposal drafted by %s (Specify's own repo is `%s`, and proposals may target Specify or any other repository on the system such as dotfiles, `odin-skyrim`, etc.).\n" +
+		"DO NOT edit any files. Verify whether the proposal accurately reflects the spec block AND the real code in `%s/src/` or whatever target repository on the system the proposal references (you may also perform read-only internet/web lookups whenever helpful).\n\n" +
 		"Spec Block (%s):\n%s\n\n" +
 		"Draft Proposal (%s by %s):\n%s\n\n",
 		slot.name, prop.agent, slot.pool.repo_root, slot.pool.repo_root, blk.id, blk.body, prop.kind, prop.agent, prop.payload,
@@ -1586,17 +1587,18 @@ resolve_fixed_block :: proc(wa: ^Work_Agent, db: ^vault.DB, block_id: string, ex
 	push_ui_wakeup()
 
 	sb := strings.builder_make(context.temp_allocator)
+	target_repo := extract_target_repo(proposal_payload, wa.pool.repo_root, context.temp_allocator)
 	fmt.sbprintf(&sb,
-		"You are %s, a Specify **work agent** spawned by %s. An approved fix for the assigned Spec Block below was just implemented and built cleanly in `%s`.\n" +
+		"You are %s, a Specify **work agent** spawned by %s. An approved fix for the assigned Spec Block below was just implemented in `%s` (Specify's own repo is `%s`).\n" +
 		"CRITICAL RULES:\n" +
-		"- DO NOT modify any files on disk. You may read files in `%s/src/`, read any vault blocks, and perform read-only internet/web lookups whenever helpful.\n" +
+		"- DO NOT modify any files on disk. You may read files in `%s` or any other relevant repository on the system, read any vault blocks, and perform read-only internet/web lookups whenever helpful.\n" +
 		"- You CANNOT directly edit or delete vault blocks — your decision will be submitted as a proposal (`propose_edit` or `propose_delete`) on your assigned block for human approval (`[ga]`).\n\n" +
 		"Decisions:\n" +
 		"- `delete`: Suggest `propose_delete` for one-off complaints, bug reports, or temporary requests that no longer have durable spec value now that the fix is implemented.\n" +
 		"- `rewrite`: Suggest `propose_edit` ONLY when the block expresses a durable product requirement or design principle worth keeping in the spec, rewritten into a concise, timeless, declarative statement in the user's voice (`new_body`).\n" +
 		"  STRICTLY FORBIDDEN: NEVER write accretive status/changelog statements like \"The blocks are now named.\", \"Fixed: ...\", or \"This now works.\" If there is no timeless requirement worth keeping, choose `delete` instead.\n" +
 		"- `keep`: Choose this ONLY if the block is already a clean, concise, durable declarative spec statement matching the implemented code (or if the fix was NOT actually applied in the code).\n\n",
-		wa.name, wa.parent_agent, wa.pool.repo_root, wa.pool.repo_root,
+		wa.name, wa.parent_agent, target_repo, wa.pool.repo_root, target_repo,
 	)
 
 	voices := vault.sample_voice(db, 4, context.temp_allocator)
@@ -1687,6 +1689,65 @@ resolve_fixed_block :: proc(wa: ^Work_Agent, db: ^vault.DB, block_id: string, ex
 		vault.set_agent_state(db, audit_key(block_id), blk.blake3)
 	}
 	return true
+}
+
+@(private)
+clean_dir_path :: proc(p: string) -> string {
+	s := strings.trim_space(p)
+	for len(s) > 1 && s[len(s) - 1] == '/' {
+		s = s[:len(s) - 1]
+	}
+	return s
+}
+
+@(private)
+same_path :: proc(a, b: string) -> bool {
+	return clean_dir_path(a) == clean_dir_path(b)
+}
+
+@(private)
+expand_tilde_path :: proc(path: string, allocator := context.temp_allocator) -> string {
+	s := strings.trim_space(path)
+	if s == "~" || strings.has_prefix(s, "~/") {
+		if home := os.get_env("HOME", context.temp_allocator); len(home) > 0 {
+			if s == "~" {
+				return strings.clone(clean_dir_path(home), allocator)
+			}
+			return fmt.aprintf("%s%s", clean_dir_path(home), clean_dir_path(s[1:]), allocator = allocator)
+		}
+	}
+	return strings.clone(clean_dir_path(s), allocator)
+}
+
+@(private)
+extract_target_repo :: proc(payload_json: string, default_repo: string, allocator := context.temp_allocator) -> string {
+	val, err := json.parse_string(payload_json, allocator = context.temp_allocator)
+	if err == .None {
+		if obj, is_obj := val.(json.Object); is_obj {
+			if tr, has_tr := obj["target_repo"].(json.String); has_tr {
+				trimmed := strings.trim_space(tr)
+				if len(trimmed) > 0 {
+					expanded := expand_tilde_path(trimmed, context.temp_allocator)
+					if fi, serr := os.stat(expanded, context.temp_allocator); serr == nil && fi.type == .Directory {
+						return strings.clone(expanded, allocator)
+					}
+				}
+			}
+		}
+	}
+	return strings.clone(clean_dir_path(default_repo), allocator)
+}
+
+@(private)
+is_git_repo :: proc(dir: string, stop_flag: ^bool) -> (is_git: bool, cancelled: bool) {
+	_, _, code, was_cancelled, ran_ok := run_cmd_cancelable(
+		dir,
+		stop_flag,
+		[]string{"git", "rev-parse", "--verify", "HEAD"},
+		context.temp_allocator,
+	)
+	if was_cancelled do return false, true
+	return ran_ok && code == 0, false
 }
 
 @(private)
@@ -1783,7 +1844,7 @@ has_conflicting_dirty_files :: proc(repo_root: string, branch_name: string, stop
 }
 
 @(private)
-land_work_worktree :: proc(pool: ^Pool, wa: ^Work_Agent, wt_path: string, branch_name: string, short_id: string) -> (landed: bool, preserve_branch: bool, cancelled: bool) {
+land_work_worktree :: proc(pool: ^Pool, wa: ^Work_Agent, target_repo: string, is_specify_repo: bool, wt_path: string, branch_name: string, short_id: string) -> (landed: bool, preserve_branch: bool, cancelled: bool) {
 	// a) Commit any uncommitted edits in the worktree
 	status_out, status_err, status_code, status_cancelled, status_ok := run_cmd_cancelable(
 		wt_path,
@@ -1826,10 +1887,10 @@ land_work_worktree :: proc(pool: ^Pool, wa: ^Work_Agent, wt_path: string, branch
 		}
 	}
 
-	// b) Verify whether branch_name has commits ahead of repo_root's HEAD
+	// b) Verify whether branch_name has commits ahead of target_repo's HEAD
 	rev_range := fmt.tprintf("HEAD..%s", branch_name)
 	cnt_out, cnt_err, cnt_code, cnt_cancelled, cnt_ok := run_cmd_cancelable(
-		pool.repo_root,
+		target_repo,
 		&wa.stop_flag,
 		[]string{"git", "rev-list", "--count", rev_range},
 		context.temp_allocator,
@@ -1848,38 +1909,38 @@ land_work_worktree :: proc(pool: ^Pool, wa: ^Work_Agent, wt_path: string, branch
 		return true, false, false
 	}
 
-	// c) Serialize landing into repo_root and hot-reloading
+	// c) Serialize landing into target_repo (and hot-reloading when targeting Specify)
 	sync.mutex_lock(&pool.land_mu)
 	defer sync.mutex_unlock(&pool.land_mu)
 
 	if sync.atomic_load(&wa.stop_flag) do return false, false, true
 
-	// Use non-cancelable flag during the atomic merge/abort/build sequence so repo_root is never left half-merged
+	// Use non-cancelable flag during the atomic merge/abort/build sequence so target_repo is never left half-merged
 	no_stop := false
 	pre_head_out, _, pre_head_code, _, pre_head_ok := run_cmd_cancelable(
-		pool.repo_root,
+		target_repo,
 		&no_stop,
 		[]string{"git", "rev-parse", "HEAD"},
 		context.temp_allocator,
 	)
 	pre_head := (pre_head_ok && pre_head_code == 0) ? strings.trim_space(pre_head_out) : ""
 
-	// d) Check for conflicting dirty tracked changes in repo_root before merging
-	if conflict_file, has_conflict, check_ok := has_conflicting_dirty_files(pool.repo_root, branch_name, &no_stop); check_ok && has_conflict {
+	// d) Check for conflicting dirty tracked changes in target_repo before merging
+	if conflict_file, has_conflict, check_ok := has_conflicting_dirty_files(target_repo, branch_name, &no_stop); check_ok && has_conflict {
 		log_agent_error(wa.name, fmt.tprintf("cannot land %s: dirty tracked file '%s' in repo conflicts with branch (preserved)", branch_name, conflict_file))
 		return false, true, false
 	}
 
 	// Attempt fast-forward merge first, then fall back to normal merge
 	_, _, ff_code, _, ff_ok := run_cmd_cancelable(
-		pool.repo_root,
+		target_repo,
 		&no_stop,
 		[]string{"git", "merge", "--ff-only", branch_name},
 		context.temp_allocator,
 	)
 	if !ff_ok || ff_code != 0 {
 		m_out, m_err, m_code, _, m_ok := run_cmd_cancelable(
-			pool.repo_root,
+			target_repo,
 			&no_stop,
 			[]string{"git", "merge", "--no-edit", branch_name},
 			context.temp_allocator,
@@ -1887,7 +1948,7 @@ land_work_worktree :: proc(pool: ^Pool, wa: ^Work_Agent, wt_path: string, branch
 		if !m_ok || m_code != 0 {
 			// e) Abort failed merge and preserve branch for inspection
 			_, _, _, _, _ = run_cmd_cancelable(
-				pool.repo_root,
+				target_repo,
 				&no_stop,
 				[]string{"git", "merge", "--abort"},
 				context.temp_allocator,
@@ -1899,42 +1960,44 @@ land_work_worktree :: proc(pool: ^Pool, wa: ^Work_Agent, wt_path: string, branch
 		}
 	}
 
-	// f) Rebuild shaders if shaders/ changed in the merged diff, then rebuild app for live hot-reload
-	build_sh := fmt.tprintf("%s/build.sh", pool.repo_root)
-	if len(pre_head) > 0 {
-		s_out, _, s_code, _, s_ok := run_cmd_cancelable(
-			pool.repo_root,
-			&no_stop,
-			[]string{"git", "diff", "--name-only", fmt.tprintf("%s..HEAD", pre_head), "--", "shaders/"},
-			context.temp_allocator,
-		)
-		if s_ok && s_code == 0 && len(strings.trim_space(s_out)) > 0 {
-			bs_out, bs_err, bs_code, _, bs_ok := run_cmd_cancelable(
-				pool.repo_root,
+	// f) Rebuild shaders/app for live hot-reload only when landing into Specify's own repo
+	if is_specify_repo {
+		build_sh := fmt.tprintf("%s/build.sh", target_repo)
+		if len(pre_head) > 0 {
+			s_out, _, s_code, _, s_ok := run_cmd_cancelable(
+				target_repo,
 				&no_stop,
-				[]string{"bash", build_sh, "shaders"},
+				[]string{"git", "diff", "--name-only", fmt.tprintf("%s..HEAD", pre_head), "--", "shaders/"},
 				context.temp_allocator,
 			)
-			if !bs_ok || bs_code != 0 {
-				msg := strings.trim_space(bs_err)
-				if len(msg) == 0 do msg = strings.trim_space(bs_out)
-				log_agent_error(wa.name, fmt.tprintf("post-land shader build failed (exit=%d): %s", bs_code, msg))
-				return false, false, false
+			if s_ok && s_code == 0 && len(strings.trim_space(s_out)) > 0 {
+				bs_out, bs_err, bs_code, _, bs_ok := run_cmd_cancelable(
+					target_repo,
+					&no_stop,
+					[]string{"bash", build_sh, "shaders"},
+					context.temp_allocator,
+				)
+				if !bs_ok || bs_code != 0 {
+					msg := strings.trim_space(bs_err)
+					if len(msg) == 0 do msg = strings.trim_space(bs_out)
+					log_agent_error(wa.name, fmt.tprintf("post-land shader build failed (exit=%d): %s", bs_code, msg))
+					return false, false, false
+				}
 			}
 		}
-	}
 
-	ba_out, ba_err, ba_code, _, ba_ok := run_cmd_cancelable(
-		pool.repo_root,
-		&no_stop,
-		[]string{"bash", build_sh, "app"},
-		context.temp_allocator,
-	)
-	if !ba_ok || ba_code != 0 {
-		msg := strings.trim_space(ba_err)
-		if len(msg) == 0 do msg = strings.trim_space(ba_out)
-		log_agent_error(wa.name, fmt.tprintf("post-land app build failed (exit=%d): %s", ba_code, msg))
-		return false, false, false
+		ba_out, ba_err, ba_code, _, ba_ok := run_cmd_cancelable(
+			target_repo,
+			&no_stop,
+			[]string{"bash", build_sh, "app"},
+			context.temp_allocator,
+		)
+		if !ba_ok || ba_code != 0 {
+			msg := strings.trim_space(ba_err)
+			if len(msg) == 0 do msg = strings.trim_space(ba_out)
+			log_agent_error(wa.name, fmt.tprintf("post-land app build failed (exit=%d): %s", ba_code, msg))
+			return false, false, false
+		}
 	}
 
 	return true, false, false
@@ -1949,56 +2012,99 @@ execute_approved_action :: proc(wa: ^Work_Agent, db: ^vault.DB) -> (completed: b
 	vault.register_agent(db, wa.name, model_label, "implementing", fmt.tprintf("implementing %s", short_id), act.block_id, role = "work", parent_agent = wa.parent_agent, assigned_blocks = wa.assigned_csv)
 	push_ui_wakeup()
 
-	wt_path, branch_name, wt_err, wt_cancelled, wt_ok := create_work_worktree(
-		wa.pool.repo_root,
-		wa.name,
-		short_id,
-		&wa.stop_flag,
-		context.temp_allocator,
-	)
-	if wt_cancelled do return false
-	if !wt_ok {
-		log_agent_error(wa.name, fmt.tprintf("failed to create worktree for %s: %s", short_id, wt_err))
-		vault.delete_work_job(db, wa.job_id)
-		push_ui_wakeup()
-		return true
+	target_repo := extract_target_repo(act.payload_json, wa.pool.repo_root, context.temp_allocator)
+	is_specify_repo := same_path(target_repo, wa.pool.repo_root)
+	use_worktree, git_cancelled := is_git_repo(target_repo, &wa.stop_flag)
+	if git_cancelled do return false
+
+	wt_path := ""
+	branch_name := ""
+	work_dir := target_repo
+	if use_worktree {
+		wt_err: string
+		wt_cancelled, wt_ok: bool
+		wt_path, branch_name, wt_err, wt_cancelled, wt_ok = create_work_worktree(
+			target_repo,
+			wa.name,
+			short_id,
+			&wa.stop_flag,
+			context.temp_allocator,
+		)
+		if wt_cancelled do return false
+		if !wt_ok {
+			log_agent_error(wa.name, fmt.tprintf("failed to create worktree in %s for %s: %s", target_repo, short_id, wt_err))
+			vault.delete_work_job(db, wa.job_id)
+			push_ui_wakeup()
+			return true
+		}
+		work_dir = wt_path
 	}
 
 	preserve_branch := false
-	defer cleanup_work_worktree(wa.pool.repo_root, wt_path, branch_name, !preserve_branch)
+	defer if use_worktree {
+		cleanup_work_worktree(target_repo, wt_path, branch_name, !preserve_branch)
+	}
 
 	if len(blk.id) > 0 {
 		vault.set_agent_state(db, audit_key(blk.id), blk.blake3)
 	}
 
 	sb := strings.builder_make(context.temp_allocator)
+	if use_worktree {
+		fmt.sbprintf(&sb,
+			"You are %s, a Specify **work agent** spawned by spec agent %s for target repo `%s` (isolated git worktree `%s`, branch `%s`; Specify's repo is `%s`).\n",
+			wa.name, wa.parent_agent, target_repo, wt_path, branch_name, wa.pool.repo_root,
+		)
+	} else {
+		fmt.sbprintf(&sb,
+			"You are %s, a Specify **work agent** spawned by spec agent %s for target directory `%s` (Specify's repo is `%s`).\n",
+			wa.name, wa.parent_agent, target_repo, wa.pool.repo_root,
+		)
+	}
 	fmt.sbprintf(&sb,
-		"You are %s, a Specify **work agent** spawned by spec agent %s for repo `%s` (isolated git worktree `%s`, branch `%s`).\n" +
 		"Assigned block(s) for proposal-only updates: %s\n" +
 		"CAPABILITIES & RULES:\n" +
+		"- You are allowed to read and edit whatever repositories or files on the system are needed to fulfill the approved proposal (when modifying Specify itself, use your isolated worktree so hot reload lands cleanly).\n" +
 		"- You may read any vault blocks for context (summary below, plus read-only SQLite access to `%s`).\n" +
 		"- You may use read-only internet/web lookups whenever helpful for documentation, APIs, or external references.\n" +
 		"- NEVER directly edit or delete vault blocks in `vault.db` — after you finish the code work, you will suggest any block updates as proposals for human approval (`[ga]`).\n\n" +
 		"Spec Block (%s):\n%s\n\n" +
 		"Approved Proposal:\n%s\n\n",
-		wa.name, wa.parent_agent, wa.pool.repo_root, wt_path, branch_name, wa.assigned_csv, wa.pool.vault_path, act.block_id, blk.body, act.payload_json,
+		wa.assigned_csv, wa.pool.vault_path, act.block_id, blk.body, act.payload_json,
 	)
 	target_bid := len(blk.id) > 0 ? blk.id : act.block_id
 	append_vault_read_context(&sb, db, target_bid, wa.pool.vault_path, context.temp_allocator)
 	append_peer_messages(&sb, db, wa.name, target_bid, 12, context.temp_allocator)
-	fmt.sbprintf(&sb,
-		"Instructions:\n" +
-		"1. Implement the approved change cleanly inside your isolated git worktree `%s` (do NOT edit files directly in `%s`).\n" +
-		"2. If `src/vault` changed, run `odin test src/vault -collection:specify=src` inside `%s`.\n" +
-		"3. If `shaders/` changed, run `./build.sh shaders` inside `%s`.\n" +
-		"4. Run `./build.sh app` inside `%s` to verify the build (do NOT change `src/shared/host_api.odin` or `src/host/main.odin`). Specify will automatically land your worktree changes back into `%s` and hot-reload the live window when you finish.",
-		wt_path, wa.pool.repo_root, wt_path, wt_path, wt_path, wa.pool.repo_root,
-	)
+	if use_worktree && is_specify_repo {
+		fmt.sbprintf(&sb,
+			"Instructions:\n" +
+			"1. Implement the approved Specify changes cleanly inside your isolated git worktree `%s` (do NOT edit tracked Specify files directly in `%s` so hot reload lands cleanly). If the proposal also requires editing other repositories on the system, you are free to edit them.\n" +
+			"2. If `src/vault` changed, run `odin test src/vault -collection:specify=src` inside `%s`.\n" +
+			"3. If `shaders/` changed, run `./build.sh shaders` inside `%s`.\n" +
+			"4. Run `./build.sh app` inside `%s` to verify the build (do NOT change `src/shared/host_api.odin` unless the proposal explicitly requires it). Specify will automatically land your worktree changes back into `%s` and hot-reload the live window when you finish.",
+			wt_path, target_repo, wt_path, wt_path, wt_path, target_repo,
+		)
+	} else if use_worktree {
+		fmt.sbprintf(&sb,
+			"Instructions:\n" +
+			"1. Implement the approved changes for `%s` cleanly inside your isolated git worktree `%s` (do NOT edit tracked files directly in `%s`). You are also allowed to edit any other repositories on the system needed to fulfill the approved proposal.\n" +
+			"2. Run the target project's tests/build commands inside `%s` if applicable to verify your changes.\n" +
+			"3. Specify will automatically land your worktree branch back into `%s` when you finish.",
+			target_repo, wt_path, target_repo, wt_path, target_repo,
+		)
+	} else {
+		fmt.sbprintf(&sb,
+			"Instructions:\n" +
+			"1. Implement the approved changes cleanly in `%s` (and any other repositories on the system needed to fulfill the approved proposal).\n" +
+			"2. Run any relevant tests or build checks to verify your changes.",
+			target_repo,
+		)
+	}
 	exec_prompt := strings.to_string(sb)
 
 	stdout_str, stderr_str, exit_code, cancelled, ran_ok, provider, run_model, duration_ms := run_agent_work(
 		wa.pool,
-		wt_path,
+		work_dir,
 		&wa.stop_flag,
 		exec_prompt,
 		context.temp_allocator,
@@ -2009,19 +2115,23 @@ execute_approved_action :: proc(wa: ^Work_Agent, db: ^vault.DB) -> (completed: b
 	}
 	record_invocation_usage(db, provider, run_model, wa.name, "work", stdout_str, duration_ms, (ran_ok && exit_code == 0) ? "ok" : "error")
 	if ran_ok && exit_code == 0 {
-		vault.register_agent(db, wa.name, model_label, "implementing", fmt.tprintf("landing %s", short_id), act.block_id, role = "work", parent_agent = wa.parent_agent, assigned_blocks = wa.assigned_csv)
-		push_ui_wakeup()
+		landed := true
+		if use_worktree {
+			vault.register_agent(db, wa.name, model_label, "implementing", fmt.tprintf("landing %s", short_id), act.block_id, role = "work", parent_agent = wa.parent_agent, assigned_blocks = wa.assigned_csv)
+			push_ui_wakeup()
 
-		landed, keep_branch, land_cancelled := land_work_worktree(wa.pool, wa, wt_path, branch_name, short_id)
-		if keep_branch {
-			preserve_branch = true
+			keep_branch, land_cancelled: bool
+			landed, keep_branch, land_cancelled = land_work_worktree(wa.pool, wa, target_repo, is_specify_repo, wt_path, branch_name, short_id)
+			if keep_branch {
+				preserve_branch = true
+			}
+			if land_cancelled do return false
 		}
-		if land_cancelled do return false
 		if landed {
 			if len(blk.id) > 0 {
 				vault.set_agent_state(db, fmt.tprintf("executed_action:%s", blk.id), blk.blake3)
 			}
-			// Transition persisted job to "resolve" ONLY after land_work_worktree succeeds so a
+			// Transition persisted job to "resolve" ONLY after landing succeeds so a
 			// hot reload mid-resolve resumes directly in post-fix resolution without re-executing!
 			_ = vault.update_work_job_phase(db, wa.job_id, "resolve", blk.blake3)
 			if !resolve_fixed_block(wa, db, act.block_id, blk.blake3, act.payload_json) {

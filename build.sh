@@ -41,11 +41,22 @@ build_host() {
 
 build_mcp() {
 	echo "[specify] compiling permission-enforced MCP server (build/specify-mcp)..."
+	local tmp_bin="$BUILD/specify-mcp.tmp"
 	odin build "$ROOT/src/mcp" \
 		-collection:specify="$ROOT/src" \
 		-debug \
-		-out:"$BUILD/specify-mcp"
+		-out:"$tmp_bin"
+	mv -f "$tmp_bin" "$BUILD/specify-mcp"
 	echo "[specify] ready: $BUILD/specify-mcp"
+}
+
+install_bins() {
+	local bin_dir="${XDG_BIN_HOME:-$HOME/.local/bin}"
+	mkdir -p "$bin_dir"
+	ln -sfn "$BUILD/specify" "$bin_dir/specify"
+	ln -sfn "$BUILD/specify-mcp" "$bin_dir/specify-mcp"
+	echo "[specify] installed: $bin_dir/specify -> $BUILD/specify"
+	echo "[specify] installed: $bin_dir/specify-mcp -> $BUILD/specify-mcp"
 }
 
 case "${1:-all}" in
@@ -67,6 +78,13 @@ case "${1:-all}" in
 		build_host
 		build_mcp
 		;;
+	install)
+		build_shaders
+		build_app
+		build_host
+		build_mcp
+		install_bins
+		;;
 	run)
 		build_shaders
 		build_app
@@ -76,7 +94,7 @@ case "${1:-all}" in
 		exec "$BUILD/specify" "$@"
 		;;
 	*)
-		echo "Usage: $0 [all|shaders|app|host|mcp|run]"
+		echo "Usage: $0 [all|shaders|app|host|mcp|install|run]"
 		exit 1
 		;;
 esac
