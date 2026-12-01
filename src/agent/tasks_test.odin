@@ -211,7 +211,8 @@ test_commit_vis_draw_guards_against_stale_overwrite :: proc(t: ^testing.T) {
 	sec1 := page_v1[secs1[vault.find_section(secs1[:], "Spec > Visualizations")].start:secs1[vault.find_section(secs1[:], "Spec > Visualizations")].end]
 	key1 := vault.vis_key("spec", "Agent flow", sec1, context.temp_allocator)
 
-	testing.expect(t, vault.claim_vis(db, key1, "spec", "Agent flow"))
+	bk1 := vis_claim_key("spec", "Spec > Visualizations", 0, context.temp_allocator)
+	testing.expect(t, vault.claim_vis(db, key1, "spec", "Agent flow", bk1))
 	v1_row, _ := vault.get_vis(db, key1, context.temp_allocator)
 	claim1 := v1_row.updated_at
 
@@ -221,18 +222,19 @@ test_commit_vis_draw_guards_against_stale_overwrite :: proc(t: ^testing.T) {
 	secs2 := vault.parse_sections(page_v2, context.temp_allocator)
 	sec2 := page_v2[secs2[vault.find_section(secs2[:], "Spec > Diagrams")].start:secs2[vault.find_section(secs2[:], "Spec > Diagrams")].end]
 	key2 := vault.vis_key("spec", "Agent flow", sec2, context.temp_allocator)
+	bk2 := vis_claim_key("spec", "Spec > Diagrams", 0, context.temp_allocator)
 
-	testing.expect(t, vault.claim_vis(db, key2, "spec", "Agent flow"))
+	testing.expect(t, vault.claim_vis(db, key2, "spec", "Agent flow", bk2))
 	v2_row, _ := vault.get_vis(db, key2, context.temp_allocator)
 	testing.expect(t, commit_vis_draw(db, root, "spec", key2, "New -> Flow", "ready", v2_row.updated_at))
 
 	// Now the stale in-flight draw for key1 finishes: it must be discarded and must not
-	// supersede key2 as the latest render for the prompt.
+	// supersede key2 as the latest render for the block.
 	testing.expect(t, !commit_vis_draw(db, root, "spec", key1, "Stale -> Flow", "ready", claim1))
 	_, key1_exists := vault.get_vis(db, key1, context.temp_allocator)
 	testing.expect(t, !key1_exists)
 
-	latest, lok := vault.get_latest_vis_for_prompt(db, "spec", "Agent flow", context.temp_allocator)
+	latest, lok := vault.get_latest_vis_for_block(db, bk2, context.temp_allocator)
 	testing.expect(t, lok)
 	testing.expect_value(t, latest.key, key2)
 	testing.expect_value(t, latest.source, "New -> Flow")

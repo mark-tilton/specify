@@ -201,10 +201,11 @@ cursor_in_fence :: proc(text: string, cursor: int, f: vault.Agent_Fence) -> bool
 }
 
 // Returns true when a visualization should replace its spawning code block.
-// Restores the code block whenever the cursor is on the visualization (in any mode).
+// Keeps the last render in place across no-row/pending/stale/failed redraws until a new render is ready;
+// restores the code block whenever the cursor is on the visualization (in any mode).
 vis_block_should_replace :: proc(status: string, source: string, text: string, cursor: int, f: vault.Agent_Fence) -> bool {
-	done := len(strings.trim_space(source)) > 0 && (status == "ready" || status == "stale" || status == "pending")
-	if !done do return false
+	if len(strings.trim_space(source)) == 0 do return false
+	if status != "ready" && status != "stale" && status != "pending" && status != "failed" && status != "none" do return false
 	if cursor_in_fence(text, cursor, f) do return false
 	return true
 }

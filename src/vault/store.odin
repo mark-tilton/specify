@@ -62,6 +62,7 @@ CREATE TABLE IF NOT EXISTS reports (
 CREATE TABLE IF NOT EXISTS vis (
 	key        TEXT PRIMARY KEY,
 	page       TEXT NOT NULL,
+	block_key  TEXT NOT NULL DEFAULT '',
 	prompt     TEXT NOT NULL,
 	source     TEXT NOT NULL DEFAULT '',
 	status     TEXT NOT NULL DEFAULT 'pending',
@@ -129,6 +130,7 @@ Report :: struct {
 Vis :: struct {
 	key:        string,
 	page:       string,
+	block_key:  string,
 	prompt:     string,
 	source:     string,
 	status:     string, // pending | ready | failed | stale
@@ -201,7 +203,8 @@ open :: proc(path: string) -> (^DB, bool) {
 	   !ensure_column(db, "agents", "thread_id", "INTEGER NOT NULL DEFAULT 0") ||
 	   !ensure_column(db, "threads", "merged_into", "INTEGER NOT NULL DEFAULT 0") ||
 	   !ensure_column(db, "cards", "wave", "INTEGER NOT NULL DEFAULT 1") ||
-	   !ensure_column(db, "cards", "edit_applied", "INTEGER NOT NULL DEFAULT 0") {
+	   !ensure_column(db, "cards", "edit_applied", "INTEGER NOT NULL DEFAULT 0") ||
+	   !ensure_column(db, "vis", "block_key", "TEXT NOT NULL DEFAULT ''") {
 		sqlite3_close(db)
 		return nil, false
 	}
@@ -548,8 +551,13 @@ vis_key :: proc(page, prompt, section_text: string, allocator := context.allocat
 	return hash_text(fmt.tprintf("%s\x00%s\x00%s", page, prompt, section_text), allocator)
 }
 
+// Stable identity for a vis block on a page (page, section key and fence index within the section).
+vis_block_key :: proc(page, sec_key: string, fence_idx: int, allocator := context.allocator) -> string {
+	return fmt.aprintf("vis:%s:%d:%s", page, fence_idx, sec_key, allocator = allocator)
+}
+
 get_vis :: proc(db: ^DB, key: string, allocator := context.allocator) -> (v: Vis, ok: bool) {
-	stmt := prepare(db, "SELECT key, page, prompt, source, status, updated_at FROM vis WHERE key = ?1;")
+	stmt := prepare(db, "SELECT key, page, block_key, prompt, source, status, updated_at FROM vis WHERE key = ?1;")
 	if stmt == nil do return {}, false
 	defer sqlite3_finalize(stmt)
 	bind_str(stmt, 1, key)
@@ -557,46 +565,54 @@ get_vis :: proc(db: ^DB, key: string, allocator := context.allocator) -> (v: Vis
 		return Vis{
 			key        = col_str(stmt, 0, allocator),
 			page       = col_str(stmt, 1, allocator),
-			prompt     = col_str(stmt, 2, allocator),
-			source     = col_str(stmt, 3, allocator),
-			status     = col_str(stmt, 4, allocator),
-			updated_at = col_i64(stmt, 5),
+			block_key  = col_str(stmt, 2, allocator),
+			prompt     = col_str(stmt, 3, allocator),
+			source     = col_str(stmt, 4, allocator),
+			status     = col_str(stmt, 5, allocator),
+			updated_at = col_i64(stmt, 6),
 		}, true
 	}
 	return {}, false
 }
 
-// Latest ready diagram for a prompt on a page, used while a new one is generated.
-get_latest_vis_for_prompt :: proc(db: ^DB, page, prompt: string, allocator := context.allocator) -> (v: Vis, ok: bool) {
-	stmt := prepare(db, "SELECT key, page, prompt, source, status, updated_at FROM vis WHERE page = ?1 AND prompt = ?2 AND source != '' ORDER BY updated_at DESC LIMIT 1;")
+// Latest render for a vis block identity, surviving edits to the block's prompt or section text.
+get_latest_vis_for_block :: proc(db: ^DB, block_key: string, allocator := context.allocator) -> (v: Vis, ok: bool) {
+	if len(block_key) == 0 do return {}, false
+	stmt := prepare(db, "SELECT key, page, block_key, prompt, source, status, updated_at FROM vis WHERE block_key = ?1 AND source != '' ORDER BY updated_at DESC, rowid DESC LIMIT 1;")
 	if stmt == nil do return {}, false
 	defer sqlite3_finalize(stmt)
-	bind_str(stmt, 1, page)
-	bind_str(stmt, 2, prompt)
+	bind_str(stmt, 1, block_key)
 	if sqlite3_step(stmt) == SQLITE_ROW {
 		return Vis{
 			key        = col_str(stmt, 0, allocator),
 			page       = col_str(stmt, 1, allocator),
-			prompt     = col_str(stmt, 2, allocator),
-			source     = col_str(stmt, 3, allocator),
-			status     = col_str(stmt, 4, allocator),
-			updated_at = col_i64(stmt, 5),
+			block_key  = col_str(stmt, 2, allocator),
+			prompt     = col_str(stmt, 3, allocator),
+			source     = col_str(stmt, 4, allocator),
+			status     = col_str(stmt, 5, allocator),
+			updated_at = col_i64(stmt, 6),
 		}, true
 	}
 	return {}, false
 }
 
-put_vis :: proc(db: ^DB, key, page, prompt, source, status: string) {
+put_vis :: proc(db: ^DB, key, page, prompt, source, status: string, block_key := "") {
 	_ = exec_args(db,
-		`INSERT INTO vis (key, page, prompt, source, status, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-		 ON CONFLICT(key) DO UPDATE SET source = excluded.source, status = excluded.status, updated_at = excluded.updated_at;`,
-		key, page, prompt, source, status, now_ms())
+		`INSERT INTO vis (key, page, block_key, prompt, source, status, updated_at)
+		 VALUES (?1, ?2, ?3, ?4, ?5, ?6, MAX(?7, COALESCE((SELECT MAX(updated_at) + 1 FROM vis), 0)))
+		 ON CONFLICT(key) DO UPDATE SET
+		   block_key = CASE WHEN excluded.block_key != '' THEN excluded.block_key ELSE vis.block_key END,
+		   source = excluded.source,
+		   status = excluded.status,
+		   updated_at = MAX(excluded.updated_at, vis.updated_at + 1);`,
+		key, page, block_key, prompt, source, status, now_ms())
 }
 
 // Completes a claimed pending vis draw; returns false if the row was superseded or no longer pending.
+// On failure with an empty source, preserves any prior source so a failed stale redraw keeps its previous render.
 finish_vis :: proc(db: ^DB, key, source, status: string, expected_updated_at: i64 = 0) -> bool {
 	if !exec_args(db,
-		"UPDATE vis SET source = ?2, status = ?3, updated_at = MAX(?4, updated_at + 1) WHERE key = ?1 AND status = 'pending' AND (?5 = 0 OR updated_at = ?5);",
+		"UPDATE vis SET source = CASE WHEN ?3 = 'failed' AND ?2 = '' THEN source ELSE ?2 END, status = ?3, updated_at = MAX(?4, updated_at + 1, COALESCE((SELECT MAX(updated_at) + 1 FROM vis), 0)) WHERE key = ?1 AND status = 'pending' AND (?5 = 0 OR updated_at = ?5);",
 		key, source, status, now_ms(), expected_updated_at) {
 		return false
 	}
@@ -615,8 +631,8 @@ abandon_vis :: proc(db: ^DB, key: string, expected_updated_at: i64 = 0) {
 }
 
 // Inserts a pending row unless one exists; returns true when this caller claimed it.
-claim_vis :: proc(db: ^DB, key, page, prompt: string) -> bool {
-	if !exec_args(db, "INSERT OR IGNORE INTO vis (key, page, prompt, status, updated_at) VALUES (?1, ?2, ?3, 'pending', ?4);", key, page, prompt, now_ms()) {
+claim_vis :: proc(db: ^DB, key, page, prompt: string, block_key := "") -> bool {
+	if !exec_args(db, "INSERT OR IGNORE INTO vis (key, page, block_key, prompt, status, updated_at) VALUES (?1, ?2, ?3, ?4, 'pending', ?5);", key, page, block_key, prompt, now_ms()) {
 		return false
 	}
 	return sqlite3_changes(db) > 0
@@ -627,8 +643,10 @@ mark_page_vis_stale :: proc(db: ^DB, page: string) {
 	_ = exec_args(db, "UPDATE vis SET status = 'stale' WHERE page = ?1 AND status = 'ready';", page)
 }
 
-claim_stale_vis :: proc(db: ^DB, key: string) -> bool {
-	if !exec_args(db, "UPDATE vis SET status = 'pending', updated_at = MAX(?2, updated_at + 1) WHERE key = ?1 AND status = 'stale';", key, now_ms()) {
+claim_stale_vis :: proc(db: ^DB, key: string, block_key := "") -> bool {
+	if !exec_args(db,
+		"UPDATE vis SET status = 'pending', block_key = CASE WHEN ?3 != '' THEN ?3 ELSE block_key END, updated_at = MAX(?2, updated_at + 1) WHERE key = ?1 AND status = 'stale';",
+		key, now_ms(), block_key) {
 		return false
 	}
 	return sqlite3_changes(db) > 0

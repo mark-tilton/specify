@@ -165,12 +165,13 @@ test_store :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(list_active_reports(db, context.temp_allocator)), 1)
 
 	key := vis_key("p", "flow", "sec", context.temp_allocator)
-	testing.expect(t, claim_vis(db, key, "p", "flow"))
-	testing.expect(t, !claim_vis(db, key, "p", "flow"))
-	put_vis(db, key, "p", "flow", "A -> B", "ready")
+	bk := vis_block_key("p", "S", 0, context.temp_allocator)
+	testing.expect(t, claim_vis(db, key, "p", "flow", bk))
+	testing.expect(t, !claim_vis(db, key, "p", "flow", bk))
+	put_vis(db, key, "p", "flow", "A -> B", "ready", bk)
 	mark_page_vis_stale(db, "p")
-	testing.expect(t, claim_stale_vis(db, key))
-	v, vok := get_latest_vis_for_prompt(db, "p", "flow", context.temp_allocator)
+	testing.expect(t, claim_stale_vis(db, key, bk))
+	v, vok := get_latest_vis_for_block(db, bk, context.temp_allocator)
 	testing.expect(t, vok)
 	testing.expect_value(t, v.source, "A -> B")
 
@@ -364,6 +365,93 @@ test_finish_and_abandon_vis :: proc(t: ^testing.T) {
 	abandon_vis(db, key2, v4.updated_at)
 	_, still_exists := get_vis(db, key2, context.temp_allocator)
 	testing.expect(t, !still_exists)
+}
+
+@(test)
+test_vis_fallback_survives_section_edit_prompt_edit_and_failed_redraw :: proc(t: ^testing.T) {
+	root := temp_root(t)
+	defer os.remove_all(root)
+	db_path := state_db_path(root, context.temp_allocator)
+
+	// Verify legacy vis table without block_key migrates cleanly.
+	db0, ok0 := open(db_path)
+	testing.expect(t, ok0)
+	testing.expect(t, exec_sql(db0, `
+		DROP TABLE vis;
+		CREATE TABLE vis (
+			key        TEXT PRIMARY KEY,
+			page       TEXT NOT NULL,
+			prompt     TEXT NOT NULL,
+			source     TEXT NOT NULL DEFAULT '',
+			status     TEXT NOT NULL DEFAULT 'pending',
+			updated_at INTEGER NOT NULL
+		);`))
+	close(db0)
+
+	db, ok := open(db_path)
+	testing.expect(t, ok)
+	defer close(db)
+
+	bk0 := vis_block_key("spec", "Spec > Visualizations", 0, context.temp_allocator)
+	bk1 := vis_block_key("spec", "Spec > Visualizations", 1, context.temp_allocator)
+
+	// Initial ready render for fence 0.
+	k1 := vis_key("spec", "Agent flow v1", "Section v1", context.temp_allocator)
+	testing.expect(t, claim_vis(db, k1, "spec", "Agent flow v1", bk0))
+	r1, _ := get_vis(db, k1, context.temp_allocator)
+	testing.expect(t, finish_vis(db, k1, "V1 -> Render", "ready", r1.updated_at))
+
+	// A second fence in the same section has its own identity and does not inherit fence 0's render.
+	_, bk1_has := get_latest_vis_for_block(db, bk1, context.temp_allocator)
+	testing.expect(t, !bk1_has)
+
+	// 1. Section edit: new key has no row yet, fallback by block_key returns V1 -> Render.
+	k_sec := vis_key("spec", "Agent flow v1", "Section v2", context.temp_allocator)
+	_, has_sec := get_vis(db, k_sec, context.temp_allocator)
+	testing.expect(t, !has_sec)
+	fb_sec, ok_sec := get_latest_vis_for_block(db, bk0, context.temp_allocator)
+	testing.expect(t, ok_sec)
+	testing.expect_value(t, fb_sec.source, "V1 -> Render")
+
+	// 2. Prompt edit: prompt text itself changes; new key is claimed (pending, empty source),
+	//    fallback by block_key still returns V1 -> Render.
+	k_prompt := vis_key("spec", "Agent flow v2 with extra details", "Section v2", context.temp_allocator)
+	testing.expect(t, claim_vis(db, k_prompt, "spec", "Agent flow v2 with extra details", bk0))
+	r_prompt, _ := get_vis(db, k_prompt, context.temp_allocator)
+	testing.expect_value(t, r_prompt.status, "pending")
+	testing.expect_value(t, r_prompt.source, "")
+	fb_prompt, ok_prompt := get_latest_vis_for_block(db, bk0, context.temp_allocator)
+	testing.expect(t, ok_prompt)
+	testing.expect_value(t, fb_prompt.source, "V1 -> Render")
+
+	// 3. Failed redraw on the edited key: row becomes failed with empty source,
+	//    fallback by block_key still returns V1 -> Render.
+	testing.expect(t, finish_vis(db, k_prompt, "", "failed", r_prompt.updated_at))
+	r_failed, _ := get_vis(db, k_prompt, context.temp_allocator)
+	testing.expect_value(t, r_failed.status, "failed")
+	testing.expect_value(t, r_failed.source, "")
+	fb_failed, ok_failed := get_latest_vis_for_block(db, bk0, context.temp_allocator)
+	testing.expect(t, ok_failed)
+	testing.expect_value(t, fb_failed.source, "V1 -> Render")
+
+	// 4. Failed redraw on a stale row of the same key preserves its prior ready source.
+	mark_page_vis_stale(db, "spec")
+	testing.expect(t, claim_stale_vis(db, k1, bk0))
+	r_stale, _ := get_vis(db, k1, context.temp_allocator)
+	testing.expect(t, finish_vis(db, k1, "", "failed", r_stale.updated_at))
+	r_stale_failed, _ := get_vis(db, k1, context.temp_allocator)
+	testing.expect_value(t, r_stale_failed.status, "failed")
+	testing.expect_value(t, r_stale_failed.source, "V1 -> Render")
+
+	// 5. Once a newer render succeeds for the same block, it becomes the latest fallback.
+	k3 := vis_key("spec", "Agent flow v3", "Section v3", context.temp_allocator)
+	testing.expect(t, claim_vis(db, k3, "spec", "Agent flow v3", bk0))
+	r3, _ := get_vis(db, k3, context.temp_allocator)
+	testing.expect(t, finish_vis(db, k3, "V3 -> Render", "ready", r3.updated_at))
+	fb_v3, ok_v3 := get_latest_vis_for_block(db, bk0, context.temp_allocator)
+	testing.expect(t, ok_v3)
+	testing.expect_value(t, fb_v3.key, k3)
+	testing.expect_value(t, fb_v3.source, "V3 -> Render")
 }
 
 @(test)

@@ -254,7 +254,7 @@ write_other_work :: proc(sb: ^strings.Builder, db: ^vault.DB, exclude: i64) {
 
 @(private)
 vis_claim_key :: proc(page, sec_key: string, fence_idx: int, allocator := context.temp_allocator) -> string {
-	return fmt.aprintf("vis:%s:%d:%s", page, fence_idx, sec_key, allocator = allocator)
+	return vault.vis_block_key(page, sec_key, fence_idx, allocator)
 }
 
 @(private)
@@ -318,9 +318,9 @@ claim_next_vis :: proc(p: ^Pool, db: ^vault.DB, agent_name: string, allocator :=
 			existing, has = vault.get_vis(db, key, context.temp_allocator)
 			claimed := false
 			if !has {
-				claimed = vault.claim_vis(db, key, pg.slug, f.prompt)
+				claimed = vault.claim_vis(db, key, pg.slug, f.prompt, claim)
 			} else if existing.status == "stale" {
-				claimed = vault.claim_stale_vis(db, key)
+				claimed = vault.claim_stale_vis(db, key, claim)
 			}
 			if !claimed {
 				vault.release_claim(db, claim)

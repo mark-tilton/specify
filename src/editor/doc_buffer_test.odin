@@ -422,19 +422,24 @@ test_vis_replacement_and_cursor_restore :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(fences), 1)
 	f := fences[0]
 
-	// Ready/stale/pending-with-source vis replaces the block when cursor is outside the fence.
+	// Any status with a render (current or previous fallback: ready, stale, pending, failed, none)
+	// keeps the visualization in place when the cursor is outside the fence.
 	testing.expect(t, vis_block_should_replace("ready", "A -> B", page, 0, f))
 	testing.expect(t, vis_block_should_replace("stale", "A -> B", page, 0, f))
 	testing.expect(t, vis_block_should_replace("pending", "A -> B", page, f.end, f))
-	// Pending-without-source/failed/none vis does not replace the block.
+	testing.expect(t, vis_block_should_replace("failed", "A -> B", page, 0, f))
+	testing.expect(t, vis_block_should_replace("none", "A -> B", page, 0, f))
+	// Without a render source, none of pending/failed/none replaces the code block.
 	testing.expect(t, !vis_block_should_replace("pending", "", page, 0, f))
-	testing.expect(t, !vis_block_should_replace("failed", "A -> B", page, 0, f))
+	testing.expect(t, !vis_block_should_replace("failed", "", page, 0, f))
 	testing.expect(t, !vis_block_should_replace("none", "", page, 0, f))
 
-	// Cursor anywhere on the vis fence restores the code block (regardless of editor mode).
+	// Cursor anywhere on the vis fence restores the code block (regardless of editor mode or status).
 	testing.expect(t, !vis_block_should_replace("ready", "A -> B", page, f.start, f))
 	testing.expect(t, !vis_block_should_replace("ready", "A -> B", page, f.start + 10, f))
 	testing.expect(t, !vis_block_should_replace("ready", "A -> B", page, f.closing_line, f))
+	testing.expect(t, !vis_block_should_replace("none", "A -> B", page, f.start + 10, f))
+	testing.expect(t, !vis_block_should_replace("failed", "A -> B", page, f.start + 10, f))
 
 	// EOF fence with no trailing newline: cursor at len(text) (e.g. `A` on closing ```) still counts as on the fence.
 	eof_page := "```vis\nflow\n```"

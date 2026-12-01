@@ -717,17 +717,25 @@ refresh_vis :: proc(app: ^App_State, pane_w: f32) {
 	m_small := app.renderer.atlas.metrics[.Small]
 	card_w := vis_card_width(pane_w, &app.renderer)
 	app.vis_edit_fence_start = -1
+	sec_fence_counts := make(map[string]int, 4, context.temp_allocator)
 	for f in fences {
 		v := Vis_View{fence = f, status = "none"}
+		sec_key := ""
 		sec_text := ""
-		if i := vault.section_at(secs[:], f.start); i >= 0 do sec_text = text[secs[i].start:secs[i].end]
+		if i := vault.section_at(secs[:], f.start); i >= 0 {
+			sec_key = secs[i].key
+			sec_text = text[secs[i].start:secs[i].end]
+		}
+		fence_idx := sec_fence_counts[sec_key]
+		sec_fence_counts[sec_key] = fence_idx + 1
 		key := vault.vis_key(app.buf.slug, f.prompt, sec_text, context.temp_allocator)
 		if row, ok := vault.get_vis(app.db, key, a); ok {
 			v.status = row.status
 			v.source = row.source
 		}
-		if len(v.source) == 0 {
-			if prev, ok := vault.get_latest_vis_for_prompt(app.db, app.buf.slug, f.prompt, a); ok do v.source = prev.source
+		if len(strings.trim_space(v.source)) == 0 {
+			block_key := vault.vis_block_key(app.buf.slug, sec_key, fence_idx, context.temp_allocator)
+			if prev, ok := vault.get_latest_vis_for_block(app.db, block_key, a); ok do v.source = prev.source
 		}
 		v.kind = editor.detect_vis_kind(v.source)
 		v.media_w, v.media_h = vis_media_dims(app, v.kind, v.source)
