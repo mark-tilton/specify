@@ -217,10 +217,17 @@ land_work_worktree :: proc(pool: ^Pool, agent_name: string, stop_flag: ^bool, ta
 	}
 	ahead, parsed := strconv.parse_int(strings.trim_space(cnt_out))
 	if !parsed do return .Failed, fmt.tprintf("couldn't parse rev-list count '%s'", strings.trim_space(cnt_out))
-	if ahead == 0 do return .Landed, ""
+	if ahead == 0 {
+		sync.mutex_lock(&pool.land_mu)
+		defer sync.mutex_unlock(&pool.land_mu)
+		if sync.atomic_load(stop_flag) do return .Cancelled, ""
+		no_stop := false
+		return .Landed, push_origin(target_repo, agent_name, &no_stop)
+	}
 
-	// Landings into one repo happen one at a time, and the merge/build/rollback
-	// sequence ignores cancellation so the repo is never left half-merged.
+	// Landings into one repo happen one at a time, and the merge/build/rollback/push
+	// sequence ignores cancellation so the repo is never left half-merged and a
+	// hot-reload triggered by build_specify doesn't kill the push.
 	sync.mutex_lock(&pool.land_mu)
 	defer sync.mutex_unlock(&pool.land_mu)
 	if sync.atomic_load(stop_flag) do return .Cancelled, ""
@@ -256,14 +263,17 @@ land_work_worktree :: proc(pool: ^Pool, agent_name: string, stop_flag: ^bool, ta
 			return .Build_Failed, build_err
 		}
 	}
-	push_origin(target_repo, agent_name, stop_flag)
-	return .Landed, ""
+	push_err := push_origin(target_repo, agent_name, &no_stop)
+	return .Landed, push_err
 }
 
-// Pushes HEAD to `origin` when the repo has an `origin` remote configured.
-// Push failures are logged and do not undo an already-landed commit.
 @(private)
-push_origin :: proc(target_repo, agent_name: string, stop_flag: ^bool) {
+ORIGIN_PUSH_BRANCH :: "HEAD"
+
+// Pushes ORIGIN_PUSH_BRANCH to `origin` when the repo has an `origin` remote configured.
+// Returns an error message on failure (also logged) without undoing an already-landed commit.
+@(private)
+push_origin :: proc(target_repo, agent_name: string, stop_flag: ^bool) -> string {
 	url_out, _, url_code, url_cancelled, url_ok := run_cmd_cancelable(
 		target_repo,
 		stop_flag,
@@ -271,20 +281,23 @@ push_origin :: proc(target_repo, agent_name: string, stop_flag: ^bool) {
 		context.temp_allocator,
 	)
 	if url_cancelled || !url_ok || url_code != 0 || len(strings.trim_space(url_out)) == 0 {
-		return
+		return ""
 	}
 	p_out, p_err, p_code, p_cancelled, p_ok := run_cmd_cancelable(
 		target_repo,
 		stop_flag,
-		[]string{"git", "push", "origin", "HEAD"},
+		[]string{"git", "push", "origin", ORIGIN_PUSH_BRANCH},
 		context.temp_allocator,
 	)
-	if p_cancelled do return
+	if p_cancelled do return ""
 	if !p_ok || p_code != 0 {
 		msg := strings.trim_space(p_err)
 		if len(msg) == 0 do msg = strings.trim_space(p_out)
-		log_agent_error(agent_name, fmt.tprintf("git push origin HEAD failed in %s: %s", target_repo, msg))
+		err := fmt.tprintf("git push origin %s failed in %s: %s", ORIGIN_PUSH_BRANCH, target_repo, msg)
+		log_agent_error(agent_name, err)
+		return err
 	}
+	return ""
 }
 
 // Rebuilds shaders (when they changed since `pre_head`) and the app, which the host hot-reloads.

@@ -703,10 +703,12 @@ run_job :: proc(slot: ^Work_Slot, db: ^vault.DB, job: vault.Job) {
 	// Other work may land first. When this branch no longer merges or builds on top of
 	// it, the agent integrates the new code in its worktree and the landing is retried,
 	// until it lands, the agent can't integrate, or the user stops it.
+	push_err := ""
 	for {
 		result, detail := land_work_worktree(p, slot.name, &slot.stop_flag, job.target_repo, is_specify, wt, branch, msg)
 		switch result {
 		case .Landed:
+			push_err = detail
 		case .Cancelled:
 			preserve = !stop_or_requeue_job(slot, db, job)
 			return
@@ -740,6 +742,9 @@ run_job :: proc(slot: ^Work_Slot, db: ^vault.DB, job: vault.Job) {
 	}
 	if id := job_thread_id(db, job.id); id > 0 {
 		vault.add_message(db, id, slot.name, "agent", fmt.tprintf("Landed: %s", summary))
+		if len(push_err) > 0 {
+			vault.add_message(db, id, slot.name, "agent", push_err)
+		}
 		vault.set_thread_awaiting(db, id, true)
 	}
 }
