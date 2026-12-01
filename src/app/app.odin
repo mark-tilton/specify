@@ -1280,21 +1280,110 @@ jump_to_thread :: proc(app: ^App_State, host: ^shared.Host_API, delta: int) {
 }
 
 @(private)
+card_anchor_range :: proc(text: string, secs: []vault.Section, slug: string, cm: vault.Card) -> (start, end: int, ok: bool) {
+	if cm.page != slug do return 0, 0, false
+	ss, se := 0, len(text)
+	has_sec := false
+	if len(cm.section) > 0 {
+		if si := vault.find_section(secs, cm.section); si >= 0 {
+			ss, se = secs[si].start, secs[si].end
+			has_sec = true
+		}
+	}
+	if len(strings.trim_space(cm.quote)) > 0 {
+		if qs, qe, qok := vault.find_quote(text, cm.quote, ss, se); qok {
+			return qs, qe, true
+		}
+	}
+	if has_sec do return ss, ss, true
+	return 0, 0, false
+}
+
+// Scrolls the editor so the currently highlighted panel card's quote (and its inline diff,
+// when active) is vertically centered, or top-aligned if taller than the viewport.
+@(private)
+center_highlighted_card :: proc(app: ^App_State, host: ^shared.Host_API, fallback := Anchor{}, has_fallback := false) {
+	_, _, pw, ph := editor_pane_bounds(app, host)
+	text := editor.buffer_text(&app.buf)
+	secs := vault.parse_sections(text, context.temp_allocator)
+	anchors := compute_anchors(app, secs[:])
+
+	has_sel := false
+	for a in anchors {
+		if app.threads_cache[a.thread].id == app.selected_thread {
+			has_sel = true
+			break
+		}
+	}
+	if !has_sel && len(anchors) > 0 {
+		ordered := ordered_anchors(anchors[:])
+		app.selected_thread = app.threads_cache[ordered[0].thread].id
+	}
+	sync_panel_thread_state(app)
+	if app.cards_for != app.selected_thread {
+		app.cards_cache = vault.list_cards(app.db, app.selected_thread, virtual.arena_allocator(&app.cache_arena))
+		app.cards_for = app.selected_thread
+	}
+	if app.panel_section_sel < 0 {
+		app.panel_section_sel = live_card_idx(app)
+		app.panel_scroll_to_sel = true
+	}
+
+	if editor.buffer_needs_layout(&app.buf, pw) do editor.buffer_relayout(&app.buf, &app.renderer, pw)
+	diff, has_diff := active_diff_preview(app, &app.renderer, pw, ph, text, anchors[:])
+	diff_collapse := diff_collapsed_block(diff, has_diff)
+	if app.buf.collapsed_block.active && app.buf.collapsed_block != diff_collapse {
+		sync_buffer_gaps(app, false, 0, 0, {})
+		editor.buffer_relayout(&app.buf, &app.renderer, pw)
+	}
+	diff_gap_h := diff_extra_height(&app.buf, diff, has_diff)
+	sync_buffer_gaps(app, has_diff, diff.anchor_last_line, diff_gap_h, diff_collapse)
+	if editor.buffer_needs_layout(&app.buf, pw) do editor.buffer_relayout(&app.buf, &app.renderer, pw)
+
+	center_diff := proc(buf: ^editor.Doc_Buffer, txt: string, d: Active_Diff_Preview, gap_h, view_h: f32) {
+		if d.layout.insertion_only {
+			editor.buffer_center_range(buf, d.anchor_last_line, d.end, view_h, extra_bottom = gap_h)
+		} else {
+			_, last_end := editor.hard_line_range_at(txt, d.anchor_last_line)
+			editor.buffer_center_range(buf, d.anchor_first_line, max(last_end, d.anchor_last_line + 1), view_h, extra_bottom = gap_h)
+		}
+	}
+
+	cm, has_cm := focused_card(app)
+	card_has_no_loc := has_cm && len(cm.page) == 0 && len(cm.quote) == 0 && len(cm.section) == 0
+	if has_diff && (!has_cm || diff.card_id == cm.id || card_has_no_loc) {
+		center_diff(&app.buf, text, diff, diff_gap_h, ph)
+		return
+	}
+	if has_cm {
+		if cs, ce, cok := card_anchor_range(text, secs[:], app.buf.slug, cm); cok {
+			editor.buffer_center_range(&app.buf, cs, ce, ph)
+			return
+		}
+	}
+	if has_diff {
+		center_diff(&app.buf, text, diff, diff_gap_h, ph)
+		return
+	}
+	if has_fallback {
+		editor.buffer_center_range(&app.buf, fallback.start, fallback.end, ph)
+		return
+	}
+	for a in anchors {
+		if app.threads_cache[a.thread].id == app.selected_thread {
+			editor.buffer_center_range(&app.buf, a.start, a.end, ph)
+			return
+		}
+	}
+}
+
+@(private)
 select_anchor :: proc(app: ^App_State, host: ^shared.Host_API, a: Anchor) {
 	app.selected_thread = app.threads_cache[a.thread].id
 	sync_panel_thread_state(app)
 	editor.buffer_jump_to(&app.buf, a.start)
 	app.panel_open = true
-	_, _, pw, ph := editor_pane_bounds(app, host)
-	text := editor.buffer_text(&app.buf)
-	anchors := [1]Anchor{a}
-	if editor.buffer_needs_layout(&app.buf, pw) do editor.buffer_relayout(&app.buf, &app.renderer, pw)
-	diff, has_diff := active_diff_preview(app, &app.renderer, pw, ph, text, anchors[:])
-	diff_collapse := diff_collapsed_block(diff, has_diff)
-	diff_gap_h := diff_extra_height(&app.buf, diff, has_diff)
-	sync_buffer_gaps(app, has_diff, diff.anchor_last_line, diff_gap_h, diff_collapse)
-	if editor.buffer_needs_layout(&app.buf, pw) do editor.buffer_relayout(&app.buf, &app.renderer, pw)
-	editor.buffer_ensure_range_visible(&app.buf, a.start, a.end, ph, extra_bottom = diff_gap_h)
+	center_highlighted_card(app, host, fallback = a, has_fallback = true)
 }
 
 @(private)
@@ -1566,6 +1655,8 @@ app_event :: proc "c" (state: rawptr, host: ^shared.Host_API, event: ^sdl.Event)
 		}
 		if app.panel_open && mx >= host.logical_w - effective_panel_width(app, host) {
 			if app.buf.mode != .Normal do set_mode(app, .Normal)
+			was_focused := app.focus == .Panel
+			prev_sel := app.panel_section_sel
 			app.focus = .Panel
 			sync_panel_thread_state(app)
 			if point_in_rect(mx, my, app.btn_thread_prev) {
@@ -1580,6 +1671,7 @@ app_event :: proc "c" (state: rawptr, host: ^shared.Host_API, event: ^sdl.Event)
 				app.panel_section_sel = panel_bottom_input_idx(app)
 				app.panel_mode = .Bottom_Input
 				app.compose_mode = .Reply
+				if !was_focused || app.panel_section_sel != prev_sel do center_highlighted_card(app, host)
 				return
 			}
 			if app.question_card_idx >= 0 && app.question_card_idx < panel_card_count(app) {
@@ -1590,6 +1682,7 @@ app_event :: proc "c" (state: rawptr, host: ^shared.Host_API, event: ^sdl.Event)
 						app.panel_mode = .In_Section
 						app.question_item_sel = opt.opt_idx
 						app.question_chosen_opt = app.question_chosen_opt == opt.opt_idx ? -1 : opt.opt_idx
+						if !was_focused || app.panel_section_sel != prev_sel do center_highlighted_card(app, host)
 						return
 					}
 				}
@@ -1598,6 +1691,7 @@ app_event :: proc "c" (state: rawptr, host: ^shared.Host_API, event: ^sdl.Event)
 					app.panel_section_sel = app.question_card_idx
 					app.question_item_sel = len(opts)
 					app.panel_mode = .Question_Input
+					if !was_focused || app.panel_section_sel != prev_sel do center_highlighted_card(app, host)
 					return
 				}
 			}
@@ -1608,6 +1702,7 @@ app_event :: proc "c" (state: rawptr, host: ^shared.Host_API, event: ^sdl.Event)
 					break
 				}
 			}
+			if !was_focused || app.panel_section_sel != prev_sel do center_highlighted_card(app, host)
 			return
 		}
 		app.focus = .Editor
@@ -1902,6 +1997,7 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 			app.panel_open = true
 			app.focus = .Panel
 			app.panel_mode = .Sections
+			center_highlighted_card(app, host)
 		case sdl.K_SPACE:
 			app.focus = .Editor
 			app.pending_key = .Leader
@@ -1983,18 +2079,24 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 				app.focus = .Editor
 			case sdl.K_J, sdl.K_DOWN:
 				if _, _, ok := thread_by_id(app, app.selected_thread); ok {
+					prev := app.panel_section_sel
 					app.panel_section_sel = min(app.panel_section_sel + 1, bottom_idx)
 					app.panel_scroll_to_sel = true
+					if app.panel_section_sel != prev do center_highlighted_card(app, host)
 				}
 			case sdl.K_K, sdl.K_UP:
 				if _, _, ok := thread_by_id(app, app.selected_thread); ok {
+					prev := app.panel_section_sel
 					app.panel_section_sel = max(app.panel_section_sel - 1, 0)
 					app.panel_scroll_to_sel = true
+					if app.panel_section_sel != prev do center_highlighted_card(app, host)
 				}
 			case sdl.K_G:
 				if _, _, ok := thread_by_id(app, app.selected_thread); ok {
+					prev := app.panel_section_sel
 					app.panel_section_sel = shift ? bottom_idx : 0
 					app.panel_scroll_to_sel = true
+					if app.panel_section_sel != prev do center_highlighted_card(app, host)
 				}
 			case sdl.K_I:
 				if _, _, ok := thread_by_id(app, app.selected_thread); ok {
@@ -2030,12 +2132,14 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 					refresh_caches(app)
 					app.panel_section_sel = live_card_idx(app)
 					app.panel_scroll_to_sel = true
+					center_highlighted_card(app, host)
 				}
 			case sdl.K_N:
 				if cm, ok := focused_card(app); ok && card_no(app, cm) {
 					refresh_caches(app)
 					app.panel_section_sel = live_card_idx(app)
 					app.panel_scroll_to_sel = true
+					center_highlighted_card(app, host)
 				}
 			case sdl.K_X:
 				if _, _, ok := thread_by_id(app, app.selected_thread); ok {
@@ -2073,7 +2177,8 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 
 	_, _, pw, ph := editor_pane_bounds(app, host)
 	if editor.buffer_needs_layout(b, pw) do editor.buffer_relayout(b, &app.renderer, pw)
-	defer ensure_cursor_visible(app, pw, ph)
+	keep_scroll := false
+	defer if app.focus == .Editor && !keep_scroll do ensure_cursor_visible(app, pw, ph)
 
 	if app.leap_active {
 		switch key {
@@ -2124,7 +2229,7 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 	if app.pending_key != .None {
 		pk := app.pending_key
 		app.pending_key = .None
-		handle_pending(app, host, pk, key, shift)
+		keep_scroll = handle_pending(app, host, pk, key, shift)
 		return
 	}
 
@@ -2330,6 +2435,7 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 		app.panel_open = true
 		app.focus = .Panel
 		app.panel_mode = .Sections
+		center_highlighted_card(app, host)
 	}
 	if enter_insert {
 		app.suppress_next_text_input = true
@@ -2339,10 +2445,11 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 }
 
 @(private)
-handle_pending :: proc(app: ^App_State, host: ^shared.Host_API, pk: Pending_Key, key: sdl.Keycode, shift: bool) {
+handle_pending :: proc(app: ^App_State, host: ^shared.Host_API, pk: Pending_Key, key: sdl.Keycode, shift: bool) -> bool {
 	b := &app.buf
 	change := false // a `c` operator ran: now in Insert mode
 	edited := false
+	keep_scroll := false
 	switch pk {
 	case .None:
 	case .Leader:
@@ -2368,6 +2475,7 @@ handle_pending :: proc(app: ^App_State, host: ^shared.Host_API, pk: Pending_Key,
 				app.panel_open = true
 				app.focus = .Panel
 				app.panel_mode = .Sections
+				center_highlighted_card(app, host)
 			} else {
 				app.panel_open = false
 				stop_panel_resize(app)
@@ -2391,6 +2499,7 @@ handle_pending :: proc(app: ^App_State, host: ^shared.Host_API, pk: Pending_Key,
 			editor.buffer_jump_heading(b, delta)
 		case sdl.K_C:
 			jump_to_thread(app, host, delta)
+			keep_scroll = true
 		}
 	case .D:
 		if key == sdl.K_D {
@@ -2435,6 +2544,7 @@ handle_pending :: proc(app: ^App_State, host: ^shared.Host_API, pk: Pending_Key,
 		edited = true
 	}
 	if edited do after_edit(app, host)
+	return keep_scroll
 }
 
 @(private)

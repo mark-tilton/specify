@@ -411,6 +411,29 @@ buffer_ensure_range_visible :: proc(b: ^Doc_Buffer, start, end: int, view_h: f32
 	b.scroll_y = clamp(b.scroll_y, 0, max(b.total_height - view_h, 0))
 }
 
+// Scrolls so [start, end] (plus extra_bottom, e.g. an inline diff below the range) is
+// vertically centered in the viewport, or top-aligned when it is taller than the viewport.
+buffer_center_range :: proc(b: ^Doc_Buffer, start, end: int, view_h: f32, extra_bottom: f32 = 0) {
+	s_idx, _ := visual_pos(b, start)
+	if s_idx < 0 do return
+	e_idx := s_idx
+	if end > start {
+		e_idx, _ = visual_pos(b, end - 1)
+		if e_idx < s_idx do e_idx = s_idx
+	}
+	top := b.lines[s_idx]
+	bot := b.lines[e_idx]
+	y0 := top.y
+	y1 := bot.y + bot.h + extra_bottom
+	range_h := y1 - y0
+	if range_h <= view_h {
+		b.scroll_y = y0 - (view_h - range_h) * 0.5
+	} else {
+		b.scroll_y = y0 - PAD_TOP
+	}
+	b.scroll_y = clamp(b.scroll_y, 0, max(b.total_height - view_h, 0))
+}
+
 buffer_ensure_cursor_visible :: proc(b: ^Doc_Buffer, view_h: f32) {
 	buffer_ensure_range_visible(b, b.cursor, b.cursor, view_h)
 }

@@ -195,6 +195,62 @@ test_ensure_range_visible :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_center_range :: proc(t: ^testing.T) {
+	sb := strings.builder_make(context.temp_allocator)
+	for _ in 0 ..< 60 {
+		strings.write_string(&sb, "line\n")
+	}
+	b := make_buf(strings.to_string(sb))
+	defer free_buf(b)
+
+	view_h := f32(200) // 10 lines at 20px each
+
+	// Centering a range in the middle of the document puts its midpoint at scroll_y + view_h / 2.
+	s_off := b.lines[30].byte_start
+	e_off := b.lines[32].byte_end
+	buffer_center_range(b, s_off, e_off, view_h)
+	mid_y := (b.lines[30].y + b.lines[32].y + b.lines[32].h) * 0.5
+	testing.expect_value(t, b.scroll_y, mid_y - view_h * 0.5)
+
+	// Centering with extra_bottom (inline diff) centers the combined quote + diff height.
+	buffer_center_range(b, s_off, e_off, view_h, extra_bottom = 40)
+	diff_mid_y := (b.lines[30].y + b.lines[32].y + b.lines[32].h + 40) * 0.5
+	testing.expect_value(t, b.scroll_y, diff_mid_y - view_h * 0.5)
+
+	// Range near the top clamps scroll_y to 0.
+	buffer_center_range(b, b.lines[0].byte_start, b.lines[1].byte_end, view_h)
+	testing.expect_value(t, b.scroll_y, f32(0))
+
+	// Range taller than the viewport stays top-aligned at y0 - PAD_TOP.
+	tall_s := b.lines[25].byte_start
+	tall_e := b.lines[45].byte_end
+	buffer_center_range(b, tall_s, tall_e, view_h)
+	testing.expect_value(t, b.scroll_y, b.lines[25].y - PAD_TOP)
+
+	// Short range whose inline diff makes it taller than the viewport also top-aligns.
+	buffer_center_range(b, s_off, e_off, view_h, extra_bottom = 250)
+	testing.expect_value(t, b.scroll_y, b.lines[30].y - PAD_TOP)
+
+	// Collapsed diff block: centered when it fits, top-aligned when taller than viewport.
+	b.collapsed_block = Collapsed_Block{
+		active     = true,
+		start_line = b.lines[20].hard_start,
+		end_line   = b.lines[40].hard_start,
+		height     = 100,
+	}
+	buffer_relayout(b, fake_renderer(), 600)
+	cs := b.lines[20].byte_start
+	ce := b.lines[40].byte_end
+	buffer_center_range(b, cs, ce, view_h)
+	testing.expect_value(t, b.scroll_y, b.lines[20].y - (view_h - 100) * 0.5)
+
+	b.collapsed_block.height = 300
+	buffer_relayout(b, fake_renderer(), 600)
+	buffer_center_range(b, cs, ce, view_h)
+	testing.expect_value(t, b.scroll_y, b.lines[20].y - PAD_TOP)
+}
+
+@(test)
 test_visual_charwise_ops :: proc(t: ^testing.T) {
 	b := make_buf("hello world")
 	defer free_buf(b)
