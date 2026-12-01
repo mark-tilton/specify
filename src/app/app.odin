@@ -162,6 +162,7 @@ App_State :: struct {
 	threads_cache:           [dynamic]vault.Thread_View,
 	cards_cache:            [dynamic]vault.Card,
 	agents_cache:             [dynamic]vault.Agent_Record,
+	owned_cache:              [dynamic]vault.Thread_View, // every open thread, for the agents that own them
 	usage_cache:              [dynamic]vault.Provider_Usage_Summary,
 	reports_cache:            [dynamic]vault.Report,
 	jobs_cache:               [dynamic]vault.Job,
@@ -479,6 +480,7 @@ refresh_caches :: proc(app: ^App_State) {
 	app.pages_cache = vault.list_pages(app.root, a)
 	app.threads_cache = vault.list_open_threads(app.db, app.buf.slug, a)
 	app.agents_cache = vault.list_agents(app.db, a)
+	app.owned_cache = vault.list_open_threads(app.db, "", a)
 	app.usage_cache = vault.list_provider_usage(app.db, a)
 	app.reports_cache = vault.list_active_reports(app.db, a)
 	app.jobs_cache = vault.list_jobs(app.db, 8, a)
@@ -1175,7 +1177,7 @@ next_card_idx :: proc(app: ^App_State) -> int {
 has_active_thread_agents :: proc(app: ^App_State) -> bool {
 	if !app.panel_open || app.selected_thread == 0 do return false
 	for ag in app.agents_cache {
-		if ag.state != "looking" && ag.thread_id == app.selected_thread do return true
+		if ag.thread_id == app.selected_thread do return true
 	}
 	if v, _, ok := thread_by_id(app, app.selected_thread); ok && v.awaiting_agent do return true
 	return false
@@ -3013,7 +3015,7 @@ agent_state_color :: proc(state: string) -> ui.Color {
 	case "reviewing":    return ui.COL_ONI_VIOLET
 	case "implementing": return ui.COL_SURIMI_ORANGE
 	case "drawing":      return ui.COL_WAVE_AQUA
-	case "looking":      return ui.COL_FUJI_GRAY
+	case "owning":       return ui.COL_FUJI_GRAY
 	}
 	return ui.COL_SPRING_BLUE
 }
@@ -3073,7 +3075,7 @@ render_page :: proc(
 	// Sections agents are working on, keyed by heading line.
 	working := make(map[int]ui.Color, 4, context.temp_allocator)
 	for ag in app.agents_cache {
-		if ag.state == "looking" || ag.page != b.slug do continue
+		if ag.page != b.slug do continue
 		if i := vault.find_section(secs, ag.section); i >= 0 do working[secs[i].start] = agent_state_color(ag.state)
 	}
 
@@ -3443,16 +3445,25 @@ render_vis_cards :: proc(app: ^App_State, r: ^ui.Renderer, px, py, pw, ph: f32) 
 }
 
 @(private)
+owns_open_thread :: proc(app: ^App_State, name: string) -> bool {
+	for v in app.owned_cache do if v.agent == name do return true
+	return false
+}
+
+@(private)
 render_explorer_agent :: proc(r: ^ui.Renderer, w: f32, y: ^f32, ag: vault.Agent_Record) {
 	m_sm := r.atlas.metrics[.Small]
 	name_x := 12 + m_sm.cell_w + 6
 	col := agent_state_color(ag.state)
-	ui.draw_text(r, 12, y^, ag.state == "looking" ? "○" : "●", col, .Small)
-	ui.draw_text(r, name_x, y^, ag.name, ag.state == "looking" ? ui.COL_OLD_WHITE : ui.COL_FUJI_WHITE, .Small)
-	badge := agent_model_badge(ag.model)
-	ui.draw_text(r, w - ui.measure_text(r, badge, .Small) - 12, y^, badge, ui.COL_FUJI_GRAY, .Small)
+	idle := ag.state == "owning"
+	ui.draw_text(r, 12, y^, idle ? "○" : "●", col, .Small)
+	ui.draw_text(r, name_x, y^, ag.name, idle ? ui.COL_OLD_WHITE : ui.COL_FUJI_WHITE, .Small)
+	if len(ag.model) > 0 {
+		badge := agent_model_badge(ag.model)
+		ui.draw_text(r, w - ui.measure_text(r, badge, .Small) - 12, y^, badge, ui.COL_FUJI_GRAY, .Small)
+	}
 	y^ += m_sm.line_height
-	if ag.state != "looking" && len(ag.status) > 0 {
+	if len(ag.status) > 0 {
 		max_chars := max(int((w - name_x - 12) / max(m_sm.cell_w, 1.0)), 8)
 		ui.draw_text(r, name_x, y^, truncate(ag.status, max_chars), col, .Small)
 		y^ += m_sm.line_height
@@ -3465,8 +3476,8 @@ render_explorer_work_agent :: proc(app: ^App_State, r: ^ui.Renderer, w: f32, y: 
 	m_sm := r.atlas.metrics[.Small]
 	name_x := 12 + m_sm.cell_w + 6
 	col := agent_state_color(ag.state)
-	ui.draw_text(r, 12, y^, ag.state == "looking" ? "○" : "●", col, .Small)
-	ui.draw_text(r, name_x, y^, ag.name, ag.state == "looking" ? ui.COL_OLD_WHITE : ui.COL_FUJI_WHITE, .Small)
+	ui.draw_text(r, 12, y^, "●", col, .Small)
+	ui.draw_text(r, name_x, y^, ag.name, ui.COL_FUJI_WHITE, .Small)
 
 	stop_label := "Stop"
 	sw := ui.measure_text(r, stop_label, .Small) + 10
@@ -3519,8 +3530,11 @@ render_explorer :: proc(app: ^App_State, r: ^ui.Renderer, h: f32) {
 	clear(&app.work_stop_btns)
 	y := f32(14)
 
+	// Spec agents: every thread owner, working or waiting between turns, plus any agent
+	// mid-call that owns no thread yet (reading the spec or triaging a report).
 	spec_n := 0
-	for ag in app.agents_cache do if ag.role == "review" do spec_n += 1
+	for ag in app.agents_cache do if ag.role == "review" && !owns_open_thread(app, ag.name) do spec_n += 1
+	for v in app.owned_cache do if len(v.agent) > 0 do spec_n += 1
 	spec_paused := agent.pool_spec_paused(&app.pool)
 	bh := m_sm.line_height + 2
 	ui.draw_text(r, 12, y, fmt.tprintf("SPEC AGENTS (%d)", spec_n), ui.COL_FUJI_GRAY, .Small)
@@ -3536,9 +3550,28 @@ render_explorer :: proc(app: ^App_State, r: ^ui.Renderer, h: f32) {
 		y += m_sm.line_height + 2
 	}
 	for ag in app.agents_cache {
-		if ag.role == "review" {
+		if ag.role == "review" && !owns_open_thread(app, ag.name) {
 			render_explorer_agent(r, w, &y, ag)
 		}
+	}
+	for v in app.owned_cache {
+		if len(v.agent) == 0 do continue
+		running := false
+		for ag in app.agents_cache {
+			if ag.role == "review" && ag.name == v.agent {
+				render_explorer_agent(r, w, &y, ag)
+				running = true
+				break
+			}
+		}
+		if running do continue
+		status := fmt.tprintf("“%s”", v.title)
+		switch {
+		case v.needs_you > 0: status = fmt.tprintf("%s · %d for you", status, v.needs_you)
+		case v.in_progress:   status = fmt.tprintf("%s · work running", status)
+		case v.awaiting_agent: status = fmt.tprintf("%s · turn queued", status)
+		}
+		render_explorer_agent(r, w, &y, vault.Agent_Record{name = v.agent, state = "owning", status = status})
 	}
 
 	work_n := 0
@@ -3805,7 +3838,7 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 	// Collect agents actively working on this thread.
 	working_agents := make([dynamic]vault.Agent_Record, 0, 4, context.temp_allocator)
 	for ag in app.agents_cache {
-		if ag.state != "looking" && ag.thread_id == tv.id {
+		if ag.thread_id == tv.id {
 			append(&working_agents, ag)
 		}
 	}
@@ -4192,7 +4225,7 @@ render_status_bar :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_A
 
 	busy := make([dynamic]string, 0, 4, context.temp_allocator)
 	for ag in app.agents_cache {
-		if ag.state != "looking" do append(&busy, ag.name)
+		append(&busy, ag.name)
 	}
 	if len(busy) > 0 {
 		lx += ui.draw_text(r, lx, ty_sm, fmt.tprintf("● %s", strings.join(busy[:], ", ", context.temp_allocator)), ui.COL_SPRING_BLUE, .Small) + 12
