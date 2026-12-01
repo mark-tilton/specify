@@ -158,7 +158,6 @@ App_State :: struct {
 	agents_cache:             [dynamic]vault.Agent_Record,
 	owned_cache:              [dynamic]vault.Thread_View, // every open thread, for the agents that own them
 	usage_cache:              [dynamic]vault.Provider_Usage_Summary,
-	reports_cache:            [dynamic]vault.Report,
 	jobs_cache:               [dynamic]vault.Job,
 	counts_cache:             [dynamic]vault.Page_Count,
 	headings_cache:           [dynamic]Picker_Entry,
@@ -219,9 +218,6 @@ App_State :: struct {
 	picker_buf:               [256]u8,
 	picker_len:               i32,
 	picker_sel:               i32,
-	capture_open:             bool,
-	capture_buf:              [2048]u8,
-	capture_len:              i32,
 
 	leap_active:              bool,
 	leap_search:              [2]u8,
@@ -498,7 +494,6 @@ refresh_caches :: proc(app: ^App_State) {
 	app.agents_cache = vault.list_agents(app.db, a)
 	app.owned_cache = vault.list_open_threads(app.db, "", a)
 	app.usage_cache = vault.list_provider_usage(app.db, a)
-	app.reports_cache = vault.list_active_reports(app.db, a)
 	app.jobs_cache = vault.list_jobs(app.db, 8, a)
 	app.counts_cache = vault.open_thread_counts(app.db, a)
 	app.cards_cache = vault.list_cards(app.db, app.selected_thread, a)
@@ -1687,7 +1682,7 @@ effective_panel_width :: proc(app: ^App_State, host: ^shared.Host_API) -> f32 {
 
 @(private)
 any_modal_open :: proc(app: ^App_State) -> bool {
-	return app.picker_open || app.global_search_open || app.cmd_open || app.search_open || app.capture_open || app.usage_open || app.help_open
+	return app.picker_open || app.global_search_open || app.cmd_open || app.search_open || app.usage_open || app.help_open
 }
 
 @(private)
@@ -1977,8 +1972,6 @@ app_event :: proc "c" (state: rawptr, host: ^shared.Host_API, event: ^sdl.Event)
 		case app.picker_open:
 			append_to_fixed_buf(app.picker_buf[:], &app.picker_len, txt)
 			app.picker_sel = 0
-		case app.capture_open:
-			append_to_fixed_buf(app.capture_buf[:], &app.capture_len, txt)
 		case app.focus == .Panel && app.panel_mode == .Bottom_Input:
 			append_to_fixed_buf(app.compose_buf[:], &app.compose_len, txt)
 		case app.focus == .Panel && app.panel_mode == .Question_Input:
@@ -2117,29 +2110,6 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 					set_toast(app, fmt.tprintf("pattern not found: %s", shared.get_fixed_str(app.search_buf[:], app.search_len)))
 				}
 			}
-		}
-		return
-	}
-
-	if app.capture_open {
-		switch key {
-		case sdl.K_ESCAPE:
-			app.capture_open = false
-		case sdl.K_BACKSPACE:
-			backspace_fixed_buf(app.capture_buf[:], &app.capture_len)
-		case sdl.K_RETURN, sdl.K_KP_ENTER:
-			if shift {
-				append_to_fixed_buf(app.capture_buf[:], &app.capture_len, "\n")
-				return
-			}
-			txt := strings.trim_space(shared.get_fixed_str(app.capture_buf[:], app.capture_len))
-			if len(txt) > 0 {
-				vault.add_report(app.db, txt)
-				set_toast(app, "reported — an agent will triage it")
-				refresh_caches(app)
-			}
-			app.capture_open = false
-			app.capture_len = 0
 		}
 		return
 	}
@@ -2765,10 +2735,6 @@ handle_pending :: proc(app: ^App_State, host: ^shared.Host_API, pk: Pending_Key,
 				stop_panel_resize(app)
 				app.focus = .Editor
 			}
-		case sdl.K_C:
-			app.capture_open = true
-			app.capture_len = 0
-			app.suppress_next_text_input = true
 		case sdl.K_SLASH:
 			if !shift do global_search_open_overlay(app)
 		case sdl.K_U:
@@ -2866,14 +2832,6 @@ execute_command :: proc(app: ^App_State, host: ^shared.Host_API, raw: string) {
 		editor.buffer_jump_bottom(&app.buf)
 	case "open", "o":
 		open_page(app, vault.slugify(arg, context.temp_allocator))
-	case "report", "r":
-		if len(arg) > 0 {
-			vault.add_report(app.db, arg)
-			set_toast(app, "reported — an agent will triage it")
-		} else {
-			app.capture_open = true
-			app.capture_len = 0
-		}
 	case "agents":
 		switch arg {
 		case "pause":  if !agent.pool_spec_paused(&app.pool) do toggle_spec_agents(app)
@@ -3256,7 +3214,6 @@ app_step :: proc "c" (state: rawptr, host: ^shared.Host_API) {
 	case app.global_search_open: render_global_search_float(app, r, host)
 	case app.cmd_open:           render_cmd_float(app, r, host)
 	case app.search_open:        render_search_float(app, r, host)
-	case app.capture_open:       render_capture_float(app, r, host)
 	case app.usage_open:         render_usage_float(app, r, host)
 	case app.help_open:          render_help_float(r, host)
 	}
@@ -3894,7 +3851,7 @@ render_explorer :: proc(app: ^App_State, r: ^ui.Renderer, h: f32) {
 	}
 
 	// Spec agents: every thread owner, working or waiting between turns, plus any agent
-	// mid-call that owns no thread yet (reading the spec or triaging a report).
+	// mid-call that owns no thread yet (reading the spec).
 	spec_paused := agent.pool_spec_paused(&app.pool)
 	bh := m_sm.line_height + 2
 	ui.draw_text(r, 12, y, fmt.tprintf("SPEC AGENTS (%d)", spec_n), ui.COL_FUJI_GRAY, .Small)
@@ -3988,26 +3945,6 @@ render_explorer :: proc(app: ^App_State, r: ^ui.Renderer, h: f32) {
 		ui.draw_text(r, 10, y + 1, truncate(fmt.tprintf("%s%s", active ? "▸ " : "· ", p.title), title_max_chars), text_col, active ? .Bold : .Regular)
 		append(&app.explorer_rows, Explorer_Row_Hit{item_idx = idx, page_idx = it.page_idx, y0 = y, y1 = y + row_h})
 		y += row_h
-	}
-
-	if len(app.reports_cache) > 0 {
-		y += 12
-		ui.draw_rect(r, 12, y, w - 24, 1, ui.COL_SUMI4)
-		y += 10
-		ui.draw_text(r, 12, y, "REPORTS", ui.COL_FUJI_GRAY, .Small)
-		y += m_sm.line_height + 4
-		for rep in app.reports_cache {
-			col := ui.COL_OLD_WHITE
-			label := rep.status
-			switch rep.status {
-			case "bug":         col = ui.COL_SURIMI_ORANGE
-			case "gap":         col = ui.COL_SPRING_BLUE
-			case "spec_change": col = ui.COL_CARP_YELLOW; label = "spec"
-			}
-			ui.draw_text(r, 12, y, truncate(fmt.tprintf("%s · %s", label, rep.body), max_sm_chars), col, .Small)
-			y += m_sm.line_height + 2
-			if y > h - 120 do break
-		}
 	}
 
 	if len(app.jobs_cache) > 0 {
@@ -4737,7 +4674,7 @@ render_cmd_float :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_AP
 	tw := ui.draw_text(r, fx + 12, fy + 10, fmt.tprintf(":%s", shared.get_fixed_str(app.cmd_buf[:], app.cmd_len)), ui.COL_SURIMI_ORANGE, .Regular)
 	ui.draw_rect(r, fx + 13 + tw, fy + 11, 2, m_reg.line_height - 2, ui.COL_SURIMI_ORANGE)
 	hint_chars := max(int((fw - 24) / max(m_sm.cell_w, 1.0)), 8)
-	ui.draw_text(r, fx + 12, fy + fh - m_sm.line_height - 6, truncate(":new <title>  :open <page>  :report <text>  :agents  :work  :backend  :rescout  :font  :q", hint_chars), ui.COL_FUJI_GRAY, .Small)
+	ui.draw_text(r, fx + 12, fy + fh - m_sm.line_height - 6, truncate(":new <title>  :open <page>  :agents  :work  :backend  :rescout  :font  :q", hint_chars), ui.COL_FUJI_GRAY, .Small)
 }
 
 @(private)
@@ -4880,21 +4817,6 @@ render_global_search_float :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shar
 }
 
 @(private)
-render_capture_float :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API) {
-	fw := min(f32(640), host.logical_w - 40)
-	fx := math.round((host.logical_w - fw) * 0.5)
-	fy := math.round(host.logical_h * 0.2)
-	txt := shared.get_fixed_str(app.capture_buf[:], app.capture_len)
-	lines := wrap_input_lines(r, fmt.tprintf("> %s", txt), fw - 24, .Regular)
-	fh := f32(72) + f32(clamp(len(lines), 1, 6)) * r.atlas.metrics[.Regular].line_height
-	ui.draw_box(r, fx, fy, fw, fh, ui.COL_SUMI0, ui.COL_SURIMI_ORANGE, 1)
-	ui.draw_text(r, fx + 12, fy + 8, "Report a problem — an agent checks it against your pages", ui.COL_SURIMI_ORANGE, .Small)
-	ui.draw_rect(r, fx + 1, fy + 28, fw - 2, 1, ui.COL_SUMI4)
-	_ = draw_wrapped_input_lines(r, fx + 12, fy + 36, fw - 24, lines[:], ui.COL_FUJI_WHITE, ui.COL_SURIMI_ORANGE, 6)
-	ui.draw_text(r, fx + 12, fy + fh - 22, "Enter: report   Shift+Enter: new line   Esc: cancel", ui.COL_FUJI_GRAY, .Small)
-}
-
-@(private)
 render_picker_float :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API) {
 	entries := picker_matches(app)
 	fw := min(f32(620), host.logical_w - 40)
@@ -4943,7 +4865,6 @@ render_help_float :: proc(r: ^ui.Renderer, host: ^shared.Host_API) {
 		{"panel: j/k  i  Space  Enter", "cards, open a question, select answer, send"},
 		{"panel: y / n / r / x / H L", "accept / reject the selected card, reply, dismiss thread, prev-next thread"},
 		{"panel: Ctrl+d / Ctrl+u", "scroll editor while in threads panel"},
-		{"<Space>c", "report a problem"},
 		{"<Space><Space>", "jump to a page or heading"},
 		{"<Space>e / <Space>E  <Space>u", "explorer (toggle / focus), provider usage"},
 		{"explorer: j/k  Enter  p  x", "pages & agents, open page, pause/resume pool, stop work agent"},

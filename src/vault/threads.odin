@@ -399,7 +399,6 @@ set_thread_status :: proc(db: ^DB, id: i64, status: string) -> bool {
 	_ = exec_args(db, "UPDATE cards SET state = 'settled', updated_at = ?2 WHERE thread_id = ?1 AND kind IN ('contradiction', 'disagreement', 'suggestion') AND state = 'open';", id, now)
 	_ = exec_args(db, "UPDATE notes SET status = 'declined', reason = 'the thread ended' WHERE thread_id = ?1 AND status = 'pending';", id)
 	_ = exec_args(db, "UPDATE threads SET status = ?2, awaiting_agent = 0, updated_at = ?3 WHERE id = ?1;", id, status, now)
-	_ = exec_args(db, "UPDATE reports SET status = 'resolved', updated_at = ?2 WHERE thread_id = ?1 AND status IN ('gap', 'spec_change', 'bug');", id, now)
 	return true
 }
 
@@ -699,7 +698,6 @@ merge_thread :: proc(db: ^DB, from, into: i64, agent: string) -> bool {
 	for l in list_links(db, from, context.temp_allocator) do add_link(db, into, l.page, l.section, l.quote)
 	_ = exec_args(db, "DELETE FROM links WHERE thread_id = ?1;", from)
 	_ = exec_args(db, "UPDATE notes SET thread_id = ?2 WHERE thread_id = ?1;", from, into)
-	_ = exec_args(db, "UPDATE reports SET thread_id = ?2 WHERE thread_id = ?1;", from, into)
 	_ = exec_args(db, "UPDATE threads SET status = 'merged', merged_into = ?2, awaiting_agent = 0, updated_at = ?3 WHERE id = ?1;", from, into, now)
 	add_card(db, Card{thread_id = into, kind = "message", author = agent, body = fmt.tprintf("Merged in \"%s\".", src.title)})
 	set_thread_awaiting(db, into, true)

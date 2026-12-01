@@ -39,7 +39,7 @@ Agent_Backend :: enum {
 	Codex,
 }
 
-// Review covers reviews, replies and triage; Work implements jobs; Vis draws visualizations.
+// Review covers reviews and replies; Work implements jobs; Vis draws visualizations.
 Agent_Role :: enum {
 	Review,
 	Work,
@@ -54,7 +54,6 @@ Role_Backend :: struct {
 Spec_Task :: enum {
 	Scout,    // reads everything and opens or adopts a thread
 	Turn,     // takes one turn on its thread
-	Triage,   // turns a report into a thread
 	Blockers, // re-checks waiting jobs' blockers against the code and spec
 }
 
@@ -415,7 +414,7 @@ dispatcher_main :: proc(p: ^Pool) {
 	}
 }
 
-// Wakes the agent of each thread that needs a turn, triages reports, and spawns the
+// Wakes the agent of each thread that needs a turn and spawns the
 // next scout while every agent owns a thread and the last one didn't come up empty.
 @(private)
 dispatch_spec_agents :: proc(p: ^Pool, db: ^vault.DB, check_scout: bool) {
@@ -428,9 +427,6 @@ dispatch_spec_agents :: proc(p: ^Pool, db: ^vault.DB, check_scout: bool) {
 			vault.set_thread_agent(db, t.id, name)
 		}
 		start_spec_agent(p, .Turn, name, t.id)
-	}
-	if vault.has_new_report(db) && !spec_task_running(p, .Triage) {
-		start_spec_agent(p, .Triage, fresh_agent_name(p, db), 0)
 	}
 
 	if !check_scout do return
@@ -535,8 +531,6 @@ spec_agent_main :: proc(slot: ^Agent_Slot) {
 	switch slot.task {
 	case .Turn:
 		_ = thread_turn(slot, db, slot.thread_id)
-	case .Triage:
-		_ = triage_report(slot, db)
 	case .Scout:
 		if scout(slot, db) == .Failed && !sync.atomic_load(&slot.stop_flag) {
 			sync.mutex_lock(&p.mu)

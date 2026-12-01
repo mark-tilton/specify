@@ -12,7 +12,7 @@ import "core:strings"
 import "core:time"
 
 // state.db holds everything agents produce or track: threads and their cards,
-// per-section review/work progress, work jobs, raw problem reports, the vis cache,
+// per-section review/work progress, work jobs, the vis cache,
 // the live agent registry and provider usage. Pages themselves are Markdown files.
 
 SCHEMA_SQL :: `
@@ -42,7 +42,6 @@ CREATE TABLE IF NOT EXISTS jobs (
 	summary       TEXT NOT NULL DEFAULT '',
 	target_repo   TEXT NOT NULL DEFAULT '',
 	request_quote TEXT NOT NULL DEFAULT '',
-	report_id     INTEGER NOT NULL DEFAULT 0,
 	status        TEXT NOT NULL DEFAULT 'queued',
 	agent         TEXT NOT NULL DEFAULT '',
 	result        TEXT NOT NULL DEFAULT '',
@@ -50,17 +49,6 @@ CREATE TABLE IF NOT EXISTS jobs (
 	blockers_met  INTEGER NOT NULL DEFAULT 1,
 	created_at    INTEGER NOT NULL,
 	updated_at    INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS reports (
-	id         INTEGER PRIMARY KEY AUTOINCREMENT,
-	body       TEXT NOT NULL,
-	status     TEXT NOT NULL DEFAULT 'new',
-	note       TEXT NOT NULL DEFAULT '',
-	page       TEXT NOT NULL DEFAULT '',
-	thread_id  INTEGER NOT NULL DEFAULT 0,
-	created_at INTEGER NOT NULL,
-	updated_at INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS vis (
@@ -120,7 +108,6 @@ Job :: struct {
 	summary:       string,
 	target_repo:   string,
 	request_quote: string,
-	report_id:     i64,
 	status:        string, // queued | running | landed | failed
 	agent:         string,
 	result:        string,
@@ -128,15 +115,6 @@ Job :: struct {
 	blockers_met:  bool,
 	created_at:    i64,
 	updated_at:    i64,
-}
-
-Report :: struct {
-	id:         i64,
-	body:       string,
-	status:     string, // new | triaging | bug | gap | spec_change | resolved | dismissed
-	note:       string,
-	page:       string,
-	created_at: i64,
 }
 
 Vis :: struct {
@@ -209,7 +187,7 @@ open :: proc(path: string) -> (^DB, bool) {
 		sqlite3_close(db)
 		return nil, false
 	}
-	if column_exists(db, "reports", "comment_id") do _ = exec_sql(db, "ALTER TABLE reports RENAME COLUMN comment_id TO thread_id;")
+	_ = exec_sql(db, "DROP TABLE IF EXISTS reports;")
 	if column_exists(db, "agents", "comment_id") do _ = exec_sql(db, "ALTER TABLE agents RENAME COLUMN comment_id TO thread_id;")
 	if !ensure_column(db, "jobs", "title", "TEXT NOT NULL DEFAULT ''") ||
 	   !ensure_column(db, "jobs", "request_quote", "TEXT NOT NULL DEFAULT ''") ||
@@ -364,7 +342,6 @@ reset_transient_state :: proc(db: ^DB) {
 		DELETE FROM vis WHERE status = 'pending' AND source = '';
 		UPDATE vis SET status = 'stale' WHERE status = 'pending';
 		UPDATE jobs SET status = 'queued', agent = '' WHERE status = 'running';
-		UPDATE reports SET status = 'new' WHERE status = 'triaging';
 		DELETE FROM agents;`)
 }
 
@@ -399,7 +376,7 @@ reset_scouting :: proc(db: ^DB) {
 
 // --- jobs ---
 
-JOB_COLS :: "id, page, section, section_text, base_text, title, summary, target_repo, request_quote, report_id, status, agent, result, created_at, updated_at, blockers, blockers_met"
+JOB_COLS :: "id, page, section, section_text, base_text, title, summary, target_repo, request_quote, status, agent, result, created_at, updated_at, blockers, blockers_met"
 
 encode_job_blockers :: proc(blockers: []Job_Blocker, allocator := context.temp_allocator) -> (encoded: string, all_met: bool) {
 	clean := make([dynamic]Job_Blocker, 0, len(blockers), context.temp_allocator)
@@ -497,25 +474,24 @@ read_job :: proc(stmt: ^Stmt, allocator: runtime.Allocator) -> Job {
 		summary       = col_str(stmt, 6, allocator),
 		target_repo   = col_str(stmt, 7, allocator),
 		request_quote = col_str(stmt, 8, allocator),
-		report_id     = col_i64(stmt, 9),
-		status        = col_str(stmt, 10, allocator),
-		agent         = col_str(stmt, 11, allocator),
-		result        = col_str(stmt, 12, allocator),
-		created_at    = col_i64(stmt, 13),
-		updated_at    = col_i64(stmt, 14),
-		blockers      = col_str(stmt, 15, allocator),
-		blockers_met  = col_i64(stmt, 16) != 0,
+		status        = col_str(stmt, 9, allocator),
+		agent         = col_str(stmt, 10, allocator),
+		result        = col_str(stmt, 11, allocator),
+		created_at    = col_i64(stmt, 12),
+		updated_at    = col_i64(stmt, 13),
+		blockers      = col_str(stmt, 14, allocator),
+		blockers_met  = col_i64(stmt, 15) != 0,
 	}
 }
 
 // `status` is 'queued' to start right away or 'proposed' to wait for the user's approval.
-enqueue_job :: proc(db: ^DB, page, section, section_text, base_text, summary, target_repo: string, report_id: i64 = 0, status := "queued", request_quote := "", title := "", blockers := "") -> i64 {
+enqueue_job :: proc(db: ^DB, page, section, section_text, base_text, summary, target_repo: string, status := "queued", request_quote := "", title := "", blockers := "") -> i64 {
 	now := now_ms()
 	parsed := parse_job_blockers(blockers, context.temp_allocator)
 	encoded_blockers, all_met := encode_job_blockers(parsed[:], context.temp_allocator)
 	if !exec_args(db,
-		"INSERT INTO jobs (page, section, section_text, base_text, title, summary, target_repo, request_quote, report_id, status, blockers, blockers_met, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13);",
-		page, section, section_text, base_text, strings.trim_space(title), summary, target_repo, request_quote, report_id, status, encoded_blockers, all_met, now) {
+		"INSERT INTO jobs (page, section, section_text, base_text, title, summary, target_repo, request_quote, status, blockers, blockers_met, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12);",
+		page, section, section_text, base_text, strings.trim_space(title), summary, target_repo, request_quote, status, encoded_blockers, all_met, now) {
 		return 0
 	}
 	return sqlite3_last_insert_rowid(db)
@@ -608,69 +584,6 @@ list_jobs :: proc(db: ^DB, limit := 20, allocator := context.allocator) -> [dyna
 	defer sqlite3_finalize(stmt)
 	sqlite3_bind_int64(stmt, 1, i64(limit))
 	for sqlite3_step(stmt) == SQLITE_ROW do append(&out, read_job(stmt, allocator))
-	return out
-}
-
-// --- reports ---
-
-add_report :: proc(db: ^DB, body: string) -> i64 {
-	now := now_ms()
-	if !exec_args(db, "INSERT INTO reports (body, created_at, updated_at) VALUES (?1, ?2, ?2);", body, now) do return 0
-	return sqlite3_last_insert_rowid(db)
-}
-
-has_new_report :: proc(db: ^DB) -> bool {
-	stmt := prepare(db, "SELECT 1 FROM reports WHERE status = 'new' LIMIT 1;")
-	if stmt == nil do return false
-	defer sqlite3_finalize(stmt)
-	return sqlite3_step(stmt) == SQLITE_ROW
-}
-
-claim_report :: proc(db: ^DB, allocator := context.allocator) -> (r: Report, ok: bool) {
-	stmt := prepare(db,
-		`UPDATE reports SET status = 'triaging', updated_at = ?1
-		 WHERE id = (SELECT id FROM reports WHERE status = 'new' ORDER BY id LIMIT 1)
-		 RETURNING id, body, status, note, page, created_at;`)
-	if stmt == nil do return {}, false
-	defer sqlite3_finalize(stmt)
-	sqlite3_bind_int64(stmt, 1, now_ms())
-	if sqlite3_step(stmt) == SQLITE_ROW {
-		return Report{
-			id         = col_i64(stmt, 0),
-			body       = col_str(stmt, 1, allocator),
-			status     = col_str(stmt, 2, allocator),
-			note       = col_str(stmt, 3, allocator),
-			page       = col_str(stmt, 4, allocator),
-			created_at = col_i64(stmt, 5),
-		}, true
-	}
-	return {}, false
-}
-
-set_report :: proc(db: ^DB, id: i64, status, note, page: string, thread_id: i64 = 0) {
-	_ = exec_args(db, "UPDATE reports SET status = ?2, note = ?3, page = ?4, thread_id = ?5, updated_at = ?6 WHERE id = ?1;", id, status, note, page, thread_id, now_ms())
-}
-
-set_report_status :: proc(db: ^DB, id: i64, status: string) {
-	_ = exec_args(db, "UPDATE reports SET status = ?2, updated_at = ?3 WHERE id = ?1;", id, status, now_ms())
-}
-
-// Reports still worth showing: untriaged, in triage, or waiting on a fix, an answer, or a spec change.
-list_active_reports :: proc(db: ^DB, allocator := context.allocator) -> [dynamic]Report {
-	out := make([dynamic]Report, 0, 8, allocator)
-	stmt := prepare(db, "SELECT id, body, status, note, page, created_at FROM reports WHERE status IN ('new', 'triaging', 'bug', 'gap', 'spec_change') ORDER BY id DESC;")
-	if stmt == nil do return out
-	defer sqlite3_finalize(stmt)
-	for sqlite3_step(stmt) == SQLITE_ROW {
-		append(&out, Report{
-			id         = col_i64(stmt, 0),
-			body       = col_str(stmt, 1, allocator),
-			status     = col_str(stmt, 2, allocator),
-			note       = col_str(stmt, 3, allocator),
-			page       = col_str(stmt, 4, allocator),
-			created_at = col_i64(stmt, 5),
-		})
-	}
 	return out
 }
 

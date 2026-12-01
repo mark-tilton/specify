@@ -17,7 +17,6 @@ import vault "specify:vault"
 Schema :: enum {
 	Scout,
 	Turn,
-	Triage,
 	Statement,
 	Vis,
 	Blockers,
@@ -68,7 +67,6 @@ VIS_SCHEMA :: `{
 SCHEMA_JSON := [Schema]string{
 	.Scout      = SCOUT_SCHEMA,
 	.Turn       = TURN_SCHEMA,
-	.Triage     = TRIAGE_SCHEMA,
 	.Statement  = `{
   "type": "object", "additionalProperties": false,
   "required": ["quote", "replacement", "summary"],
@@ -137,17 +135,6 @@ json_int :: proc(v: json.Value) -> (i64, bool) {
 	case json.Float:   return i64(n), true
 	}
 	return 0, false
-}
-
-@(private)
-json_strs :: proc(obj: json.Object, key: string) -> string {
-	arr, ok := obj[key].(json.Array)
-	if !ok do return ""
-	parts := make([dynamic]string, 0, len(arr), context.temp_allocator)
-	for v in arr {
-		if s, is_s := v.(json.String); is_s && len(strings.trim_space(s)) > 0 do append(&parts, strings.trim_space(s))
-	}
-	return strings.join(parts[:], "\n", context.temp_allocator)
 }
 
 // Resolves a repo path an agent named, accepting only existing git work trees.
@@ -713,16 +700,9 @@ check_waiting_blockers :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
 
 @(private)
 job_section_text :: proc(root: string, job: vault.Job, allocator := context.temp_allocator) -> (title: string, section_text: string) {
-	page_text, page_ok := vault.read_page(root, job.page, allocator)
+	page_text, _ := vault.read_page(root, job.page, allocator)
 	title = vault.page_title(page_text, job.page)
-	section_text = job.section_text
-	if job.report_id > 0 && page_ok {
-		secs := vault.parse_sections(page_text, context.temp_allocator)
-		if i := vault.find_section(secs[:], job.section); i >= 0 {
-			section_text = page_text[secs[i].start:secs[i].end]
-		}
-	}
-	return title, section_text
+	return title, job.section_text
 }
 
 @(private)
@@ -805,9 +785,6 @@ run_job :: proc(slot: ^Work_Slot, db: ^vault.DB, job: vault.Job) {
 	fmt.sbprintf(&sb, "## Page `%s` — section \"%s\"\n\n%s\n\n", page_ref(p, job.page), job.section, section_text)
 	if len(job.base_text) > 0 && job.base_text != section_text {
 		fmt.sbprintf(&sb, "## Version last implemented (what changed since)\n\n%s\n\n", job.base_text)
-	}
-	if job.report_id > 0 {
-		strings.write_string(&sb, "## Why now\n\nThe user reported that the code violates this section.\n\n")
 	}
 	if t := strings.trim_space(job.title); len(t) > 0 {
 		fmt.sbprintf(&sb, "## Planned change\n\n%s\n\n%s\n\n", t, job.summary)
@@ -895,7 +872,6 @@ run_job :: proc(slot: ^Work_Slot, db: ^vault.DB, job: vault.Job) {
 	vault.finish_job(db, job.id, "landed", summary)
 	vault.mark_worked(db, job.page, job.section, section_text)
 	vault.mark_page_vis_stale(db, job.page)
-	if job.report_id > 0 do vault.set_report_status(db, job.report_id, "resolved")
 	apply_work_decisions(db, p.root, job, slot.name, decisions)
 	if len(job.request_quote) > 0 {
 		propose_request_statement_edit(slot, db, job, summary, statement_edit, has_statement_edit)

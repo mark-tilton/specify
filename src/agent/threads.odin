@@ -63,7 +63,7 @@ CARD_GUIDE :: "Cards are what a thread is made of. Each has its own kind:\n" +
 	"and picking it with no added context applies that edit right away (leave `quote` and `replacement` \"\" when the option has no edit).\n" +
 	"- `edit`: a concrete rewrite or deletion of the user's text for them to accept or reject: `quote` is the exact text replaced (empty appends to the section), " +
 	"`options` holds one item with `replacement` set to the new text (`label` and `quote` \"\"; empty `replacement` or empty `options` deletes `quote`), `body` says in one sentence what changes. Use it for typos, inconsistent punctuation, clearer wording, " +
-	"removing obsolete notes, and recording a settled answer as a statement.\n" +
+	"removing obsolete or resolved bug notes, and recording a settled answer as a statement.\n" +
 	"- `move`: restructure the user's exact text without changing their words, either to a new position on the same page or to another (new or existing) page: " +
 	"`quote` is the exact text being moved, `target_page` the destination slug (equal to the source page for a same-page move), " +
 	"`target_content` the full Markdown the target page will have (for a same-page move, the whole page with the text repositioned), `options` empty.\n" +
@@ -72,7 +72,7 @@ CARD_GUIDE :: "Cards are what a thread is made of. Each has its own kind:\n" +
 	"Split large transitions (such as a major refactor or rewrite) into many smaller work cards in one round so the user can approve them all at once. " +
 	"Use `blockers` to list spec-style statements that must hold before a work card starts (e.g. \"The vault is written in Rust\" or \"The spec decides how overlapping keybinds are handled\"); " +
 	"independent work cards with no unmet blockers run in parallel, while blocked ones wait until their blockers hold against the code and spec. " +
-	"The user approves or denies it. The text wins: a mismatch is work, never a question about whether they meant it. Set `from_request` when the text is a request rather than a statement.\n" +
+	"The user approves or denies it. The text wins: a mismatch is work, never a question about whether they meant it. Set `from_request` when the text is a feature or change request to convert into a declarative statement once implemented; leave it false for bug notes, which are deleted once the fix lands.\n" +
 	"- `contradiction`: two statements in the pages can't both hold.\n" +
 	"- `disagreement`: a change goes against the spirit of the spec or sacrifices elegance; explain the tradeoff.\n" +
 	"- `suggestion`: a design idea the user should weigh; offer alternatives in `options` (with `label`, and optional `quote`/`replacement` to preview each edit) when helpful.\n" +
@@ -311,9 +311,7 @@ Post_Context :: struct {
 	root:        string,
 	author:      string,
 	target_repo: string,
-	report_id:   i64,
-	auto_start:  bool, // work starts without approval once earlier rounds resolve
-	base:        int,  // the wave round 1 maps to; 0 works it out per card
+	base:        int, // the wave round 1 maps to; 0 works it out per card
 }
 
 // Adds a card to a thread, anchored in a page section, in the wave its round maps to.
@@ -376,7 +374,7 @@ post_card :: proc(db: ^vault.DB, ctx: Post_Context, thread_id: i64, slug, sec_ke
 		st, _ := vault.get_section_state(db, slug, sec_key, context.temp_allocator)
 		encoded_blockers, _ := vault.make_unmet_blockers(post.blockers, context.temp_allocator)
 		c.job_id = vault.enqueue_job(db, slug, sec_key, sec_text, st.worked_text, body, repo,
-			report_id = ctx.report_id, status = ctx.auto_start ? "queued" : "proposed", request_quote = post.from_request ? quote : "", title = title, blockers = encoded_blockers)
+			status = "proposed", request_quote = post.from_request ? quote : "", title = title, blockers = encoded_blockers)
 	case:
 		if len(body) == 0 do return 0, fmt.tprintf("%s card requires a non-empty body", kind)
 		if len(post.option_items) > 0 {
@@ -620,6 +618,7 @@ scout :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> Scout_Result {
 	strings.write_string(&sb,
 		"The pages are the user's own writing and their decision about how things should be. The aim is a spec of declarative statements that the code matches: " +
 		"the questions they wrote get answered, ambiguity gets settled, work starts where the code falls short, and the text gets polished. " +
+		"Treat bug notes written in a page as normal threads: inspect the code, ask questions if the expected behavior is unclear, and post a `work` card (with `from_request` false) to fix the bug; once the fix lands, end the thread with an `edit` card deleting the bug note from the page. " +
 		"Read the whole spec and every open thread below, check the code where the spec makes claims about it, and verify facts instead of assuming them.\n\n" +
 		"Then decide:\n" +
 		"- `open` a thread for the single most important problem no open thread covers: a short `title` and its cards in `posts`. You own it from then on.\n" +
@@ -811,7 +810,8 @@ build_turn_prompt :: proc(p: ^Pool, db: ^vault.DB, agent_name: string, v: vault.
 		"- `revise` rewrites your unresolved cards in place, round included, when you have something better or the user pushed back; prefer it over posting a replacement.\n" +
 		"- `withdraw` lists unresolved cards that no longer need the user.\n" +
 		"- `resolve` ends the thread once its topic is settled: the spec states what the user decided and the code matches it. " +
-		"You decide; the user isn't asked. Queued or running work keeps the thread open, and you get a turn when it lands.\n" +
+		"You decide; the user isn't asked. Queued or running work keeps the thread open, and you get a turn when it lands. " +
+		"When a thread is for a bug note in the page, once the fix lands propose an `edit` card deleting the bug note (empty `options`) and resolve the thread once the note is gone.\n" +
 		"- `merge_into` hands this thread to another open thread (its id) when the two conversations have converged; that thread's agent takes over your cards. " +
 		"Prefer it to running two threads on one topic. 0 otherwise.\n" +
 		"- `title` renames the thread when its topic has shifted; empty otherwise.\n" +
@@ -941,124 +941,4 @@ withdraw_card :: proc(db: ^vault.DB, c: vault.Card) {
 			vault.finish_job(db, c.job_id, "withdrawn", "")
 		}
 	}
-}
-
-// --- reports ---
-
-TRIAGE_SCHEMA :: `{
-  "type": "object", "additionalProperties": false,
-  "required": ["outcome", "thread", "title", "page", "quote", "question", "suggestion", "options", "summary", "target_repo", "note"],
-  "properties": {
-    "outcome": { "type": "string", "enum": ["bug", "gap", "spec_change", "resolved"] },
-    "thread": { "type": "integer" },
-    "title": { "type": "string" },
-    "page": { "type": "string" },
-    "quote": { "type": "string" },
-    "question": { "type": "string" },
-    "suggestion": { "type": "string" },
-    "options": { "type": "array", "items": { "type": "string" } },
-    "summary": { "type": "string" },
-    "target_repo": { "type": "string" },
-    "note": { "type": "string" }
-  }
-}`
-
-triage_report :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
-	p := slot.pool
-	rep, ok := vault.claim_report(db, context.temp_allocator)
-	if !ok do return false
-	set_busy(slot, db, .Review, "triaging", "triaging a report")
-
-	sb := strings.builder_make(context.temp_allocator)
-	fmt.sbprintf(&sb, "You are %s, a spec agent triaging a problem the user reported.\n\n", slot.name)
-	write_context_intro(&sb, p)
-	strings.write_string(&sb,
-		"Find out whether a page already settles the expected behavior, reading the pages and the code:\n" +
-		"- `bug`: a page states the expected behavior and the code violates it. Give that `page` (slug), `quote` (exact text of the statement), a `summary` of the fix and `target_repo` (absolute path).\n" +
-		"- `spec_change`: the code faithfully follows a page, so changing the behavior means changing the spec. Give the `page`, `quote`, a `suggestion` " +
-		"explaining the change, and the replacement text for `quote` as the first of `options` when natural.\n" +
-		"- `gap`: no page settles it, so an implementer chose. Give the `page` where the answer belongs, an exact nearby `quote` (may be empty), and the `question` to decide, with `options`.\n" +
-		"- `resolved`: already fixed, not reproducible, or not actionable.\n" +
-		"If an open thread below is already about this, set `thread` to its id and its agent gets the report; otherwise 0 and you own a new thread with a short `title`. " +
-		"Always leave a one-sentence `note` for the user.\n\n## Pages\n\n")
-	for pg in vault.list_pages(p.root, context.temp_allocator) {
-		fmt.sbprintf(&sb, "- `%s` — %s\n", pg.slug, pg.title)
-	}
-	if open := vault.list_open_threads(db, "", context.temp_allocator); len(open) > 0 {
-		strings.write_string(&sb, "\n## Open threads\n\n")
-		for v in open do write_thread(&sb, db, v, max_cards = 2)
-	}
-	fmt.sbprintf(&sb, "\n## Report\n\n%s\n", rep.body)
-
-	obj, aok := ask(slot, db, .Triage, strings.to_string(sb))
-	if !aok {
-		vault.set_report_status(db, rep.id, "new")
-		return true
-	}
-	note := json_str(obj, "note")
-	slug := json_str(obj, "page")
-	quote := json_str(obj, "quote")
-	outcome := json_str(obj, "outcome")
-	if outcome != "bug" && outcome != "spec_change" && outcome != "gap" {
-		vault.set_report(db, rep.id, "resolved", note, slug)
-		return true
-	}
-	text, page_ok := vault.read_page(p.root, slug, context.temp_allocator)
-	if !page_ok {
-		vault.set_report(db, rep.id, "resolved", fmt.tprintf("%s (couldn't find page `%s`)", note, slug), "")
-		return true
-	}
-	secs := vault.parse_sections(text, context.temp_allocator)
-	at := 0
-	if s, _, found := vault.find_quote(text, quote); found do at = s
-	section_key := ""
-	if i := vault.section_at(secs[:], at); i >= 0 do section_key = secs[i].key
-
-	joined: vault.Thread
-	if id, id_ok := json_int(obj["thread"]); id_ok && id > 0 {
-		if t, found := vault.get_thread(db, id, context.temp_allocator); found && t.status == "open" do joined = t
-	}
-
-	ctx := Post_Context{root = p.root, author = slot.name, target_repo = json_str(obj, "target_repo"), report_id = rep.id, base = 1}
-	post := Card_Post{quote = quote}
-	switch outcome {
-	case "bug":
-		ctx.auto_start = true
-		post.kind = "work"
-		post.body = json_str(obj, "summary")
-		post.title = json_str(obj, "title")
-		if len(post.title) == 0 do post.title = vault.first_sentence(post.body)
-		if len(post.title) == 0 do post.title = vault.first_sentence(rep.body)
-	case "spec_change":
-		post.body = json_str(obj, "suggestion")
-		if len(post.body) == 0 do post.body = note
-		if arr, has := obj["options"].(json.Array); has && len(arr) > 0 {
-			post.kind = "edit"
-			post.first_option = strings.trim_space(arr[0].(json.String) or_else "")
-		} else {
-			post.kind = "suggestion"
-		}
-	case "gap":
-		post.kind = "question"
-		post.body = json_str(obj, "question")
-		if len(post.body) == 0 do post.body = note
-		post.options = json_strs(obj, "options")
-	}
-	report := fmt.tprintf("Reported: %s", rep.body)
-
-	// Joining another agent's thread is a note to that agent.
-	if joined.id > 0 {
-		vault.add_note(db, joined.id, slot.name, fmt.tprintf("%s\n\nTriage (%s): %s %s", report, outcome, post.body, note))
-		vault.set_report(db, rep.id, outcome, note, slug, joined.id)
-		return true
-	}
-
-	tid := vault.open_thread(db, len(json_str(obj, "title")) > 0 ? json_str(obj, "title") : rep.body, slot.name)
-	vault.add_card(db, vault.Card{thread_id = tid, kind = "message", author = "You", role = "human", body = report, wave = 1})
-	if id, _ := post_card(db, ctx, tid, slug, section_key, post); id == 0 && post.kind == "edit" {
-		post.kind = "suggestion"
-		_, _ = post_card(db, ctx, tid, slug, section_key, post)
-	}
-	vault.set_report(db, rep.id, outcome, note, slug, tid)
-	return true
 }
