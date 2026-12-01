@@ -1025,3 +1025,28 @@ test_apply_code_audit_result :: proc(t: ^testing.T) {
 	_, still_set := vault.kv_get(db, "code_audit:/tmp/repo", context.temp_allocator)
 	testing.expect(t, !still_set)
 }
+
+// An edit drafted over a work request leaves the work thread and its job alone.
+@(test)
+test_edit_does_not_fold_work :: proc(t: ^testing.T) {
+	root := test_temp_root(t)
+	defer os.remove_all(root)
+	testing.expect(t, vault.write_page(root, "spec", "# Spec\n\n## Panel\nSettings live here. The panel shows one thread.\n"))
+	db, ok := vault.open(vault.state_db_path(root, context.temp_allocator))
+	testing.expect(t, ok)
+	defer vault.close(db)
+	p := Pool{root = root}
+
+	sid := vault.add_comment(db, "spec", "Spec > Panel", "Settings live here.", "structure", "Move settings", "", "Clara")
+	wid := vault.add_comment(db, "spec", "Spec > Panel", "The panel shows one thread.", "work", "Show one thread", "", "Clara")
+	jid := vault.enqueue_job(db, "spec", "Spec > Panel", "", "", "Show one thread", root, status = "queued")
+	vault.set_comment_job(db, wid, jid)
+	_ = vault.add_reply(db, sid, "You", "answer", "Move them to their own section.")
+	cm, _ := vault.get_comment(db, sid, context.temp_allocator)
+
+	res, _ := json.parse_string(`{"kind": "edit", "quote": "Settings live here. The panel shows one thread.", "replacement": "The panel shows one thread.", "summary": "Move settings"}`, allocator = context.temp_allocator)
+	_ = apply_edit_request_result(&p, db, cm, "Clara", res.(json.Object))
+	work, _ := vault.get_comment(db, wid, context.temp_allocator)
+	testing.expect_value(t, work.status, "open")
+	testing.expect_value(t, work.job_status, "queued")
+}

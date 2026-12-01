@@ -229,6 +229,7 @@ test_bug_job_waits_for_questions :: proc(t: ^testing.T) {
 	defer close(db)
 
 	q := add_comment(db, "p", "S", "quote", "question", "How should this behave?", author = "Clara")
+	_ = add_comment(db, "p", "S", "other quote", "edit", "Polish wording", "Better wording", author = "Clara")
 	rid := add_report(db, "it crashes")
 	bug_jid := enqueue_job(db, "p", "S", "sec text", "", "fix crash", "/repo", report_id = rid)
 
@@ -248,7 +249,7 @@ test_bug_job_waits_for_questions :: proc(t: ^testing.T) {
 	_, claimed2 := claim_job(db, "Iris", context.temp_allocator)
 	testing.expect(t, !claimed2)
 
-	// Answering the question allows the bug report job to start automatically.
+	// Answering the question allows the bug report job to start automatically; pending edits don't hold it back.
 	set_comment_status(db, q, "answered")
 	bug_job, bug_ok := claim_job(db, "Iris", context.temp_allocator)
 	testing.expect(t, bug_ok)

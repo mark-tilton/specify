@@ -128,6 +128,9 @@ CREATE TABLE IF NOT EXISTS provider_usage (
 // Comment kinds that must be settled by the human before work starts on their section.
 BLOCKING_KINDS     :: []string{"question", "contradiction", "edit", "disagreement"}
 BLOCKING_KINDS_SQL :: "('question', 'contradiction', 'edit', 'disagreement')"
+// Holds back a bug-report job: an open question, or an edit carrying the user's answer to one.
+// Polish edits don't, since work agents can start without them.
+UNANSWERED_SQL :: "(c.kind IN ('question', 'contradiction', 'disagreement') OR (c.kind = 'edit' AND EXISTS (SELECT 1 FROM replies r WHERE r.comment_id = c.id AND r.role = 'answer')))"
 
 is_blocking_kind :: proc(kind: string) -> bool {
 	for k in BLOCKING_KINDS {
@@ -675,7 +678,7 @@ enqueue_job :: proc(db: ^DB, page, section, section_text, base_text, summary, ta
 }
 
 // Atomically claims the oldest queued job for an agent.
-// Bug-report jobs wait until all open blocking comments on their report and section are settled.
+// Bug-report jobs wait until all open questions on their report and section are answered.
 claim_job :: proc(db: ^DB, agent: string, allocator := context.allocator) -> (job: Job, ok: bool) {
 	stmt := prepare(db,
 		`UPDATE jobs SET status = 'running', agent = ?1, updated_at = ?2
@@ -684,12 +687,12 @@ claim_job :: proc(db: ^DB, agent: string, allocator := context.allocator) -> (jo
 		   AND (j.report_id = 0 OR (
 		     NOT EXISTS (
 		       SELECT 1 FROM comments c
-		       WHERE c.status = 'open' AND c.page = j.page AND c.section = j.section AND c.kind IN ` + BLOCKING_KINDS_SQL + `
+		       WHERE c.status = 'open' AND c.page = j.page AND c.section = j.section AND ` + UNANSWERED_SQL + `
 		     )
 		     AND NOT EXISTS (
 		       SELECT 1 FROM reports rp
 		       JOIN comments c ON c.id = rp.comment_id
-		       WHERE rp.id = j.report_id AND c.status = 'open' AND c.kind IN ` + BLOCKING_KINDS_SQL + `
+		       WHERE rp.id = j.report_id AND c.status = 'open' AND ` + UNANSWERED_SQL + `
 		     )
 		   ))
 		   ORDER BY id LIMIT 1)

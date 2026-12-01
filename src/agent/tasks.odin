@@ -1010,6 +1010,15 @@ is_comment_answer :: proc(replies: []vault.Reply) -> bool {
 }
 
 @(private)
+is_foldable_kind :: proc(kind: string) -> bool {
+	switch kind {
+	case "grammar", "structure", "suggestion", "note", "duplicate", "edit":
+		return true
+	}
+	return false
+}
+
+@(private)
 is_valid_reclassify_kind :: proc(kind: string) -> bool {
 	switch kind {
 	case "grammar", "structure", "suggestion", "note", "question", "answer", "edit", "duplicate", "contradiction", "disagreement", "work":
@@ -1085,8 +1094,8 @@ reclassify_thread :: proc(
 			}
 			return true, false
 		case .Overlap:
-			// A thread another agent is answering isn't folded away under it.
-			if !fold_overlaps || other.awaiting_agent {
+			// Only polish threads fold into an edit; work, questions and threads another agent is answering stay.
+			if !fold_overlaps || other.awaiting_agent || !is_foldable_kind(other.kind) {
 				if t.quote != cm.quote {
 					t.quote = cm.quote
 					continue
