@@ -266,8 +266,7 @@ App_State :: struct {
 	panel_input_rect:         [4]f32,
 	btn_thread_prev:          [4]f32,
 	btn_thread_next:          [4]f32,
-	btn_agent_minus:          [4]f32,
-	btn_agent_plus:           [4]f32,
+	btn_spec_pause:           [4]f32,
 	btn_work_pause:           [4]f32,
 	work_stop_btns:           [dynamic]Work_Stop_Hit,
 	btn_usage:                [4]f32,
@@ -812,22 +811,28 @@ card_options :: proc(options: string, allocator := context.temp_allocator) -> [d
 	return out
 }
 
-// The card the panel is on, or the thread's live card when the input box is focused.
+// The card the panel is on, or the first card waiting on the user when the input box is focused.
 @(private)
 focused_card :: proc(app: ^App_State) -> (vault.Card, bool) {
 	if app.cards_for != app.selected_thread do return {}, false
 	if app.panel_section_sel >= 0 && app.panel_section_sel < len(app.cards_cache) {
 		return app.cards_cache[app.panel_section_sel], true
 	}
-	if v, _, ok := thread_by_id(app, app.selected_thread); ok && v.has_live do return v.live, true
+	if v, _, ok := thread_by_id(app, app.selected_thread); ok && v.needs_you > 0 do return v.first, true
 	return {}, false
 }
 
-// The edit or move whose diff the editor shows: the focused one, else the live one.
+// Whether the user can act on a card now: it waits on them and its round is open.
+@(private)
+card_actionable :: proc(v: vault.Thread_View, c: vault.Card) -> bool {
+	return vault.needs_user(c) && c.wave == v.wave
+}
+
+// The edit or move whose diff the editor shows: the focused one, else the first waiting on the user.
 @(private)
 preview_card :: proc(app: ^App_State) -> (vault.Card, bool) {
 	if c, ok := focused_card(app); ok && is_text_card(c.kind) && c.state == "pending" do return c, true
-	if v, _, ok := thread_by_id(app, app.selected_thread); ok && v.has_live && is_text_card(v.live.kind) do return v.live, true
+	if v, _, ok := thread_by_id(app, app.selected_thread); ok && v.needs_you > 0 && is_text_card(v.first.kind) do return v.first, true
 	return {}, false
 }
 
@@ -1034,7 +1039,7 @@ accept_card :: proc(app: ^App_State, cm: vault.Card) -> bool {
 		set_toast(app, "edit applied")
 	}
 	vault.set_card_state(app.db, cm.id, "accepted")
-	_ = vault.request_close_if_settled(app.db, cm.thread_id, "Specify", "Everything in this thread is settled. Close it?")
+	vault.card_settled(app.db, cm)
 	return true
 }
 
@@ -1054,13 +1059,22 @@ approve_work :: proc(app: ^App_State, cm: vault.Card) {
 	set_toast(app, cm.job_status == "proposed" ? "work approved" : "work retried")
 }
 
-// y on a card: accept the edit or move, approve or retry the work, settle a flag, close the thread.
+// Why a card can't be acted on, or "" when it can.
+@(private)
+card_blocked :: proc(app: ^App_State, cm: vault.Card) -> string {
+	v, _, ok := thread_by_id(app, cm.thread_id)
+	if !ok do return "no thread"
+	if card_actionable(v, cm) do return ""
+	if vault.is_locked(cm) do return "being worked on; stop it from the work agents list"
+	if vault.is_unresolved(cm) do return "planned for a later round"
+	return "already settled"
+}
+
+// y on a card: accept the edit or move, approve or retry the work, settle a flag.
 @(private)
 card_yes :: proc(app: ^App_State, cm: vault.Card) -> bool {
-	v, _, ok := thread_by_id(app, cm.thread_id)
-	if !ok do return false
-	if !v.has_live || v.live.id != cm.id {
-		set_toast(app, vault.is_unresolved(cm) ? "waiting on an earlier card in this thread" : "already settled")
+	if why := card_blocked(app, cm); len(why) > 0 {
+		set_toast(app, why)
 		return false
 	}
 	switch cm.kind {
@@ -1071,15 +1085,8 @@ card_yes :: proc(app: ^App_State, cm: vault.Card) -> bool {
 		return true
 	case "contradiction", "disagreement", "suggestion":
 		vault.set_card_state(app.db, cm.id, "settled")
-		_ = vault.request_close_if_settled(app.db, cm.thread_id, "Specify", "Everything in this thread is settled. Close it?")
+		vault.card_settled(app.db, cm)
 		set_toast(app, "settled")
-		return true
-	case "close":
-		if !vault.set_thread_status(app.db, cm.thread_id, "closed") {
-			set_toast(app, "work is running; it closes when the work lands")
-			return false
-		}
-		set_toast(app, "thread closed")
 		return true
 	case "question":
 		set_toast(app, "i to pick an answer, a to type one")
@@ -1087,14 +1094,12 @@ card_yes :: proc(app: ^App_State, cm: vault.Card) -> bool {
 	return false
 }
 
-// n on a card: reject the edit or move, deny the work, dismiss the question or flag,
-// keep the thread open. The thread's agent follows up.
+// n on a card: reject the edit or move, deny the work, dismiss the question or flag.
+// The thread's agent follows up once the round is done.
 @(private)
 card_no :: proc(app: ^App_State, cm: vault.Card) -> bool {
-	v, _, ok := thread_by_id(app, cm.thread_id)
-	if !ok do return false
-	if !v.has_live || v.live.id != cm.id {
-		set_toast(app, vault.is_unresolved(cm) ? "waiting on an earlier card in this thread" : "already settled")
+	if why := card_blocked(app, cm); len(why) > 0 {
+		set_toast(app, why)
 		return false
 	}
 	switch cm.kind {
@@ -1102,10 +1107,6 @@ card_no :: proc(app: ^App_State, cm: vault.Card) -> bool {
 		vault.set_card_state(app.db, cm.id, "rejected")
 		set_toast(app, "rejected")
 	case "work":
-		if vault.is_locked(cm) {
-			set_toast(app, "being worked on; stop it from the work agents list")
-			return false
-		}
 		vault.finish_job(app.db, cm.job_id, "denied", "")
 		set_toast(app, "work denied")
 	case "question":
@@ -1114,14 +1115,10 @@ card_no :: proc(app: ^App_State, cm: vault.Card) -> bool {
 	case "contradiction", "disagreement", "suggestion":
 		vault.set_card_state(app.db, cm.id, "settled")
 		set_toast(app, "dismissed")
-	case "close":
-		vault.set_card_state(app.db, cm.id, "declined")
-		set_toast(app, "thread stays open")
-		return true
 	case:
 		return false
 	}
-	vault.set_thread_awaiting(app.db, cm.thread_id, true)
+	vault.card_settled(app.db, cm)
 	return true
 }
 
@@ -1138,7 +1135,7 @@ dismiss_thread :: proc(app: ^App_State, id: i64) {
 @(private)
 reset_panel_thread_state :: proc(app: ^App_State) {
 	app.panel_thread_id = app.selected_thread
-	app.panel_section_sel = -1 // set to the live card once the cards load
+	app.panel_section_sel = -1 // set to the next card waiting on the user once the cards load
 	app.panel_mode = .Sections
 	app.panel_scroll = 0
 	app.panel_scroll_to_sel = true
@@ -1165,11 +1162,11 @@ panel_bottom_input_idx :: proc(app: ^App_State) -> int {
 	return panel_card_count(app)
 }
 
-// Index of the thread's live card in the panel, or the input box when nothing is live.
+// Index of the first card waiting on the user in the panel, or the input box when none is.
 @(private)
-live_card_idx :: proc(app: ^App_State) -> int {
-	if v, _, ok := thread_by_id(app, app.selected_thread); ok && v.has_live && app.cards_for == v.id {
-		for c, i in app.cards_cache do if c.id == v.live.id do return i
+next_card_idx :: proc(app: ^App_State) -> int {
+	if v, _, ok := thread_by_id(app, app.selected_thread); ok && app.cards_for == v.id {
+		for c, i in app.cards_cache do if card_actionable(v, c) do return i
 	}
 	return panel_bottom_input_idx(app)
 }
@@ -1234,13 +1231,25 @@ submit_compose :: proc(app: ^App_State, as_reply: bool) {
 		app.panel_mode = .Sections
 		return
 	}
-	if !as_reply && v.has_live && v.live.kind == "question" {
+	q, has_q := focused_card(app)
+	if !has_q || q.kind != "question" || !card_actionable(v, q) {
+		has_q = false
+		if app.cards_for == v.id {
+			for c in app.cards_cache {
+				if c.kind == "question" && card_actionable(v, c) {
+					q, has_q = c, true
+					break
+				}
+			}
+		}
+	}
+	if !as_reply && has_q {
 		answer := txt
 		if n, is_num := strconv.parse_int(txt); is_num {
-			opts := card_options(v.live.options, context.temp_allocator)
+			opts := card_options(q.options, context.temp_allocator)
 			if n >= 1 && n <= len(opts) do answer = opts[n - 1]
 		}
-		vault.answer_question(app.db, v.live.id, answer)
+		vault.answer_question(app.db, q.id, answer)
 		set_toast(app, "answered")
 	} else {
 		vault.add_message(app.db, v.id, "You", "human", txt)
@@ -1324,7 +1333,7 @@ center_highlighted_card :: proc(app: ^App_State, host: ^shared.Host_API, fallbac
 		app.cards_for = app.selected_thread
 	}
 	if app.panel_section_sel < 0 {
-		app.panel_section_sel = live_card_idx(app)
+		app.panel_section_sel = next_card_idx(app)
 		app.panel_scroll_to_sel = true
 	}
 
@@ -1611,12 +1620,8 @@ app_event :: proc "c" (state: rawptr, host: ^shared.Host_API, event: ^sdl.Event)
 			return
 		}
 		if app.explorer_open && mx < ui.EXPLORER_W {
-			if point_in_rect(mx, my, app.btn_agent_minus) {
-				agent.pool_scale(&app.pool, agent.pool_count(&app.pool) - 1)
-				return
-			}
-			if point_in_rect(mx, my, app.btn_agent_plus) {
-				agent.pool_scale(&app.pool, agent.pool_count(&app.pool) + 1)
+			if point_in_rect(mx, my, app.btn_spec_pause) {
+				toggle_spec_agents(app)
 				return
 			}
 			if point_in_rect(mx, my, app.btn_work_pause) {
@@ -2129,14 +2134,14 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 			case sdl.K_Y:
 				if cm, ok := focused_card(app); ok && card_yes(app, cm) {
 					refresh_caches(app)
-					app.panel_section_sel = live_card_idx(app)
+					app.panel_section_sel = next_card_idx(app)
 					app.panel_scroll_to_sel = true
 					center_highlighted_card(app, host)
 				}
 			case sdl.K_N:
 				if cm, ok := focused_card(app); ok && card_no(app, cm) {
 					refresh_caches(app)
-					app.panel_section_sel = live_card_idx(app)
+					app.panel_section_sel = next_card_idx(app)
 					app.panel_scroll_to_sel = true
 					center_highlighted_card(app, host)
 				}
@@ -2590,11 +2595,11 @@ execute_command :: proc(app: ^App_State, host: ^shared.Host_API, raw: string) {
 			app.capture_len = 0
 		}
 	case "agents":
-		if n, ok := strconv.parse_int(arg); ok {
-			agent.pool_scale(&app.pool, n)
-			set_toast(app, fmt.tprintf("agents: %d", agent.pool_count(&app.pool)))
-		} else {
-			set_toast(app, fmt.tprintf("agents: %d (:agents <0..%d>)", agent.pool_count(&app.pool), agent.MAX_AGENTS))
+		switch arg {
+		case "pause":  if !agent.pool_spec_paused(&app.pool) do toggle_spec_agents(app)
+		case "resume": if agent.pool_spec_paused(&app.pool) do toggle_spec_agents(app)
+		case "":       toggle_spec_agents(app)
+		case:          set_toast(app, "usage: :agents [pause|resume]")
 		}
 	case "backend":
 		usage :: "usage: :backend <review|work|vis|all> <agy|claude|codex>[:model]"
@@ -2617,9 +2622,9 @@ execute_command :: proc(app: ^App_State, host: ^shared.Host_API, raw: string) {
 			return
 		}
 		set_toast(app, backends_label(app))
-	case "reaudit", "review-all":
-		vault.reset_reviews(app.db)
-		set_toast(app, "every section will be reviewed again")
+	case "rescout":
+		vault.reset_scouting(app.db)
+		set_toast(app, "spec agents will read everything again")
 	case "usage":
 		app.usage_open = true
 	case "help":
@@ -2933,6 +2938,26 @@ app_step :: proc "c" (state: rawptr, host: ^shared.Host_API) {
 	host.needs_redraw = false
 }
 
+// A card nothing waits on any more (messages excepted): it folds to one line.
+@(private)
+is_settled_card :: proc(c: vault.Card) -> bool {
+	return c.kind != "message" && !vault.is_unresolved(c)
+}
+
+@(private)
+first_line :: proc(s: string) -> string {
+	t := strings.trim_space(s)
+	if i := strings.index_byte(t, '\n'); i >= 0 do return t[:i]
+	return t
+}
+
+@(private)
+toggle_spec_agents :: proc(app: ^App_State) {
+	paused := !agent.pool_spec_paused(&app.pool)
+	agent.pool_set_spec_paused(&app.pool, paused)
+	set_toast(app, paused ? "spec agents paused" : "spec agents resumed")
+}
+
 @(private)
 card_style :: proc(c: vault.Card) -> (sign: string, col: ui.Color) {
 	switch c.kind {
@@ -2941,7 +2966,6 @@ card_style :: proc(c: vault.Card) -> (sign: string, col: ui.Color) {
 	case "suggestion":    return "~", ui.COL_ONI_VIOLET
 	case "disagreement":  return "≠", ui.COL_ONI_VIOLET
 	case "contradiction": return "!", ui.COL_PEACH_RED
-	case "close":         return "✓", ui.COL_SPRING_GREEN
 	case "question":
 		if c.state == "answered" do return "✓", ui.COL_CARP_YELLOW
 		return "?", ui.COL_CARP_YELLOW
@@ -2953,10 +2977,12 @@ card_style :: proc(c: vault.Card) -> (sign: string, col: ui.Color) {
 	return "·", ui.COL_SPRING_BLUE
 }
 
-// A thread shows as its live card; a thread with nothing pending as a quiet note.
+// A thread shows as the first card waiting on the user; otherwise as running work,
+// an agent at work, or a quiet note.
 @(private)
 thread_style :: proc(v: vault.Thread_View) -> (sign: string, col: ui.Color) {
-	if v.has_live do return card_style(v.live)
+	if v.needs_you > 0 do return card_style(v.first)
+	if v.in_progress do return "▶", ui.COL_SURIMI_ORANGE
 	if v.awaiting_agent do return "…", ui.COL_SPRING_BLUE
 	return "·", ui.COL_FUJI_GRAY
 }
@@ -3383,7 +3409,7 @@ render_vis_cards :: proc(app: ^App_State, r: ^ui.Renderer, px, py, pw, ph: f32) 
 		case "pending": status = "drawing…"
 		case "stale":   status = "code changed — redrawing soon"
 		case "failed":  status = "couldn't draw"
-		case "none":    status = agent.pool_count(&app.pool) > 0 ? "queued" : "waiting for an agent"
+		case "none":    status = agent.pool_spec_paused(&app.pool) ? "waiting for an agent" : "queued"
 		case "ready":
 			if cur_on_vis && v.replaced do status = "i to edit"
 		}
@@ -3493,21 +3519,20 @@ render_explorer :: proc(app: ^App_State, r: ^ui.Renderer, h: f32) {
 	clear(&app.work_stop_btns)
 	y := f32(14)
 
-	n := agent.pool_count(&app.pool)
-	ui.draw_text(r, 12, y, fmt.tprintf("SPEC AGENTS (%d)", n), ui.COL_FUJI_GRAY, .Small)
+	spec_n := 0
+	for ag in app.agents_cache do if ag.role == "review" do spec_n += 1
+	spec_paused := agent.pool_spec_paused(&app.pool)
 	bh := m_sm.line_height + 2
-	bw := max(math.round(m_sm.cell_w + 10), f32(20))
-	plus_x := w - bw - 12
-	minus_x := plus_x - bw - 4
-	app.btn_agent_minus = {minus_x, y - 1, bw, bh}
-	app.btn_agent_plus = {plus_x, y - 1, bw, bh}
-	ui.draw_box(r, minus_x, y - 1, bw, bh, ui.COL_SUMI1, ui.COL_SUMI6, 1)
-	ui.draw_text(r, minus_x + math.round((bw - ui.measure_text(r, "-", .Small)) * 0.5), y, "-", ui.COL_OLD_WHITE, .Small)
-	ui.draw_box(r, plus_x, y - 1, bw, bh, ui.COL_SUMI1, ui.COL_SUMI6, 1)
-	ui.draw_text(r, plus_x + math.round((bw - ui.measure_text(r, "+", .Small)) * 0.5), y, "+", ui.COL_OLD_WHITE, .Small)
+	ui.draw_text(r, 12, y, fmt.tprintf("SPEC AGENTS (%d)", spec_n), ui.COL_FUJI_GRAY, .Small)
+	spec_label := spec_paused ? "Resume" : "Pause"
+	sw := ui.measure_text(r, spec_label, .Small) + 12
+	app.btn_spec_pause = {w - sw - 12, y - 1, sw, bh}
+	ui.draw_box(r, app.btn_spec_pause.x, app.btn_spec_pause.y, app.btn_spec_pause.z, app.btn_spec_pause.w,
+		spec_paused ? ui.COL_SUMI3 : ui.COL_SUMI1, spec_paused ? ui.COL_CARP_YELLOW : ui.COL_SUMI6, 1)
+	ui.draw_text(r, app.btn_spec_pause.x + 6, y, spec_label, spec_paused ? ui.COL_CARP_YELLOW : ui.COL_OLD_WHITE, .Small)
 	y += m_sm.line_height + 6
-	if n == 0 {
-		ui.draw_text(r, 12, y, truncate("paused — click + to start", max_sm_chars), ui.COL_FUJI_GRAY, .Small)
+	if spec_n == 0 {
+		ui.draw_text(r, 12, y, truncate(spec_paused ? "paused" : "nothing to look into", max_sm_chars), spec_paused ? ui.COL_CARP_YELLOW : ui.COL_FUJI_GRAY, .Small)
 		y += m_sm.line_height + 2
 	}
 	for ag in app.agents_cache {
@@ -3739,12 +3764,15 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 		if len(tv_hdr.title) > 0 do title = tv_hdr.title
 	}
 	title_chars := max(int((inner - right_reserved) / max(m_sm.cell_w, 1.0)), 8)
+	if cur_idx >= 0 {
+		if n := app.threads_cache[ordered[cur_idx].thread].needs_you; n > 0 do title = fmt.tprintf("%s · %d for you", title, n)
+	}
 	ui.draw_text(r, x + pad, hdr_ty, truncate(fmt.tprintf("THREADS · %s", title), title_chars), focused ? ui.COL_SPRING_BLUE : ui.COL_CRYSTAL_BLUE, .Small)
 	ui.draw_rect(r, x + 1, header_h, w - 1, 1, ui.COL_SUMI4)
 
 	footer_y := h - m_sm.line_height - 6
 	if cur_idx < 0 {
-		msg := agent.pool_count(&app.pool) > 0 ? "No open threads on this page. Agents open threads after you stop editing a section." : "No open threads. Agents are paused (:agents N or + in the explorer)."
+		msg := agent.pool_spec_paused(&app.pool) ? "No open threads. Spec agents are paused (:agents or Resume in the explorer)." : "No open threads on this page."
 		msg_lines := wrap_input_lines(r, msg, inner, .Regular)
 		my := content_top
 		for ln in msg_lines {
@@ -3760,10 +3788,15 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 	cards: []vault.Card
 	if app.cards_for == tv.id do cards = app.cards_cache[:]
 	bottom_idx := len(cards)
-	live_idx := -1
-	for c, i in cards do if tv.has_live && c.id == tv.live.id do live_idx = i
+	next_idx := -1
+	for c, i in cards {
+		if card_actionable(tv, c) {
+			next_idx = i
+			break
+		}
+	}
 	if app.panel_section_sel < 0 {
-		app.panel_section_sel = live_idx >= 0 ? live_idx : bottom_idx
+		app.panel_section_sel = next_idx >= 0 ? next_idx : bottom_idx
 		app.panel_scroll_to_sel = true
 	}
 	app.panel_section_sel = clamp(app.panel_section_sel, 0, bottom_idx)
@@ -3814,11 +3847,18 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 	total_h := f32(0)
 	for c, ci in cards {
 		lay := &layouts[ci]
-		lay.body = wrap_input_lines(r, c.body, inner - 18, .Regular)[:]
 		lay.extra = make([dynamic]string, 0, 4, context.temp_allocator)
+		if is_settled_card(c) {
+			// Settled cards fold to one line (plus the answer a question got).
+			if len(c.answer) > 0 do append(&lay.extra, fmt.tprintf("» %s", first_line(c.answer)))
+			lay.h = m.line_height * f32(1 + len(lay.extra)) + 6
+			total_h += lay.h + (ci > 0 ? CARD_GAP : 0)
+			continue
+		}
+		lay.body = wrap_input_lines(r, c.body, inner - 18, .Regular)[:]
 		h := m_sm.line_height + m.line_height * f32(max(len(lay.body), 1)) + 14
 		if len(c.quote) > 0 && c.kind != "message" do h += m.line_height + 3
-		interactive := c.kind == "question" && c.state == "open" && ci == live_idx
+		interactive := c.kind == "question" && card_actionable(tv, c) && ci == app.panel_section_sel
 		switch {
 		case interactive:
 			app.question_card_idx = ci
@@ -3884,11 +3924,12 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 		lay := layouts[ci]
 		card_h := lay.h
 		sign, col := card_style(c)
-		is_live := ci == live_idx
-		waiting := !is_live && vault.is_unresolved(c)
+		act := card_actionable(tv, c)
+		later := vault.is_unresolved(c) && c.wave > tv.wave
+		is_msg := c.kind == "message"
 		is_sel := focused && app.panel_section_sel == ci
 		in_sec := is_sel && (app.panel_mode == .In_Section || app.panel_mode == .Question_Input)
-		accent := waiting ? ui.with_alpha(col, 0.5) : col
+		accent := later ? ui.with_alpha(col, 0.5) : col
 
 		hit_y0 := max(y, clip_top)
 		hit_y1 := min(y + card_h, list_bottom)
@@ -3896,28 +3937,54 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 			append(&app.panel_section_hits, Panel_Section_Hit{section_idx = ci, y0 = hit_y0, y1 = hit_y1})
 		}
 
-		ui.draw_rect(r, x + pad, y, inner, card_h, is_sel ? ui.COL_SUMI3 : ui.COL_SUMI1)
-		if is_live do ui.draw_rect(r, x + pad, y, inner, card_h, ui.with_alpha(col, in_sec ? 0.11 : (is_sel ? 0.08 : 0.05)))
-		ui.draw_rect(r, x + pad, y, is_sel || is_live ? 3 : 2, card_h, accent)
-		if in_sec || (is_live && is_sel) {
+		if is_settled_card(c) {
+			if is_sel do ui.draw_rect(r, x + pad, y, inner, card_h, ui.COL_SUMI3)
+			sx := x + pad + 8
+			sx += ui.draw_text(r, sx, y + 3, "✓", ui.with_alpha(col, 0.6), .Regular) + 6
+			line := fmt.tprintf("%s %s · %s", c.kind, card_status(c), first_line(c.body))
+			ui.draw_text(r, sx, y + 3, truncate(line, max(int((x + pad + inner - sx - 4) / max(m.cell_w, 1.0)), 6)), ui.COL_FUJI_GRAY, .Regular)
+			for ln, li in lay.extra {
+				ui.draw_text(r, sx, y + 3 + m.line_height * f32(li + 1), truncate(ln, max(int((x + pad + inner - sx - 4) / max(m.cell_w, 1.0)), 6)), ui.with_alpha(ui.COL_CARP_YELLOW, 0.6), .Regular)
+			}
+			y += card_h + CARD_GAP
+			continue
+		}
+
+		if is_sel {
+			ui.draw_rect(r, x + pad, y, inner, card_h, ui.COL_SUMI3)
+		} else if !is_msg {
+			ui.draw_rect(r, x + pad, y, inner, card_h, ui.COL_SUMI1)
+		}
+		if act do ui.draw_rect(r, x + pad, y, inner, card_h, ui.with_alpha(col, in_sec ? 0.12 : 0.07))
+		bar_col := is_msg ? (c.role == "human" ? ui.with_alpha(ui.COL_SPRING_GREEN, 0.6) : ui.COL_SUMI4) : accent
+		ui.draw_rect(r, x + pad, y, act ? 3 : 2, card_h, bar_col)
+		if in_sec || (act && is_sel) {
 			ui.draw_box(r, x + pad, y, inner, card_h, ui.COL_TRANSPARENT, in_sec ? col : ui.with_alpha(col, 0.55), 1)
 		}
 
-		header := c.kind == "message" ? (c.role == "human" ? "you" : "") : fmt.tprintf("%s %s", sign, c.kind)
-		if st := card_status(c); len(st) > 0 do header = fmt.tprintf("%s · %s", header, st)
-		if waiting do header = fmt.tprintf("%s · waiting", header)
-		au := c.role == "human" ? "You" : c.author
+		header, header_col := fmt.tprintf("%s %s", sign, c.kind), accent
+		switch {
+		case is_msg:
+			header, header_col = c.role == "human" ? "You" : c.author, c.role == "human" ? ui.COL_SPRING_GREEN : ui.COL_FUJI_GRAY
+		case act:
+			header = fmt.tprintf("%s · needs you", header)
+		case later:
+			header = fmt.tprintf("%s · round %d", header, c.wave - tv.wave + 1)
+		case:
+			if st := card_status(c); len(st) > 0 do header = fmt.tprintf("%s · %s", header, st)
+		}
+		au := is_msg ? "" : c.author
 		au_w := ui.measure_text(r, au, .Small)
 		hdr_chars := max(int((inner - au_w - 24) / max(m_sm.cell_w, 1.0)), 6)
-		ui.draw_text(r, x + pad + 10, y + 6, truncate(header, hdr_chars), accent, .Small)
-		ui.draw_text(r, x + pad + inner - au_w - 8, y + 6, au, ui.COL_FUJI_GRAY, .Small)
+		ui.draw_text(r, x + pad + 10, y + 6, truncate(header, hdr_chars), header_col, .Small)
+		if len(au) > 0 do ui.draw_text(r, x + pad + inner - au_w - 8, y + 6, au, ui.COL_FUJI_GRAY, .Small)
 		ly := y + 8 + m_sm.line_height
-		if len(c.quote) > 0 && c.kind != "message" {
+		if len(c.quote) > 0 && !is_msg {
 			quote_chars := max(int((inner - 20) / max(m.cell_w, 1.0)), 8)
 			ui.draw_text(r, x + pad + 10, ly, truncate(fmt.tprintf("“%s”", c.quote), quote_chars), ui.with_alpha(accent, 0.85), .Regular)
 			ly += m.line_height + 3
 		}
-		body_col := waiting ? ui.COL_FUJI_GRAY : ui.COL_FUJI_WHITE
+		body_col := later ? ui.COL_FUJI_GRAY : (is_msg ? ui.COL_OLD_WHITE : ui.COL_FUJI_WHITE)
 		for ln in lay.body {
 			ui.draw_text(r, x + pad + 10, ly, ln, body_col, .Regular)
 			ly += m.line_height
@@ -3979,7 +4046,7 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 			}
 		} else if len(lay.extra) > 0 {
 			extra_col := is_text_card(c.kind) ? ui.COL_SPRING_GREEN : ui.COL_CARP_YELLOW
-			if waiting || (c.kind != "question" && !vault.is_unresolved(c)) do extra_col = ui.with_alpha(extra_col, 0.6)
+			if later do extra_col = ui.with_alpha(extra_col, 0.6)
 			for ln in lay.extra {
 				ui.draw_text(r, x + pad + 14, ly + 3, ln, extra_col, .Regular)
 				ly += m.line_height
@@ -4062,23 +4129,21 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 			} else if app.panel_section_sel < len(cards) {
 				c := cards[app.panel_section_sel]
 				switch {
-				case app.panel_section_sel != live_idx && vault.is_unresolved(c):
-					hint = "waiting on an earlier card  j/k: cards  r: reply  Esc"
-				case app.panel_section_sel != live_idx:
+				case vault.is_locked(c):
+					hint = "being worked on  r: reply  j/k: cards  Esc"
+				case vault.is_unresolved(c) && !card_actionable(tv, c):
+					hint = "planned for a later round  j/k: cards  r: reply  Esc"
+				case !card_actionable(tv, c):
 				case c.kind == "question":
 					hint = "i: answer  a: type answer  n: dismiss  r: reply  Esc"
 				case c.kind == "edit":
 					hint = "y: apply  n: reject  r: reply  j/k: cards  Esc"
 				case c.kind == "move":
 					hint = "y: move  n: reject  r: reply  j/k: cards  Esc"
-				case vault.is_locked(c):
-					hint = "being worked on  r: reply  j/k: cards  Esc"
 				case c.kind == "work" && (c.job_status == "failed" || c.job_status == "stopped"):
 					hint = "y: retry  n: drop  r: reply  j/k: cards  Esc"
 				case c.kind == "work":
 					hint = "y: approve  n: deny  r: reply  j/k: cards  Esc"
-				case c.kind == "close":
-					hint = "y: close thread  n: keep open  r: reply  Esc"
 				case vault.is_flag_kind(c.kind):
 					hint = "y: settled  n: dismiss  r: reply  j/k: cards  Esc"
 				}
@@ -4161,7 +4226,11 @@ render_status_bar :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_A
 
 	vi, col := editor.cursor_visual_pos(&app.buf)
 	open_n := len(app.threads_cache)
-	right := fmt.tprintf("%s?help  %d:%d", open_n > 0 ? fmt.tprintf("threads:%d  ", open_n) : "", max(vi + 1, 1), col + 1)
+	waiting_n := 0
+	for v in app.threads_cache do if v.needs_you > 0 do waiting_n += 1
+	threads_s := ""
+	if open_n > 0 do threads_s = waiting_n > 0 ? fmt.tprintf("threads:%d (%d for you)  ", open_n, waiting_n) : fmt.tprintf("threads:%d  ", open_n)
+	right := fmt.tprintf("%s?help  %d:%d", threads_s, max(vi + 1, 1), col + 1)
 	rw := ui.measure_text(r, right, .Small)
 	ui.draw_text(r, w - rw - 12, ty_sm, right, open_n > 0 ? ui.COL_SPRING_BLUE : ui.COL_FUJI_GRAY, .Small)
 
@@ -4195,7 +4264,7 @@ render_cmd_float :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_AP
 	tw := ui.draw_text(r, fx + 12, fy + 10, fmt.tprintf(":%s", shared.get_fixed_str(app.cmd_buf[:], app.cmd_len)), ui.COL_SURIMI_ORANGE, .Regular)
 	ui.draw_rect(r, fx + 13 + tw, fy + 11, 2, m_reg.line_height - 2, ui.COL_SURIMI_ORANGE)
 	hint_chars := max(int((fw - 24) / max(m_sm.cell_w, 1.0)), 8)
-	ui.draw_text(r, fx + 12, fy + fh - m_sm.line_height - 6, truncate(":new <title>  :open <page>  :report <text>  :agents N  :backend  :reaudit  :font  :q", hint_chars), ui.COL_FUJI_GRAY, .Small)
+	ui.draw_text(r, fx + 12, fy + fh - m_sm.line_height - 6, truncate(":new <title>  :open <page>  :report <text>  :agents  :backend  :rescout  :font  :q", hint_chars), ui.COL_FUJI_GRAY, .Small)
 }
 
 @(private)
@@ -4399,12 +4468,12 @@ render_help_float :: proc(r: ^ui.Renderer, host: ^shared.Host_API) {
 		{"]c / [c", "next / previous thread"},
 		{"Tab  or  <Space>t / <Space>T", "threads panel: focus / toggle"},
 		{"panel: j/k  i  Space  Enter", "cards, open a question, select answer, send"},
-		{"panel: y / n / r / x / H L", "accept / reject the live card, reply, dismiss thread, prev-next thread"},
+		{"panel: y / n / r / x / H L", "accept / reject the selected card, reply, dismiss thread, prev-next thread"},
 		{"panel: Ctrl+d / Ctrl+u", "scroll editor while in threads panel"},
 		{"<Space>c", "report a problem"},
 		{"<Space><Space>", "jump to a page or heading"},
 		{"<Space>e / <Space>E  <Space>u", "explorer (toggle / focus), provider usage"},
-		{";", "commands (:new, :agents N, :backend, :reaudit, …)"},
+		{";", "commands (:new, :agents, :backend, :rescout, …)"},
 		{"Ctrl + / - / 0", "font size"},
 		{"Ctrl+q", "quit"},
 	}

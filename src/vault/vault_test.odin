@@ -127,11 +127,9 @@ test_store :: proc(t: ^testing.T) {
 	testing.expect(t, ok)
 	defer close(db)
 
-	mark_reviewed(db, "p", "S", "text v1")
 	mark_worked(db, "p", "S", "text v0")
 	st, has := get_section_state(db, "p", "S", context.temp_allocator)
 	testing.expect(t, has)
-	testing.expect_value(t, st.reviewed_text, "text v1")
 	testing.expect_value(t, st.worked_text, "text v0")
 
 	jid := enqueue_job(db, "p", "S", "text v1", "text v0", "do it", "/repo")
@@ -373,7 +371,7 @@ test_finish_and_abandon_vis :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_cards_resolve_in_order :: proc(t: ^testing.T) {
+test_cards_resolve_in_waves :: proc(t: ^testing.T) {
 	root := temp_root(t)
 	defer os.remove_all(root)
 	db, ok := open(state_db_path(root, context.temp_allocator))
@@ -381,10 +379,10 @@ test_cards_resolve_in_order :: proc(t: ^testing.T) {
 	defer close(db)
 
 	tid := open_thread(db, "Threads as containers", "Clara")
-	q := add_card(db, Card{thread_id = tid, kind = "question", author = "Clara", body = "Which way?", options = "A\nB", page = "p", section = "S", quote = "threads have a type"})
+	q := add_card(db, Card{thread_id = tid, kind = "question", author = "Clara", body = "Which way?", options = "A\nB", page = "p", section = "S", quote = "threads have a type", wave = 1})
+	e := add_card(db, Card{thread_id = tid, kind = "edit", author = "Clara", body = "drop the line", page = "p", section = "S", quote = "can change its type", options = "", wave = 1})
 	jid := enqueue_job(db, "p", "S", "", "", "refactor threads", "/repo", status = "queued")
-	w := add_card(db, Card{thread_id = tid, kind = "work", author = "Clara", body = "refactor threads", page = "p", section = "S", job_id = jid})
-	e := add_card(db, Card{thread_id = tid, kind = "edit", author = "Clara", body = "drop the line", page = "p", section = "S", quote = "can change its type", options = ""})
+	w := add_card(db, Card{thread_id = tid, kind = "work", author = "Clara", body = "refactor threads", page = "p", section = "S", job_id = jid, wave = 2})
 
 	// Overlapping links are fine; a quote already covered isn't linked twice.
 	other := open_thread(db, "Colors", "Marco")
@@ -392,15 +390,19 @@ test_cards_resolve_in_order :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(list_links(db, tid, context.temp_allocator)), 2)
 	testing.expect_value(t, len(list_open_threads(db, "p", context.temp_allocator)), 2)
 
-	live, has := live_card(db, tid, context.temp_allocator)
-	testing.expect(t, has)
-	testing.expect_value(t, live.id, q)
-
-	// Queued work waits for the unanswered question before it.
+	// Both cards in the first wave wait on the user; the work waits for them.
+	v, _ := get_thread_view(db, tid, context.temp_allocator)
+	testing.expect_value(t, v.wave, 1)
+	testing.expect_value(t, v.needs_you, 2)
+	testing.expect_value(t, v.first.id, q)
 	_, claimed := claim_job(db, "Iris", context.temp_allocator)
 	testing.expect(t, !claimed)
 
-	// Revising in place works until a card is settled.
+	// Settling one card of the wave doesn't wake the agent; finishing the wave does.
+	set_card_state(db, e, "accepted")
+	c, _ := get_card(db, e, context.temp_allocator)
+	card_settled(db, c)
+	testing.expect_value(t, len(list_threads_needing_turn(db, context.temp_allocator)), 0)
 	testing.expect(t, revise_card(db, q, "Which way, really?", "", "A\nB\nC"))
 	answer_question(db, q, "B")
 	testing.expect(t, !revise_card(db, q, "too late", "", ""))
@@ -408,22 +410,30 @@ test_cards_resolve_in_order :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(awaiting), 1)
 	testing.expect_value(t, awaiting[0].id, tid)
 
-	live, _ = live_card(db, tid, context.temp_allocator)
-	testing.expect_value(t, live.id, w)
+	v, _ = get_thread_view(db, tid, context.temp_allocator)
+	testing.expect_value(t, v.wave, 2)
+	testing.expect_value(t, v.needs_you, 0)
 	job, claimed2 := claim_job(db, "Iris", context.temp_allocator)
 	testing.expect(t, claimed2)
 	testing.expect_value(t, job.id, jid)
 	testing.expect(t, thread_is_locked(db, tid))
 	testing.expect(t, !set_thread_status(db, tid, "dismissed"))
-
 	finish_job(db, jid, "landed", "done")
-	live, _ = live_card(db, tid, context.temp_allocator)
-	testing.expect_value(t, live.id, e)
-	testing.expect(t, !request_close_if_settled(db, tid, "Specify", "close?"))
-	set_card_state(db, e, "accepted")
-	testing.expect(t, request_close_if_settled(db, tid, "Specify", "Everything here is done. Close it?"))
-	live, _ = live_card(db, tid, context.temp_allocator)
-	testing.expect_value(t, live.kind, "close")
-	testing.expect(t, set_thread_status(db, tid, "closed"))
+	testing.expect_value(t, plan_base_wave(db, tid), 3)
+	_ = w
+
+	// Merging moves the cards and links over and wakes the target's agent.
+	set_thread_awaiting(db, tid, false)
+	testing.expect(t, merge_thread(db, other, tid, "Marco"))
+	merged, _ := get_thread(db, other, context.temp_allocator)
+	testing.expect_value(t, merged.status, "merged")
+	testing.expect_value(t, merged.merged_into, tid)
+	v, _ = get_thread_view(db, tid, context.temp_allocator)
+	testing.expect_value(t, v.wave, 3)
+	testing.expect_value(t, v.needs_you, 1)
+	testing.expect(t, v.awaiting_agent)
 	testing.expect_value(t, len(list_open_threads(db, "p", context.temp_allocator)), 1)
+
+	testing.expect(t, set_thread_status(db, tid, "closed"))
+	testing.expect_value(t, len(list_open_threads(db, "p", context.temp_allocator)), 0)
 }

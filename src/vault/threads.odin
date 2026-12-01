@@ -4,14 +4,15 @@ import "base:runtime"
 import "core:fmt"
 import "core:strings"
 
-// A thread is a conversation about a topic in the spec or code. It links to any
-// spans of text it touches (threads may overlap) and holds an ordered list of
-// cards: messages, questions, edits, moves, work, flags and a request to close.
-// Cards resolve strictly in order: the earliest unresolved card is the live one,
-// and nothing after it (work included) proceeds until it is settled.
-// Each open thread has one agent that takes its turns. Other agents don't post into
-// a thread directly: they send its agent a proposal, which it accepts, works into its
-// own cards, splits off into a thread of its own, or drops.
+// A thread is a conversation about a topic in the spec or code, owned by one agent
+// from start to finish. It links to any spans of text it touches (threads may
+// overlap) and holds cards: messages, questions, edits, moves, work and flags.
+// Its agent plans cards in waves. The user can act on every card in the current
+// wave (the lowest one with anything unresolved) in any order; later waves wait,
+// and work runs only once every earlier wave is resolved. When a wave is done the
+// agent takes a turn. The agent decides when the thread is resolved, and may merge
+// it into another thread its conversation has converged with. Other agents don't
+// post into a thread: they send its agent a note, which it works in or declines.
 
 THREADS_SQL :: `
 CREATE TABLE IF NOT EXISTS threads (
@@ -20,6 +21,7 @@ CREATE TABLE IF NOT EXISTS threads (
 	status         TEXT NOT NULL DEFAULT 'open',
 	agent          TEXT NOT NULL DEFAULT '',
 	awaiting_agent INTEGER NOT NULL DEFAULT 0,
+	merged_into    INTEGER NOT NULL DEFAULT 0,
 	created_at     INTEGER NOT NULL,
 	updated_at     INTEGER NOT NULL
 );
@@ -48,6 +50,7 @@ CREATE TABLE IF NOT EXISTS cards (
 	target_page    TEXT NOT NULL DEFAULT '',
 	target_content TEXT NOT NULL DEFAULT '',
 	job_id         INTEGER NOT NULL DEFAULT 0,
+	wave           INTEGER NOT NULL DEFAULT 1,
 	state          TEXT NOT NULL DEFAULT '',
 	answer         TEXT NOT NULL DEFAULT '',
 	created_at     INTEGER NOT NULL,
@@ -56,29 +59,25 @@ CREATE TABLE IF NOT EXISTS cards (
 CREATE INDEX IF NOT EXISTS idx_cards_thread ON cards(thread_id, id);
 CREATE INDEX IF NOT EXISTS idx_cards_job ON cards(job_id);
 
-CREATE TABLE IF NOT EXISTS proposals (
-	id          INTEGER PRIMARY KEY AUTOINCREMENT,
-	thread_id   INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
-	from_agent  TEXT NOT NULL,
-	cards_json  TEXT NOT NULL,
-	page        TEXT NOT NULL DEFAULT '',
-	section     TEXT NOT NULL DEFAULT '',
-	target_repo TEXT NOT NULL DEFAULT '',
-	report_id   INTEGER NOT NULL DEFAULT 0,
-	auto_start  INTEGER NOT NULL DEFAULT 0,
-	status      TEXT NOT NULL DEFAULT 'pending',
-	reason      TEXT NOT NULL DEFAULT '',
-	created_at  INTEGER NOT NULL
+CREATE TABLE IF NOT EXISTS notes (
+	id         INTEGER PRIMARY KEY AUTOINCREMENT,
+	thread_id  INTEGER NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+	from_agent TEXT NOT NULL,
+	body       TEXT NOT NULL,
+	status     TEXT NOT NULL DEFAULT 'pending',
+	reason     TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_proposals_thread ON proposals(thread_id, status);
+CREATE INDEX IF NOT EXISTS idx_notes_thread ON notes(thread_id, status);
 `
 
 Thread :: struct {
 	id:             i64,
 	title:          string,
-	status:         string, // open | closed | dismissed
-	agent:          string, // the agent that takes this thread's turns
+	status:         string, // open | closed | dismissed | merged
+	agent:          string, // the agent that owns this thread; empty while orphaned
 	awaiting_agent: bool,
+	merged_into:    i64,
 	created_at:     i64,
 	updated_at:     i64,
 }
@@ -98,7 +97,7 @@ Link :: struct {
 //   move                                       — pending | accepted | rejected | withdrawn
 //   work                                       — follows its job's status
 //   contradiction | disagreement | suggestion  — open | settled
-//   close                                      — pending | accepted | declined
+// wave orders the agent's plan; the lowest wave with anything unresolved is current.
 Card :: struct {
 	id:             i64,
 	thread_id:      i64,
@@ -114,22 +113,25 @@ Card :: struct {
 	target_content: string,
 	job_id:         i64,
 	job_status:     string,
+	wave:           int,
 	state:          string,
 	answer:         string,
 	created_at:     i64,
 	updated_at:     i64,
 }
 
-// A thread as it is listed: its links and its live card.
+// A thread as it is listed.
 Thread_View :: struct {
 	using thread: Thread,
 	links:        [dynamic]Link,
-	live:         Card,
-	has_live:     bool,
+	wave:         int,  // the current wave; 0 when nothing is unresolved
+	needs_you:    int,  // cards in the current wave waiting on the user
+	first:        Card, // the first of them
+	in_progress:  bool, // work is queued or running
 	card_count:   int,
 }
 
-CARD_KINDS :: []string{"message", "question", "edit", "move", "work", "contradiction", "disagreement", "suggestion", "close"}
+CARD_KINDS :: []string{"message", "question", "edit", "move", "work", "contradiction", "disagreement", "suggestion"}
 
 is_flag_kind :: proc(kind: string) -> bool {
 	return kind == "contradiction" || kind == "disagreement" || kind == "suggestion"
@@ -143,17 +145,17 @@ is_card_kind :: proc(kind: string) -> bool {
 initial_state :: proc(kind: string) -> string {
 	switch kind {
 	case "question", "contradiction", "disagreement", "suggestion": return "open"
-	case "edit", "move", "close":                                   return "pending"
+	case "edit", "move":                                            return "pending"
 	}
 	return ""
 }
 
-// Whether a card still holds its thread up.
+// Whether a card still holds its wave open.
 is_unresolved :: proc(c: Card) -> bool {
 	switch c.kind {
 	case "question", "contradiction", "disagreement", "suggestion":
 		return c.state == "open"
-	case "edit", "move", "close":
+	case "edit", "move":
 		return c.state == "pending"
 	case "work":
 		switch c.job_status {
@@ -161,6 +163,12 @@ is_unresolved :: proc(c: Card) -> bool {
 		}
 	}
 	return false
+}
+
+// Whether a card waits on the user (when its wave is current).
+needs_user :: proc(c: Card) -> bool {
+	if c.kind == "work" do return c.job_status == "proposed" || c.job_status == "failed" || c.job_status == "stopped"
+	return is_unresolved(c)
 }
 
 // A card its agent may still revise in place.
@@ -183,11 +191,11 @@ is_locked :: proc(c: Card) -> bool {
 
 // SQL for "card c still holds its thread up"; mirrors is_unresolved.
 UNRESOLVED_SQL :: `((c.kind IN ('question', 'contradiction', 'disagreement', 'suggestion') AND c.state = 'open')
-	OR (c.kind IN ('edit', 'move', 'close') AND c.state = 'pending')
+	OR (c.kind IN ('edit', 'move') AND c.state = 'pending')
 	OR (c.kind = 'work' AND COALESCE((SELECT jj.status FROM jobs jj WHERE jj.id = c.job_id), '') IN ('proposed', 'queued', 'running', 'failed', 'stopped')))`
 
-THREAD_COLS :: "t.id, t.title, t.status, t.agent, t.awaiting_agent, t.created_at, t.updated_at"
-CARD_COLS :: "c.id, c.thread_id, c.kind, c.author, c.role, c.body, c.page, c.section, c.quote, c.options, c.target_page, c.target_content, c.job_id, c.state, c.answer, c.created_at, c.updated_at, COALESCE((SELECT j.status FROM jobs j WHERE j.id = c.job_id), '')"
+THREAD_COLS :: "t.id, t.title, t.status, t.agent, t.awaiting_agent, t.created_at, t.updated_at, t.merged_into"
+CARD_COLS :: "c.id, c.thread_id, c.kind, c.author, c.role, c.body, c.page, c.section, c.quote, c.options, c.target_page, c.target_content, c.job_id, c.state, c.answer, c.created_at, c.updated_at, COALESCE((SELECT j.status FROM jobs j WHERE j.id = c.job_id), ''), c.wave"
 
 @(private)
 read_thread :: proc(stmt: ^Stmt, allocator: runtime.Allocator) -> Thread {
@@ -199,6 +207,7 @@ read_thread :: proc(stmt: ^Stmt, allocator: runtime.Allocator) -> Thread {
 		awaiting_agent = col_i64(stmt, 4) != 0,
 		created_at     = col_i64(stmt, 5),
 		updated_at     = col_i64(stmt, 6),
+		merged_into    = col_i64(stmt, 7),
 	}
 }
 
@@ -223,6 +232,7 @@ read_card :: proc(stmt: ^Stmt, allocator: runtime.Allocator) -> Card {
 		created_at     = col_i64(stmt, 15),
 		updated_at     = col_i64(stmt, 16),
 		job_status     = col_str(stmt, 17, allocator),
+		wave           = int(col_i64(stmt, 18)),
 	}
 }
 
@@ -248,10 +258,24 @@ get_thread :: proc(db: ^DB, id: i64, allocator := context.allocator) -> (t: Thre
 get_thread_view :: proc(db: ^DB, id: i64, allocator := context.allocator) -> (v: Thread_View, ok: bool) {
 	t := get_thread(db, id, allocator) or_return
 	v.thread = t
-	v.links = list_links(db, id, allocator)
-	v.live, v.has_live = live_card(db, id, allocator)
-	v.card_count = count_cards(db, id)
+	fill_view(db, &v, allocator)
 	return v, true
+}
+
+@(private)
+fill_view :: proc(db: ^DB, v: ^Thread_View, allocator: runtime.Allocator) {
+	v.links = list_links(db, v.id, allocator)
+	cards := list_cards(db, v.id, context.temp_allocator)
+	v.card_count = len(cards)
+	for c in cards {
+		if is_unresolved(c) && (v.wave == 0 || c.wave < v.wave) do v.wave = c.wave
+		if is_locked(c) do v.in_progress = true
+	}
+	for c in cards {
+		if c.wave != v.wave || !needs_user(c) do continue
+		if v.needs_you == 0 do v.first, _ = get_card(db, c.id, allocator)
+		v.needs_you += 1
+	}
 }
 
 set_thread_title :: proc(db: ^DB, id: i64, title: string) {
@@ -266,17 +290,26 @@ set_thread_awaiting :: proc(db: ^DB, id: i64, awaiting: bool) {
 	_ = exec_args(db, "UPDATE threads SET awaiting_agent = ?2, updated_at = ?3 WHERE id = ?1;", id, awaiting, now_ms())
 }
 
-// Closes a thread (closed: settled; dismissed: the user dropped it), withdrawing work
-// that hasn't started. A thread whose work is queued or running stays open.
+// Ends a thread (closed: its agent resolved it; dismissed: the user dropped it),
+// withdrawing whatever is still pending. A thread whose work is queued or running stays open.
 set_thread_status :: proc(db: ^DB, id: i64, status: string) -> bool {
 	if thread_is_locked(db, id) do return false
 	now := now_ms()
 	_ = exec_args(db, "UPDATE jobs SET status = 'withdrawn', updated_at = ?2 WHERE status IN ('proposed', 'failed', 'stopped') AND id IN (SELECT job_id FROM cards WHERE thread_id = ?1 AND kind = 'work');", id, now)
 	_ = exec_args(db, "UPDATE cards SET state = 'withdrawn', updated_at = ?2 WHERE thread_id = ?1 AND kind IN ('edit', 'move') AND state = 'pending';", id, now)
-	_ = exec_args(db, "UPDATE cards SET state = ?3, updated_at = ?2 WHERE thread_id = ?1 AND kind = 'close' AND state = 'pending';", id, now, status == "closed" ? "accepted" : "declined")
+	_ = exec_args(db, "UPDATE cards SET state = 'dismissed', updated_at = ?2 WHERE thread_id = ?1 AND kind = 'question' AND state = 'open';", id, now)
+	_ = exec_args(db, "UPDATE cards SET state = 'settled', updated_at = ?2 WHERE thread_id = ?1 AND kind IN ('contradiction', 'disagreement', 'suggestion') AND state = 'open';", id, now)
+	_ = exec_args(db, "UPDATE notes SET status = 'declined', reason = 'the thread ended' WHERE thread_id = ?1 AND status = 'pending';", id)
 	_ = exec_args(db, "UPDATE threads SET status = ?2, awaiting_agent = 0, updated_at = ?3 WHERE id = ?1;", id, status, now)
 	_ = exec_args(db, "UPDATE reports SET status = 'resolved', updated_at = ?2 WHERE thread_id = ?1 AND status IN ('gap', 'spec_change', 'bug');", id, now)
 	return true
+}
+
+delete_thread :: proc(db: ^DB, id: i64) {
+	_ = exec_args(db, "DELETE FROM cards WHERE thread_id = ?1;", id)
+	_ = exec_args(db, "DELETE FROM links WHERE thread_id = ?1;", id)
+	_ = exec_args(db, "DELETE FROM notes WHERE thread_id = ?1;", id)
+	_ = exec_args(db, "DELETE FROM threads WHERE id = ?1;", id)
 }
 
 thread_is_locked :: proc(db: ^DB, id: i64) -> bool {
@@ -297,11 +330,7 @@ list_threads_where :: proc(db: ^DB, sql: cstring, page: string, allocator: runti
 		append(&out, Thread_View{thread = read_thread(stmt, allocator)})
 	}
 	sqlite3_finalize(stmt)
-	for &v in out {
-		v.links = list_links(db, v.id, allocator)
-		v.live, v.has_live = live_card(db, v.id, allocator)
-		v.card_count = count_cards(db, v.id)
-	}
+	for &v in out do fill_view(db, &v, allocator)
 	return out
 }
 
@@ -312,21 +341,27 @@ list_open_threads :: proc(db: ^DB, page: string, allocator := context.allocator)
 		page, allocator)
 }
 
-// Threads the user dismissed that touch a page, newest first, so agents don't raise them again.
-list_dismissed_threads :: proc(db: ^DB, page: string, allocator := context.allocator) -> [dynamic]Thread_View {
+// Recently ended threads with a status (closed or dismissed), newest first, so agents don't raise them again.
+list_ended_threads :: proc(db: ^DB, status: string, allocator := context.allocator) -> [dynamic]Thread_View {
 	return list_threads_where(db,
-		"SELECT " + THREAD_COLS + " FROM threads t WHERE t.status = 'dismissed' AND (?1 = '' OR EXISTS (SELECT 1 FROM links l WHERE l.thread_id = t.id AND l.page = ?1)) ORDER BY t.id DESC LIMIT 30;",
-		page, allocator)
+		"SELECT " + THREAD_COLS + " FROM threads t WHERE t.status = ?1 ORDER BY t.updated_at DESC LIMIT 30;",
+		status, allocator)
 }
 
-// Open threads whose agent has a turn to take: the user acted, or another agent proposed something.
+// Open threads whose agent has a turn to take: a wave finished, the user wrote, work
+// landed or failed, or another agent sent a note.
 list_threads_needing_turn :: proc(db: ^DB, allocator := context.allocator) -> [dynamic]Thread {
 	out := make([dynamic]Thread, 0, 4, allocator)
-	stmt := prepare(db, "SELECT " + THREAD_COLS + " FROM threads t WHERE t.status = 'open' AND (t.awaiting_agent = 1 OR EXISTS (SELECT 1 FROM proposals pr WHERE pr.thread_id = t.id AND pr.status = 'pending')) ORDER BY t.updated_at;")
+	stmt := prepare(db, "SELECT " + THREAD_COLS + " FROM threads t WHERE t.status = 'open' AND (t.awaiting_agent = 1 OR EXISTS (SELECT 1 FROM notes n WHERE n.thread_id = t.id AND n.status = 'pending')) ORDER BY t.updated_at;")
 	if stmt == nil do return out
 	defer sqlite3_finalize(stmt)
 	for sqlite3_step(stmt) == SQLITE_ROW do append(&out, read_thread(stmt, allocator))
 	return out
+}
+
+// Open threads without an agent, oldest first.
+list_orphaned_threads :: proc(db: ^DB, allocator := context.allocator) -> [dynamic]Thread_View {
+	return list_threads_where(db, "SELECT " + THREAD_COLS + " FROM threads t WHERE t.status = 'open' AND t.agent = '' AND ?1 = ?1 ORDER BY t.id;", "", allocator)
 }
 
 // Whether an open thread already belongs to this agent name.
@@ -407,11 +442,12 @@ delete_link :: proc(db: ^DB, id: i64) {
 add_card :: proc(db: ^DB, c: Card) -> i64 {
 	state := len(c.state) > 0 ? c.state : initial_state(c.kind)
 	role := len(c.role) > 0 ? c.role : "agent"
+	wave := c.wave > 0 ? c.wave : max(current_wave(db, c.thread_id), 1)
 	now := now_ms()
 	if !exec_args(db,
-		`INSERT INTO cards (thread_id, kind, author, role, body, page, section, quote, options, target_page, target_content, job_id, state, answer, created_at, updated_at)
-		 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15);`,
-		c.thread_id, c.kind, c.author, role, c.body, c.page, c.section, strings.trim_space(c.quote), c.options, c.target_page, c.target_content, c.job_id, state, c.answer, now) {
+		`INSERT INTO cards (thread_id, kind, author, role, body, page, section, quote, options, target_page, target_content, job_id, state, answer, created_at, updated_at, wave)
+		 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15, ?16);`,
+		c.thread_id, c.kind, c.author, role, c.body, c.page, c.section, strings.trim_space(c.quote), c.options, c.target_page, c.target_content, c.job_id, state, c.answer, now, wave) {
 		return 0
 	}
 	id := sqlite3_last_insert_rowid(db)
@@ -455,14 +491,38 @@ count_cards :: proc(db: ^DB, thread_id: i64) -> int {
 	return 0
 }
 
-// The earliest card still holding the thread up.
-live_card :: proc(db: ^DB, thread_id: i64, allocator := context.allocator) -> (c: Card, ok: bool) {
-	stmt := prepare(db, "SELECT " + CARD_COLS + " FROM cards c WHERE c.thread_id = ?1 AND " + UNRESOLVED_SQL + " ORDER BY c.id LIMIT 1;")
-	if stmt == nil do return {}, false
+// The lowest wave with anything unresolved, or 0.
+current_wave :: proc(db: ^DB, thread_id: i64) -> int {
+	stmt := prepare(db, "SELECT COALESCE(MIN(c.wave), 0) FROM cards c WHERE c.thread_id = ?1 AND " + UNRESOLVED_SQL + ";")
+	if stmt == nil do return 0
 	defer sqlite3_finalize(stmt)
 	sqlite3_bind_int64(stmt, 1, thread_id)
-	if sqlite3_step(stmt) == SQLITE_ROW do return read_card(stmt, allocator), true
-	return {}, false
+	if sqlite3_step(stmt) == SQLITE_ROW do return int(col_i64(stmt, 0))
+	return 0
+}
+
+// The wave an agent's next cards start in: the current one, or a new one after
+// everything posted so far when nothing is unresolved.
+plan_base_wave :: proc(db: ^DB, thread_id: i64) -> int {
+	if w := current_wave(db, thread_id); w > 0 do return w
+	stmt := prepare(db, "SELECT COALESCE(MAX(wave), 0) FROM cards WHERE thread_id = ?1;")
+	if stmt == nil do return 1
+	defer sqlite3_finalize(stmt)
+	sqlite3_bind_int64(stmt, 1, thread_id)
+	if sqlite3_step(stmt) == SQLITE_ROW do return int(col_i64(stmt, 0)) + 1
+	return 1
+}
+
+// After the user settles a card: once nothing in its wave or before is unresolved,
+// the thread's agent takes its turn.
+card_settled :: proc(db: ^DB, c: Card) {
+	stmt := prepare(db, "SELECT 1 FROM cards c WHERE c.thread_id = ?1 AND c.wave <= ?2 AND " + UNRESOLVED_SQL + " LIMIT 1;")
+	if stmt == nil do return
+	sqlite3_bind_int64(stmt, 1, c.thread_id)
+	sqlite3_bind_int64(stmt, 2, i64(c.wave))
+	open := sqlite3_step(stmt) == SQLITE_ROW
+	sqlite3_finalize(stmt)
+	if !open do set_thread_awaiting(db, c.thread_id, true)
 }
 
 set_card_state :: proc(db: ^DB, id: i64, state: string) {
@@ -473,12 +533,12 @@ set_card_job :: proc(db: ^DB, id, job_id: i64) {
 	_ = exec_args(db, "UPDATE cards SET job_id = ?2, updated_at = ?3 WHERE id = ?1;", id, job_id, now_ms())
 }
 
-// Revises a card that is still open for revision; false when it no longer is.
-revise_card :: proc(db: ^DB, id: i64, body, quote, options: string) -> bool {
+// Revises a card that is still open for revision (wave 0 keeps its wave); false when it no longer is.
+revise_card :: proc(db: ^DB, id: i64, body, quote, options: string, wave := 0) -> bool {
 	c, ok := get_card(db, id, context.temp_allocator)
 	if !ok || !is_revisable(c) do return false
 	q := strings.trim_space(quote)
-	_ = exec_args(db, "UPDATE cards SET body = ?2, quote = ?3, options = ?4, updated_at = ?5 WHERE id = ?1;", id, body, q, options, now_ms())
+	_ = exec_args(db, "UPDATE cards SET body = ?2, quote = ?3, options = ?4, wave = ?5, updated_at = ?6 WHERE id = ?1;", id, body, q, options, wave > 0 ? wave : c.wave, now_ms())
 	if c.kind == "work" && c.job_id > 0 {
 		_ = exec_args(db, "UPDATE jobs SET summary = ?2, updated_at = ?3 WHERE id = ?1 AND status IN ('proposed', 'failed', 'stopped');", c.job_id, body, now_ms())
 	}
@@ -486,12 +546,12 @@ revise_card :: proc(db: ^DB, id: i64, body, quote, options: string) -> bool {
 	return true
 }
 
-// Records the user's answer to a question and wakes the thread's agent.
+// Records the user's answer to a question.
 answer_question :: proc(db: ^DB, id: i64, answer: string) {
 	c, ok := get_card(db, id, context.temp_allocator)
 	if !ok do return
 	_ = exec_args(db, "UPDATE cards SET state = 'answered', answer = ?2, updated_at = ?3 WHERE id = ?1;", id, answer, now_ms())
-	set_thread_awaiting(db, c.thread_id, true)
+	card_settled(db, c)
 }
 
 // The work card a job belongs to.
@@ -504,65 +564,70 @@ job_card :: proc(db: ^DB, job_id: i64, allocator := context.allocator) -> (c: Ca
 	return {}, false
 }
 
-// Once nothing in a thread is pending, asks the user to close it.
-request_close_if_settled :: proc(db: ^DB, thread_id: i64, author, body: string) -> bool {
-	t, ok := get_thread(db, thread_id, context.temp_allocator)
-	if !ok || t.status != "open" do return false
-	if _, live := live_card(db, thread_id, context.temp_allocator); live do return false
-	return add_card(db, Card{thread_id = thread_id, kind = "close", author = author, body = body}) > 0
+// Merges a thread into another its conversation has converged with. Its cards and
+// links move over, its unresolved cards join the target's plan, and the target's
+// agent takes a turn to reconcile them.
+merge_thread :: proc(db: ^DB, from, into: i64, agent: string) -> bool {
+	src, ok := get_thread(db, from, context.temp_allocator)
+	dst, dok := get_thread(db, into, context.temp_allocator)
+	if !ok || !dok || from == into || src.status != "open" || dst.status != "open" do return false
+	src_base := max(current_wave(db, from), 1)
+	dst_base := plan_base_wave(db, into)
+	now := now_ms()
+	_ = exec_args(db, "UPDATE cards SET wave = wave - ?2 + ?3 WHERE thread_id = ?1 AND wave >= ?2;", from, src_base, dst_base)
+	_ = exec_args(db, "UPDATE cards SET thread_id = ?2, updated_at = ?3 WHERE thread_id = ?1;", from, into, now)
+	for l in list_links(db, from, context.temp_allocator) do add_link(db, into, l.page, l.section, l.quote)
+	_ = exec_args(db, "DELETE FROM links WHERE thread_id = ?1;", from)
+	_ = exec_args(db, "UPDATE notes SET thread_id = ?2 WHERE thread_id = ?1;", from, into)
+	_ = exec_args(db, "UPDATE reports SET thread_id = ?2 WHERE thread_id = ?1;", from, into)
+	_ = exec_args(db, "UPDATE threads SET status = 'merged', merged_into = ?2, awaiting_agent = 0, updated_at = ?3 WHERE id = ?1;", from, into, now)
+	add_card(db, Card{thread_id = into, kind = "message", author = agent, body = fmt.tprintf("Merged in \"%s\".", src.title)})
+	set_thread_awaiting(db, into, true)
+	return true
 }
 
-// --- proposals between agents ---
+// --- notes between agents ---
 
-Proposal :: struct {
-	id:          i64,
-	thread_id:   i64,
-	from_agent:  string,
-	cards_json:  string, // the cards as the proposing agent posted them
-	page:        string,
-	section:     string,
-	target_repo: string,
-	report_id:   i64,
-	auto_start:  bool,
-	status:      string, // pending | accepted | absorbed | separate | dropped
-	reason:      string,
+// A note one agent sends the owner of another thread: something it wants raised there.
+Note :: struct {
+	id:         i64,
+	thread_id:  i64,
+	from_agent: string,
+	body:       string,
+	status:     string, // pending | taken | declined
+	reason:     string,
 }
 
-add_proposal :: proc(db: ^DB, pr: Proposal) -> i64 {
-	if !exec_args(db,
-		"INSERT INTO proposals (thread_id, from_agent, cards_json, page, section, target_repo, report_id, auto_start, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);",
-		pr.thread_id, pr.from_agent, pr.cards_json, pr.page, pr.section, pr.target_repo, pr.report_id, pr.auto_start, now_ms()) {
+add_note :: proc(db: ^DB, thread_id: i64, from_agent, body: string) -> i64 {
+	if !exec_args(db, "INSERT INTO notes (thread_id, from_agent, body, created_at) VALUES (?1, ?2, ?3, ?4);", thread_id, from_agent, body, now_ms()) {
 		return 0
 	}
 	return sqlite3_last_insert_rowid(db)
 }
 
-list_pending_proposals :: proc(db: ^DB, thread_id: i64, allocator := context.allocator) -> [dynamic]Proposal {
-	out := make([dynamic]Proposal, 0, 2, allocator)
-	stmt := prepare(db, "SELECT id, thread_id, from_agent, cards_json, page, section, target_repo, report_id, auto_start, status, reason FROM proposals WHERE thread_id = ?1 AND status = 'pending' ORDER BY id;")
+// A thread's notes; only pending ones unless all.
+list_notes :: proc(db: ^DB, thread_id: i64, all := false, allocator := context.allocator) -> [dynamic]Note {
+	out := make([dynamic]Note, 0, 2, allocator)
+	stmt := prepare(db, "SELECT id, thread_id, from_agent, body, status, reason FROM notes WHERE thread_id = ?1 AND (?2 = 1 OR status = 'pending') ORDER BY id;")
 	if stmt == nil do return out
 	defer sqlite3_finalize(stmt)
 	sqlite3_bind_int64(stmt, 1, thread_id)
+	sqlite3_bind_int64(stmt, 2, all ? 1 : 0)
 	for sqlite3_step(stmt) == SQLITE_ROW {
-		append(&out, Proposal{
-			id          = col_i64(stmt, 0),
-			thread_id   = col_i64(stmt, 1),
-			from_agent  = col_str(stmt, 2, allocator),
-			cards_json  = col_str(stmt, 3, allocator),
-			page        = col_str(stmt, 4, allocator),
-			section     = col_str(stmt, 5, allocator),
-			target_repo = col_str(stmt, 6, allocator),
-			report_id   = col_i64(stmt, 7),
-			auto_start  = col_i64(stmt, 8) != 0,
-			status      = col_str(stmt, 9, allocator),
-			reason      = col_str(stmt, 10, allocator),
+		append(&out, Note{
+			id         = col_i64(stmt, 0),
+			thread_id  = col_i64(stmt, 1),
+			from_agent = col_str(stmt, 2, allocator),
+			body       = col_str(stmt, 3, allocator),
+			status     = col_str(stmt, 4, allocator),
+			reason     = col_str(stmt, 5, allocator),
 		})
 	}
 	return out
 }
 
-set_proposal_status :: proc(db: ^DB, id: i64, status, reason: string) {
-	_ = exec_args(db, "UPDATE proposals SET status = ?2, reason = ?3 WHERE id = ?1;", id, status, reason)
+set_note_status :: proc(db: ^DB, id: i64, status, reason: string) {
+	_ = exec_args(db, "UPDATE notes SET status = ?2, reason = ?3 WHERE id = ?1;", id, status, reason)
 }
 
 @(private)

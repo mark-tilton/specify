@@ -399,7 +399,7 @@ extract_structured_object :: proc(raw_stdout: string, allocator := context.temp_
 				return so, true
 			}
 			// A bare answer in one of Specify's schemas.
-			for key in ([?]string{"posts", "findings", "outcome", "reply", "close", "replacement", "source"}) {
+			for key in ([?]string{"decision", "posts", "outcome", "reply", "resolve", "replacement", "source"}) {
 				if _, has := root[key]; has do return root, true
 			}
 			for key in ([?]string{"response", "result", "text"}) {

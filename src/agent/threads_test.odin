@@ -26,106 +26,152 @@ threads_fixture :: proc(t: ^testing.T) -> (root: string, db: ^vault.DB) {
 	return
 }
 
-@(test)
-test_post_cards_and_proposals :: proc(t: ^testing.T) {
-	root, db := threads_fixture(t)
-	defer os.remove_all(root)
-	defer vault.close(db)
-	p := Pool{root = root}
-	defer free_handed_names(&p)
-
-	posted := post_cards(&p, db, Post_Context{root = root, author = "Clara"}, jval(`[
-		{"thread": 0, "title": "Thread types", "kind": "question", "quote": "Threads have a type.", "body": "Cards or threads?", "options": ["Cards", "Threads"], "from_request": false, "target_page": "", "target_content": ""},
-		{"thread": 0, "title": "Thread types", "kind": "edit", "quote": "Answers can change it.", "body": "Drop the line", "options": ["Answers settle it."], "from_request": false, "target_page": "", "target_content": ""},
-		{"thread": 0, "title": "Worktrees", "kind": "message", "quote": "worktrees", "body": "Each agent gets one.", "options": [], "from_request": false, "target_page": "", "target_content": ""},
-		{"thread": 0, "title": "Bad", "kind": "edit", "quote": "not in the section", "body": "x", "options": ["y"], "from_request": false, "target_page": "", "target_content": ""}
-	]`), "spec", "Spec > Threads")
-	testing.expect_value(t, posted, 3)
-
-	threads := vault.list_open_threads(db, "spec", context.temp_allocator)
-	testing.expect_value(t, len(threads), 2)
-	types := threads[0]
-	testing.expect_value(t, types.title, "Thread types")
-	testing.expect_value(t, types.agent, "Clara")
-	testing.expect_value(t, types.card_count, 2)
-	testing.expect(t, threads[1].agent != "Clara") // every open thread has its own agent
-
-	// Another agent's addition to Clara's thread goes to Clara as a proposal.
-	_ = post_cards(&p, db, Post_Context{root = root, author = "Marco"}, jval(`[
-		{"thread": 1, "title": "", "kind": "suggestion", "quote": "Threads have a type.", "body": "Color cards by type", "options": [], "from_request": false, "target_page": "", "target_content": ""}
-	]`), "spec", "Spec > Threads")
-	testing.expect_value(t, vault.count_cards(db, types.id), 2)
-	needing := vault.list_threads_needing_turn(db, context.temp_allocator)
-	testing.expect_value(t, len(needing), 1)
-	proposals := vault.list_pending_proposals(db, types.id, context.temp_allocator)
-	testing.expect_value(t, len(proposals), 1)
-	testing.expect_value(t, proposals[0].from_agent, "Marco")
-
-	// Accepting posts the proposed cards, credited to their author.
-	apply_proposal_decisions(&p, db, "Clara", types.id, proposals[:], jval(`[{"id": 1, "decision": "accept", "reason": ""}]`))
-	cards := vault.list_cards(db, types.id, context.temp_allocator)
-	testing.expect_value(t, len(cards), 3)
-	testing.expect_value(t, cards[2].author, "Marco")
-	testing.expect_value(t, len(vault.list_pending_proposals(db, types.id, context.temp_allocator)), 0)
-
-	// A different topic becomes a thread of its own; a dropped one goes nowhere.
-	_ = post_cards(&p, db, Post_Context{root = root, author = "Nadia"}, jval(`[
-		{"thread": 1, "title": "Agent names", "kind": "message", "quote": "", "body": "Names should be unique", "options": [], "from_request": false, "target_page": "", "target_content": ""}
-	]`), "spec", "Spec > Threads")
-	_ = post_cards(&p, db, Post_Context{root = root, author = "Theo"}, jval(`[
-		{"thread": 1, "title": "", "kind": "message", "quote": "", "body": "Noise", "options": [], "from_request": false, "target_page": "", "target_content": ""}
-	]`), "spec", "Spec > Threads")
-	pending := vault.list_pending_proposals(db, types.id, context.temp_allocator)
-	testing.expect_value(t, len(pending), 2)
-	apply_proposal_decisions(&p, db, "Clara", types.id, pending[:], jval(`[
-		{"id": 2, "decision": "separate", "reason": "different topic"},
-		{"id": 3, "decision": "drop", "reason": "not useful"}
-	]`))
-	testing.expect_value(t, vault.count_cards(db, types.id), 3)
-	threads = vault.list_open_threads(db, "spec", context.temp_allocator)
-	testing.expect_value(t, len(threads), 3)
-	testing.expect_value(t, threads[2].title, "Agent names")
-	testing.expect_value(t, threads[2].agent, "Nadia")
+@(private)
+jobj :: proc(parts: ..string) -> json.Object {
+	return jval(strings.concatenate(parts, context.temp_allocator)).(json.Object)
 }
 
 @(test)
-test_thread_turn_applies_cards :: proc(t: ^testing.T) {
+test_scout_opens_and_adopts :: proc(t: ^testing.T) {
 	root, db := threads_fixture(t)
 	defer os.remove_all(root)
 	defer vault.close(db)
 	p := Pool{root = root}
-	defer free_handed_names(&p)
+
+	theirs := vault.open_thread(db, "Worktrees", "Marco")
+	orphan := vault.open_thread(db, "Old topic", "")
+	stale := vault.open_thread(db, "Stale topic", "")
+
+	// Opening: the scout owns the new thread; its cards land in the rounds it planned,
+	// and a card that doesn't anchor is dropped. Notes go to other owners; obsolete orphans retire.
+	tid, adopted := apply_scout(&p, db, "Clara", jobj(`{
+		"decision": "open", "adopt": 0, "title": "Thread types", "summary": "", "target_repo": "",
+		"posts": [
+			{"page": "spec", "section": "Spec > Threads", "round": 1, "kind": "question", "quote": "Threads have a type.", "body": "Cards or threads?", "options": ["Cards", "Threads"], "from_request": false, "target_page": "", "target_content": ""},
+			{"page": "spec", "section": "Spec > Threads", "round": 1, "kind": "edit", "quote": "Answers can change it.", "body": "Tighten", "options": ["Answers settle it."], "from_request": false, "target_page": "", "target_content": ""},
+			{"page": "spec", "section": "Spec > Threads", "round": 2, "kind": "edit", "quote": "Threads have a type.", "body": "Record the answer", "options": ["Cards have a type."], "from_request": false, "target_page": "", "target_content": ""},
+			{"page": "spec", "section": "Spec > Threads", "round": 1, "kind": "edit", "quote": "not in the section", "body": "x", "options": ["y"], "from_request": false, "target_page": "", "target_content": ""}
+		],
+		"send": [{"thread": `, fmt.tprint(theirs), `, "body": "Worktrees need cleanup too."}],
+		"retire": [{"thread": `, fmt.tprint(stale), `, "reason": "The spec dropped this."}, {"thread": `, fmt.tprint(theirs), `, "reason": "not an orphan"}]
+	}`))
+	testing.expect(t, tid > 0 && !adopted)
+	v, _ := vault.get_thread_view(db, tid, context.temp_allocator)
+	testing.expect_value(t, v.agent, "Clara")
+	testing.expect_value(t, v.card_count, 3)
+	testing.expect_value(t, v.wave, 1)
+	testing.expect_value(t, v.needs_you, 2)
+	notes := vault.list_notes(db, theirs, allocator = context.temp_allocator)
+	testing.expect_value(t, len(notes), 1)
+	testing.expect_value(t, notes[0].from_agent, "Clara")
+	st, _ := vault.get_thread(db, stale, context.temp_allocator)
+	testing.expect_value(t, st.status, "closed")
+	th, _ := vault.get_thread(db, theirs, context.temp_allocator)
+	testing.expect_value(t, th.status, "open")
+
+	// Adopting takes over an orphan, never someone else's thread.
+	_, adopted = apply_scout(&p, db, "Nadia", jobj(`{"decision": "adopt", "adopt": `, fmt.tprint(theirs), `, "title": "", "summary": "", "target_repo": "", "posts": [], "send": [], "retire": []}`))
+	testing.expect(t, !adopted)
+	got, adopted2 := apply_scout(&p, db, "Nadia", jobj(`{"decision": "adopt", "adopt": `, fmt.tprint(orphan), `, "title": "", "summary": "", "target_repo": "", "posts": [], "send": [], "retire": []}`))
+	testing.expect(t, adopted2)
+	testing.expect_value(t, got, orphan)
+	o, _ := vault.get_thread(db, orphan, context.temp_allocator)
+	testing.expect_value(t, o.agent, "Nadia")
+
+	// Nothing found, or nothing that anchors, leaves no thread behind.
+	none, _ := apply_scout(&p, db, "Theo", jobj(`{"decision": "none", "adopt": 0, "title": "", "summary": "All settled.", "target_repo": "", "posts": [], "send": [], "retire": []}`))
+	testing.expect_value(t, none, 0)
+	empty, _ := apply_scout(&p, db, "Theo", jobj(`{"decision": "open", "adopt": 0, "title": "Bad", "summary": "", "target_repo": "", "send": [], "retire": [],
+		"posts": [{"page": "spec", "section": "Spec > Threads", "round": 1, "kind": "edit", "quote": "missing", "body": "x", "options": ["y"], "from_request": false, "target_page": "", "target_content": ""}]}`))
+	testing.expect_value(t, empty, 0)
+	testing.expect_value(t, len(vault.list_open_threads(db, "", context.temp_allocator)), 3)
+}
+
+// A turn answer: the given fields (each written with a leading comma) over empty defaults.
+@(private)
+turn_json :: proc(fields: string) -> json.Object {
+	obj := len(fields) > 0 ? jobj(`{`, fields[1:], `}`) : make(json.Object, 0, context.temp_allocator)
+	defaults := jobj(`{"reply": "", "title": "", "posts": [], "revise": [], "withdraw": [], "received": [], "send": [], "unlink": [], "merge_into": 0, "resolve": false, "target_repo": ""}`)
+	for k, v in defaults do if k not_in obj do obj[k] = v
+	return obj
+}
+
+@(test)
+test_thread_turn_plans_rounds_and_resolves :: proc(t: ^testing.T) {
+	root, db := threads_fixture(t)
+	defer os.remove_all(root)
+	defer vault.close(db)
+	p := Pool{root = root}
 
 	tid := vault.open_thread(db, "Thread types", "Clara")
-	q := vault.add_card(db, vault.Card{thread_id = tid, kind = "question", author = "Clara", body = "Cards or threads?", options = "Cards\nThreads", page = "spec", section = "Spec > Threads", quote = "Threads have a type."})
+	q := vault.add_card(db, vault.Card{thread_id = tid, kind = "question", author = "Clara", body = "Cards or threads?", options = "Cards\nThreads", page = "spec", section = "Spec > Threads", quote = "Threads have a type.", wave = 1})
 	vault.answer_question(db, q, "Cards")
 	v, _ := vault.get_thread_view(db, tid, context.temp_allocator)
 	testing.expect(t, v.awaiting_agent)
+	note := vault.add_note(db, tid, "Marco", "Mention colors.")
 
-	// An answer turns into an edit recording it.
-	apply_turn(&p, db, "Clara", v, jval(`{
-		"reply": "Recorded.", "title": "Typed cards",
-		"posts": [{"page": "spec", "section": "Spec > Threads", "kind": "edit", "quote": "Threads have a type.", "body": "Record the answer", "options": ["Cards have a type."], "from_request": false, "target_page": "", "target_content": ""}],
-		"revise": [], "settle": [], "proposals": [], "close": false, "target_repo": ""}`).(json.Object))
+	// The answer becomes an edit in the next round, with a follow-up planned after it.
+	notes := vault.list_notes(db, tid, allocator = context.temp_allocator)
+	apply_turn(&p, db, "Clara", v, notes[:], turn_json(`, "reply": "Recorded.", "title": "Typed cards",
+		"posts": [
+			{"page": "spec", "section": "Spec > Threads", "round": 1, "kind": "edit", "quote": "Threads have a type.", "body": "Record the answer", "options": ["Cards have a type."], "from_request": false, "target_page": "", "target_content": ""},
+			{"page": "spec", "section": "Spec > Threads", "round": 2, "kind": "edit", "quote": "Answers can change it.", "body": "Drop the line", "options": ["Answers settle it."], "from_request": false, "target_page": "", "target_content": ""}
+		],
+		"received": [{"id": 1, "decision": "declined", "reason": "Colors are another topic."}]`))
 	v, _ = vault.get_thread_view(db, tid, context.temp_allocator)
 	testing.expect(t, !v.awaiting_agent)
 	testing.expect_value(t, v.title, "Typed cards")
-	testing.expect_value(t, v.live.kind, "edit")
-	edit := v.live.id
+	testing.expect_value(t, v.wave, 2)
+	testing.expect_value(t, v.needs_you, 1)
+	testing.expect_value(t, v.first.kind, "edit")
+	edit := v.first.id
+	all_notes := vault.list_notes(db, tid, all = true, allocator = context.temp_allocator)
+	testing.expect_value(t, all_notes[0].id, note)
+	testing.expect_value(t, all_notes[0].status, "declined")
 
-	// Pushback revises the pending edit in place; settling withdraws it; close asks to close.
-	apply_turn(&p, db, "Clara", v, jval(strings.concatenate({`{"reply": "", "title": "", "posts": [], "revise": [{"card": `, fmt.tprint(edit),
-		`, "quote": "", "body": "Shorter", "options": ["Cards are typed."]}], "settle": [], "proposals": [], "close": false, "target_repo": ""}`}, context.temp_allocator)).(json.Object))
+	// Revising in place, round included: the follow-up joins the current round.
+	cards := vault.list_cards(db, tid, context.temp_allocator)
+	later := cards[len(cards) - 1].id
+	apply_turn(&p, db, "Clara", v, {}, turn_json(strings.concatenate({`, "revise": [
+		{"card": `, fmt.tprint(edit), `, "round": 0, "quote": "", "body": "Shorter", "options": ["Cards are typed."]},
+		{"card": `, fmt.tprint(later), `, "round": 1, "quote": "", "body": "", "options": []}]`}, context.temp_allocator)))
 	c, _ := vault.get_card(db, edit, context.temp_allocator)
 	testing.expect_value(t, c.options, "Cards are typed.")
 	testing.expect_value(t, c.body, "Shorter")
+	v, _ = vault.get_thread_view(db, tid, context.temp_allocator)
+	testing.expect_value(t, v.needs_you, 2)
 
-	apply_turn(&p, db, "Clara", v, jval(strings.concatenate({`{"reply": "", "title": "", "posts": [], "revise": [], "settle": [`, fmt.tprint(edit),
-		`], "proposals": [], "close": true, "target_repo": ""}`}, context.temp_allocator)).(json.Object))
+	// The agent resolves the thread itself; what's left pending is withdrawn.
+	apply_turn(&p, db, "Clara", v, {}, turn_json(strings.concatenate({`, "withdraw": [`, fmt.tprint(edit), `], "resolve": true`}, context.temp_allocator)))
 	c, _ = vault.get_card(db, edit, context.temp_allocator)
 	testing.expect_value(t, c.state, "withdrawn")
-	live, _ := vault.live_card(db, tid, context.temp_allocator)
-	testing.expect_value(t, live.kind, "close")
+	th, _ := vault.get_thread(db, tid, context.temp_allocator)
+	testing.expect_value(t, th.status, "closed")
+	c, _ = vault.get_card(db, later, context.temp_allocator)
+	testing.expect_value(t, c.state, "withdrawn")
+}
+
+@(test)
+test_thread_turn_merges :: proc(t: ^testing.T) {
+	root, db := threads_fixture(t)
+	defer os.remove_all(root)
+	defer vault.close(db)
+	p := Pool{root = root}
+
+	a := vault.open_thread(db, "Thread types", "Clara")
+	_ = vault.add_card(db, vault.Card{thread_id = a, kind = "edit", author = "Clara", body = "Tighten", page = "spec", section = "Spec > Threads", quote = "Answers can change it.", options = "Answers settle it."})
+	b := vault.open_thread(db, "Card kinds", "Marco")
+	_ = vault.add_card(db, vault.Card{thread_id = b, kind = "question", author = "Marco", body = "Which kinds?", page = "spec", section = "Spec > Threads", quote = "Threads have a type."})
+
+	v, _ := vault.get_thread_view(db, a, context.temp_allocator)
+	apply_turn(&p, db, "Clara", v, {}, turn_json(strings.concatenate({`, "merge_into": `, fmt.tprint(b), `, "resolve": true`}, context.temp_allocator)))
+	src, _ := vault.get_thread(db, a, context.temp_allocator)
+	testing.expect_value(t, src.status, "merged")
+	dst, _ := vault.get_thread_view(db, b, context.temp_allocator)
+	testing.expect(t, dst.awaiting_agent)
+	testing.expect_value(t, dst.agent, "Marco")
+	testing.expect_value(t, dst.needs_you, 2)
+	testing.expect_value(t, len(dst.links), 2)
 }
 
 @(test)
@@ -165,6 +211,8 @@ test_follow_page_text :: proc(t: ^testing.T) {
 
 	links := vault.list_links(db, tid, context.temp_allocator)
 	testing.expect_value(t, links[0].section, "Spec > Work")
+	cards := vault.list_cards(db, tid, context.temp_allocator)
+	testing.expect(t, strings.contains(cards[1].body, "has changed"))
 	v, _ := vault.get_thread_view(db, tid, context.temp_allocator)
 	testing.expect(t, v.awaiting_agent)
 	testing.expect_value(t, v.card_count, 2)

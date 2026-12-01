@@ -26,8 +26,6 @@ CREATE TABLE IF NOT EXISTS kv (
 CREATE TABLE IF NOT EXISTS sections (
 	page          TEXT NOT NULL,
 	section       TEXT NOT NULL,
-	reviewed_text TEXT NOT NULL DEFAULT '',
-	reviewed_at   INTEGER NOT NULL DEFAULT 0,
 	worked_text   TEXT NOT NULL DEFAULT '',
 	worked_at     INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY (page, section)
@@ -98,8 +96,6 @@ CREATE TABLE IF NOT EXISTS provider_usage (
 `
 
 Section_State :: struct {
-	reviewed_text: string,
-	reviewed_at:   i64,
 	worked_text:   string,
 	worked_at:     i64,
 }
@@ -202,7 +198,9 @@ open :: proc(path: string) -> (^DB, bool) {
 	if column_exists(db, "reports", "comment_id") do _ = exec_sql(db, "ALTER TABLE reports RENAME COLUMN comment_id TO thread_id;")
 	if column_exists(db, "agents", "comment_id") do _ = exec_sql(db, "ALTER TABLE agents RENAME COLUMN comment_id TO thread_id;")
 	if !ensure_column(db, "jobs", "request_quote", "TEXT NOT NULL DEFAULT ''") ||
-	   !ensure_column(db, "agents", "thread_id", "INTEGER NOT NULL DEFAULT 0") {
+	   !ensure_column(db, "agents", "thread_id", "INTEGER NOT NULL DEFAULT 0") ||
+	   !ensure_column(db, "threads", "merged_into", "INTEGER NOT NULL DEFAULT 0") ||
+	   !ensure_column(db, "cards", "wave", "INTEGER NOT NULL DEFAULT 1") {
 		sqlite3_close(db)
 		return nil, false
 	}
@@ -350,27 +348,18 @@ reset_transient_state :: proc(db: ^DB) {
 // --- sections ---
 
 get_section_state :: proc(db: ^DB, page, section: string, allocator := context.allocator) -> (st: Section_State, ok: bool) {
-	stmt := prepare(db, "SELECT reviewed_text, reviewed_at, worked_text, worked_at FROM sections WHERE page = ?1 AND section = ?2;")
+	stmt := prepare(db, "SELECT worked_text, worked_at FROM sections WHERE page = ?1 AND section = ?2;")
 	if stmt == nil do return {}, false
 	defer sqlite3_finalize(stmt)
 	bind_str(stmt, 1, page)
 	bind_str(stmt, 2, section)
 	if sqlite3_step(stmt) == SQLITE_ROW {
 		return Section_State{
-			reviewed_text = col_str(stmt, 0, allocator),
-			reviewed_at   = col_i64(stmt, 1),
-			worked_text   = col_str(stmt, 2, allocator),
-			worked_at     = col_i64(stmt, 3),
+			worked_text = col_str(stmt, 0, allocator),
+			worked_at   = col_i64(stmt, 1),
 		}, true
 	}
 	return {}, false
-}
-
-mark_reviewed :: proc(db: ^DB, page, section, text: string) {
-	_ = exec_args(db,
-		`INSERT INTO sections (page, section, reviewed_text, reviewed_at) VALUES (?1, ?2, ?3, ?4)
-		 ON CONFLICT(page, section) DO UPDATE SET reviewed_text = excluded.reviewed_text, reviewed_at = excluded.reviewed_at;`,
-		page, section, text, now_ms())
 }
 
 mark_worked :: proc(db: ^DB, page, section, text: string) {
@@ -380,9 +369,9 @@ mark_worked :: proc(db: ^DB, page, section, text: string) {
 		page, section, text, now_ms())
 }
 
-// Forgets review progress so every section is reviewed again.
-reset_reviews :: proc(db: ^DB) {
-	_ = exec_sql(db, "UPDATE sections SET reviewed_text = '', reviewed_at = 0; DELETE FROM kv WHERE key IN ('threads_validated_hash', 'threads_validated_at') OR key LIKE 'code_audit:%';")
+// Has the next spec agent read everything again, as if nothing had been read.
+reset_scouting :: proc(db: ^DB) {
+	_ = exec_sql(db, "DELETE FROM kv WHERE key = 'scout_idle' OR key LIKE 'code_audit:%';")
 }
 
 // --- jobs ---
@@ -428,7 +417,7 @@ claim_job :: proc(db: ^DB, agent: string, allocator := context.allocator) -> (jo
 		 WHERE id = (SELECT id FROM jobs j WHERE status = 'queued'
 		   AND NOT EXISTS (SELECT 1 FROM jobs r WHERE r.status = 'running' AND r.page = j.page)
 		   AND NOT EXISTS (
-		     SELECT 1 FROM cards w JOIN cards c ON c.thread_id = w.thread_id AND c.id < w.id
+		     SELECT 1 FROM cards w JOIN cards c ON c.thread_id = w.thread_id AND c.wave < w.wave
 		     WHERE w.job_id = j.id AND w.kind = 'work' AND ` + UNRESOLVED_SQL + `
 		   )
 		   ORDER BY id LIMIT 1)
@@ -496,6 +485,13 @@ add_report :: proc(db: ^DB, body: string) -> i64 {
 	now := now_ms()
 	if !exec_args(db, "INSERT INTO reports (body, created_at, updated_at) VALUES (?1, ?2, ?2);", body, now) do return 0
 	return sqlite3_last_insert_rowid(db)
+}
+
+has_new_report :: proc(db: ^DB) -> bool {
+	stmt := prepare(db, "SELECT 1 FROM reports WHERE status = 'new' LIMIT 1;")
+	if stmt == nil do return false
+	defer sqlite3_finalize(stmt)
+	return sqlite3_step(stmt) == SQLITE_ROW
 }
 
 claim_report :: proc(db: ^DB, allocator := context.allocator) -> (r: Report, ok: bool) {

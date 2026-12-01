@@ -15,10 +15,8 @@ import vault "specify:vault"
 // --- structured output ---
 
 Schema :: enum {
-	Review,
+	Scout,
 	Turn,
-	Revalidate,
-	Code_Audit,
 	Triage,
 	Statement,
 	Vis,
@@ -39,10 +37,8 @@ VIS_SCHEMA :: `{
 }`
 
 SCHEMA_JSON := [Schema]string{
-	.Review     = REVIEW_SCHEMA,
+	.Scout      = SCOUT_SCHEMA,
 	.Turn       = TURN_SCHEMA,
-	.Revalidate = REVALIDATE_SCHEMA,
-	.Code_Audit = CODE_AUDIT_SCHEMA,
 	.Triage     = TRIAGE_SCHEMA,
 	.Statement  = `{
   "type": "object", "additionalProperties": false,
@@ -240,17 +236,6 @@ collect_audit_repos :: proc(p: ^Pool, db: ^vault.DB, pages: []vault.Page_File, r
 
 // --- vis ---
 
-// One agent at a time changes a page's threads: reviews, replies, edit drafts and revalidation.
-@(private)
-lock_page :: proc(db: ^vault.DB, slug, owner: string) -> bool {
-	return vault.try_claim(db, fmt.tprintf("page:%s", slug), owner)
-}
-
-@(private)
-unlock_page :: proc(db: ^vault.DB, slug: string) {
-	vault.release_claim(db, fmt.tprintf("page:%s", slug))
-}
-
 // Lists pending, running and recently landed jobs so agents don't duplicate them.
 @(private)
 write_other_work :: proc(sb: ^strings.Builder, db: ^vault.DB, exclude: i64) {
@@ -356,15 +341,6 @@ claim_next_vis :: proc(p: ^Pool, db: ^vault.DB, agent_name: string, allocator :=
 		}
 	}
 	return {}, false
-}
-
-draw_next_vis :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
-	task, ok := claim_next_vis(slot.pool, db, slot.name, context.temp_allocator)
-	if !ok do return false
-	defer vault.release_claim(db, task.claim_key)
-	sync.atomic_store(&slot.looking, false)
-	draw_vis_task(slot.pool, db, slot.name, &slot.stop_flag, task)
-	return true
 }
 
 @(private)
@@ -765,9 +741,8 @@ run_job :: proc(slot: ^Work_Slot, db: ^vault.DB, job: vault.Job) {
 	}
 	if id := job_thread_id(db, job.id); id > 0 {
 		vault.add_message(db, id, slot.name, "agent", fmt.tprintf("Landed: %s", summary))
-		_ = vault.request_close_if_settled(db, id, "Specify", "The work landed and nothing else is pending. Close this thread?")
+		vault.set_thread_awaiting(db, id, true)
 	}
-	vault.mark_reviewed(db, job.page, job.section, "")
 }
 
 @(private)
@@ -912,6 +887,7 @@ fail_job :: proc(db: ^vault.DB, job: vault.Job, agent: string, why: string) {
 	vault.finish_job(db, job.id, "failed", why)
 	if id := job_thread_id(db, job.id); id > 0 {
 		vault.add_message(db, id, agent, "agent", fmt.tprintf("The work failed: %s. Press y to retry.", why))
+		vault.set_thread_awaiting(db, id, true)
 	}
 }
 

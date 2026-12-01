@@ -154,7 +154,7 @@ test_collect_audit_repos :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_draw_next_vis_settle_and_claim_lock :: proc(t: ^testing.T) {
+test_claim_next_vis_settle_and_claim_lock :: proc(t: ^testing.T) {
 	root := test_temp_root(t)
 	defer os.remove_all(root)
 	db, ok := vault.open(vault.state_db_path(root, context.temp_allocator))
@@ -165,10 +165,10 @@ test_draw_next_vis_settle_and_claim_lock :: proc(t: ^testing.T) {
 	testing.expect(t, vault.write_page(root, "spec", page_text))
 
 	p := Pool{root = root}
-	slot := Agent_Slot{pool = &p, name = "Marco"}
 
-	// 1. Freshly edited page has not settled (< SETTLE_MS) -> draw_next_vis skips it.
-	testing.expect(t, !draw_next_vis(&slot, db))
+	// 1. Freshly edited page has not settled (< SETTLE_MS) -> it is skipped.
+	_, got := claim_next_vis(&p, db, "Marco", context.temp_allocator)
+	testing.expect(t, !got)
 	secs := vault.parse_sections(page_text, context.temp_allocator)
 	si := vault.find_section(secs[:], "Spec > Visualizations")
 	testing.expect(t, si >= 0)
@@ -186,7 +186,8 @@ test_draw_next_vis_settle_and_claim_lock :: proc(t: ^testing.T) {
 	defer vault.release_claim(db, claim)
 
 	// Marco must skip the claimed vis block without inserting a pending vis row.
-	testing.expect(t, !draw_next_vis(&slot, db))
+	_, got = claim_next_vis(&p, db, "Marco", context.temp_allocator)
+	testing.expect(t, !got)
 	_, has_claimed := vault.get_vis(db, key, context.temp_allocator)
 	testing.expect(t, !has_claimed)
 }
