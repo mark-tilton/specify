@@ -199,6 +199,7 @@ App_State :: struct {
 	panel_thread_id:          i64,
 	panel_section_sel:        int,
 	panel_scroll:             f32,
+	panel_scroll_to_sel:      bool,
 	question_item_sel:        int,
 	question_chosen_opt:      int,
 	question_ctx_buf:         [2048]u8,
@@ -1124,6 +1125,7 @@ reset_panel_thread_state :: proc(app: ^App_State) {
 	app.panel_section_sel = 0
 	app.panel_mode = .Sections
 	app.panel_scroll = 0
+	app.panel_scroll_to_sel = false
 	app.question_item_sel = 0
 	app.question_chosen_opt = -1
 	app.question_ctx_len = 0
@@ -1181,6 +1183,8 @@ submit_question_box :: proc(app: ^App_State, cm: vault.Comment) {
 	app.question_chosen_opt = -1
 	app.question_ctx_len = 0
 	app.panel_mode = .Sections
+	app.panel_scroll = 0
+	app.panel_scroll_to_sel = false
 	refresh_caches(app)
 }
 
@@ -1192,6 +1196,8 @@ start_compose :: proc(app: ^App_State, mode: Compose_Mode) {
 	app.panel_mode = .Bottom_Input
 	app.compose_mode = mode
 	app.panel_section_sel = panel_bottom_input_idx(app)
+	app.panel_scroll = 0
+	app.panel_scroll_to_sel = false
 	app.suppress_next_text_input = true
 	if app.buf.mode != .Normal do set_mode(app, .Normal)
 }
@@ -1212,6 +1218,8 @@ submit_compose :: proc(app: ^App_State, as_reply: bool) {
 	}
 	app.compose_len = 0
 	app.panel_mode = .Sections
+	app.panel_scroll = 0
+	app.panel_scroll_to_sel = false
 	refresh_caches(app)
 }
 
@@ -1452,7 +1460,8 @@ app_event :: proc "c" (state: rawptr, host: ^shared.Host_API, event: ^sdl.Event)
 		}
 		_, _, _, ph := editor_pane_bounds(app, host)
 		if app.panel_open && event.wheel.mouse_x >= host.logical_w - effective_panel_width(app, host) {
-			app.panel_scroll = max(app.panel_scroll - event.wheel.y * 42.0, 0)
+			app.panel_scroll = max(app.panel_scroll + event.wheel.y * 42.0, 0)
+			app.panel_scroll_to_sel = false
 		} else {
 			app.buf.scroll_y = clamp(app.buf.scroll_y - event.wheel.y * 48.0, 0, max(app.buf.total_height - ph, 0))
 		}
@@ -1907,8 +1916,10 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 					app.panel_mode = .Sections
 				case sdl.K_J, sdl.K_DOWN:
 					app.question_item_sel = min(app.question_item_sel + 1, ctx_idx)
+					app.panel_scroll_to_sel = true
 				case sdl.K_K, sdl.K_UP:
 					app.question_item_sel = max(app.question_item_sel - 1, 0)
+					app.panel_scroll_to_sel = true
 				case sdl.K_SPACE:
 					if app.question_item_sel < len(opts) {
 						app.question_chosen_opt = app.question_chosen_opt == app.question_item_sel ? -1 : app.question_item_sel
@@ -1916,6 +1927,7 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 				case sdl.K_I:
 					if app.question_item_sel == ctx_idx {
 						app.panel_mode = .Question_Input
+						app.panel_scroll_to_sel = true
 						app.suppress_next_text_input = true
 					}
 				case sdl.K_RETURN, sdl.K_KP_ENTER:
@@ -1966,23 +1978,29 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 			case sdl.K_J, sdl.K_DOWN:
 				if _, _, ok := comment_by_id(app, app.selected_comment); ok {
 					app.panel_section_sel = min(app.panel_section_sel + 1, bottom_idx)
+					app.panel_scroll_to_sel = true
 				}
 			case sdl.K_K, sdl.K_UP:
 				if _, _, ok := comment_by_id(app, app.selected_comment); ok {
 					app.panel_section_sel = max(app.panel_section_sel - 1, 0)
+					app.panel_scroll_to_sel = true
 				}
 			case sdl.K_G:
 				if _, _, ok := comment_by_id(app, app.selected_comment); ok {
 					app.panel_section_sel = shift ? bottom_idx : 0
+					app.panel_scroll_to_sel = true
 				}
 			case sdl.K_I:
 				if cm, _, ok := comment_by_id(app, app.selected_comment); ok {
 					if app.panel_section_sel == bottom_idx {
 						app.panel_mode = .Bottom_Input
 						app.compose_mode = .Reply
+						app.panel_scroll = 0
+						app.panel_scroll_to_sel = false
 						app.suppress_next_text_input = true
 					} else {
 						app.panel_mode = .In_Section
+						app.panel_scroll_to_sel = true
 						if app.panel_section_sel == 0 && cm.kind == "question" {
 							opts := comment_options(cm.options, context.temp_allocator)
 							app.question_item_sel = clamp(app.question_item_sel, 0, len(opts))
@@ -3633,79 +3651,126 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 	}
 	agents_y := input_y - agents_h
 	list_bottom := agents_y - 4
+	content_bottom := list_bottom - 4
+	CARD_GAP :: f32(8)
 
-	// Scrollable message sections for this single thread.
-	ui.push_clip(r, x + 1, clip_top, w - 1, max(list_bottom - clip_top, 0))
-	y := content_top - app.panel_scroll
-	sel_y0, sel_y1: f32 = -1, -1
+	// Measure message sections first so cards anchor to the bottom above the agents strip and input box.
 	opt_indent := m.cell_w + 8
 	opt_wrap_w := max(inner - 24 - opt_indent, m.cell_w * 6)
 
+	is_question := cm.kind == "question"
+	body_lines := wrap_input_lines(r, cm.body, inner - 18, .Regular)
+	root_h := m_sm.line_height + m.line_height * f32(max(len(body_lines), 1)) + 14
+	if len(cm.quote) > 0 do root_h += m.line_height + 3
+
+	q_opts: [dynamic]string
+	q_opt_wrapped: [dynamic][]string
+	q_ctx_lines: []string
+	q_ctx_box_h := f32(0)
+	opt_lines := make([dynamic]string, 0, 4, context.temp_allocator)
+
+	if is_question {
+		q_opts = comment_options(cm.options, context.temp_allocator)
+		q_opt_wrapped = make([dynamic][]string, 0, len(q_opts), context.temp_allocator)
+		if len(q_opts) > 0 {
+			root_h += 6
+			for o in q_opts {
+				wlines := wrap_input_lines(r, o, opt_wrap_w, .Regular)
+				append(&q_opt_wrapped, wlines[:])
+				root_h += f32(max(len(wlines), 1)) * m.line_height + 6
+			}
+		}
+		ctx_txt := shared.get_fixed_str(app.question_ctx_buf[:], app.question_ctx_len)
+		q_ctx_lines = wrap_input_lines(r, ctx_txt, inner - 32, .Regular)[:]
+		ctx_vis := clamp(len(q_ctx_lines), 1, 4)
+		q_ctx_box_h = f32(ctx_vis) * m.line_height + 10
+		root_h += q_ctx_box_h + 10
+	} else if cm.kind == "move" && len(strings.trim_space(cm.target_page)) > 0 {
+		target_slug := vault.slugify(cm.target_page, context.temp_allocator)
+		label := vault.page_exists(app.root, target_slug) ? "existing page" : "new page"
+		for ln in wrap_input_lines(r, fmt.tprintf("→ %s: %s.md", label, target_slug), inner - 24, .Regular) {
+			append(&opt_lines, ln)
+		}
+		if len(opt_lines) > 0 do root_h += f32(len(opt_lines)) * m.line_height + 6
+	} else if len(cm.options) > 0 {
+		if cm.kind == "edit" {
+			for raw_ln, idx in strings.split_lines(cm.options, context.temp_allocator) {
+				prefix := idx == 0 ? "→ " : "  "
+				for ln in wrap_input_lines(r, fmt.tprintf("%s%s", prefix, raw_ln), inner - 24, .Regular) {
+					append(&opt_lines, ln)
+				}
+			}
+		} else {
+			opt_num := 1
+			for raw_opt in strings.split_lines(cm.options, context.temp_allocator) {
+				o := strings.trim_space(raw_opt)
+				if len(o) == 0 do continue
+				line := is_text_suggestion(cm.kind) ? fmt.tprintf("%d. → %s", opt_num, o) : fmt.tprintf("%d. %s", opt_num, o)
+				for ln in wrap_input_lines(r, line, inner - 24, .Regular) {
+					append(&opt_lines, ln)
+				}
+				opt_num += 1
+			}
+		}
+		if len(opt_lines) > 0 do root_h += f32(len(opt_lines)) * m.line_height + 6
+	}
+
+	reply_lines := make([][]string, len(replies), context.temp_allocator)
+	reply_heights := make([]f32, len(replies), context.temp_allocator)
+	total_h := root_h
+	for rp, ridx in replies {
+		rp_lines := wrap_input_lines(r, rp.body, inner - 18, .Regular)
+		reply_lines[ridx] = rp_lines[:]
+		rh := m_sm.line_height + m.line_height * f32(max(len(rp_lines), 1)) + 14
+		reply_heights[ridx] = rh
+		total_h += CARD_GAP + rh
+	}
+
+	// Bottom-aligned scroll: panel_scroll == 0 pins the newest card to content_bottom;
+	// positive panel_scroll moves upward toward older cards.
+	view_h := max(content_bottom - content_top, 0)
+	max_scroll := max(total_h - view_h, 0)
+	app.panel_scroll = clamp(app.panel_scroll, 0, max_scroll)
+	if focused && app.panel_scroll_to_sel {
+		if app.panel_section_sel == bottom_idx {
+			app.panel_scroll = 0
+		} else if content_bottom > content_top {
+			sel_rel_y0 := f32(0)
+			sel_card_h := root_h
+			if app.panel_section_sel > 0 {
+				sel_rel_y0 = root_h + CARD_GAP
+				for i in 0 ..< min(app.panel_section_sel - 1, len(reply_heights)) {
+					sel_rel_y0 += reply_heights[i] + CARD_GAP
+				}
+				if app.panel_section_sel - 1 < len(reply_heights) {
+					sel_card_h = reply_heights[app.panel_section_sel - 1]
+				}
+			}
+			base_y := content_bottom - total_h + app.panel_scroll
+			sel_y0 := base_y + sel_rel_y0
+			sel_y1 := sel_y0 + sel_card_h
+			if sel_y0 < content_top {
+				app.panel_scroll += content_top - sel_y0
+			} else if sel_y1 > content_bottom {
+				app.panel_scroll -= min(sel_y1 - content_bottom, sel_y0 - content_top)
+			}
+			app.panel_scroll = clamp(app.panel_scroll, 0, max_scroll)
+		}
+		app.panel_scroll_to_sel = false
+	}
+
+	// Scrollable message sections for this single thread, anchored to the bottom.
+	ui.push_clip(r, x + 1, clip_top, w - 1, max(list_bottom - clip_top, 0))
+	y := content_bottom - total_h + app.panel_scroll
+
 	// --- Section 0: Root message ---
 	{
-		is_question := cm.kind == "question"
 		sign, col := comment_style(cm)
 		accent_col := is_question ? ui.COL_CARP_YELLOW : col
 		is_sel := focused && app.panel_section_sel == 0
 		in_sec := is_sel && (app.panel_mode == .In_Section || app.panel_mode == .Question_Input)
+		card_h := root_h
 
-		body_lines := wrap_input_lines(r, cm.body, inner - 18, .Regular)
-		card_h := m_sm.line_height + m.line_height * f32(max(len(body_lines), 1)) + 14
-		if len(cm.quote) > 0 do card_h += m.line_height + 3
-
-		q_opts: [dynamic]string
-		q_opt_wrapped: [dynamic][]string
-		q_ctx_lines: []string
-		q_ctx_box_h := f32(0)
-		opt_lines := make([dynamic]string, 0, 4, context.temp_allocator)
-
-		if is_question {
-			q_opts = comment_options(cm.options, context.temp_allocator)
-			q_opt_wrapped = make([dynamic][]string, 0, len(q_opts), context.temp_allocator)
-			if len(q_opts) > 0 {
-				card_h += 6
-				for o in q_opts {
-					wlines := wrap_input_lines(r, o, opt_wrap_w, .Regular)
-					append(&q_opt_wrapped, wlines[:])
-					card_h += f32(max(len(wlines), 1)) * m.line_height + 6
-				}
-			}
-			ctx_txt := shared.get_fixed_str(app.question_ctx_buf[:], app.question_ctx_len)
-			q_ctx_lines = wrap_input_lines(r, ctx_txt, inner - 32, .Regular)[:]
-			ctx_vis := clamp(len(q_ctx_lines), 1, 4)
-			q_ctx_box_h = f32(ctx_vis) * m.line_height + 10
-			card_h += q_ctx_box_h + 10
-		} else if cm.kind == "move" && len(strings.trim_space(cm.target_page)) > 0 {
-			target_slug := vault.slugify(cm.target_page, context.temp_allocator)
-			label := vault.page_exists(app.root, target_slug) ? "existing page" : "new page"
-			for ln in wrap_input_lines(r, fmt.tprintf("→ %s: %s.md", label, target_slug), inner - 24, .Regular) {
-				append(&opt_lines, ln)
-			}
-			if len(opt_lines) > 0 do card_h += f32(len(opt_lines)) * m.line_height + 6
-		} else if len(cm.options) > 0 {
-			if cm.kind == "edit" {
-				for raw_ln, idx in strings.split_lines(cm.options, context.temp_allocator) {
-					prefix := idx == 0 ? "→ " : "  "
-					for ln in wrap_input_lines(r, fmt.tprintf("%s%s", prefix, raw_ln), inner - 24, .Regular) {
-						append(&opt_lines, ln)
-					}
-				}
-			} else {
-				opt_num := 1
-				for raw_opt in strings.split_lines(cm.options, context.temp_allocator) {
-					o := strings.trim_space(raw_opt)
-					if len(o) == 0 do continue
-					line := is_text_suggestion(cm.kind) ? fmt.tprintf("%d. → %s", opt_num, o) : fmt.tprintf("%d. %s", opt_num, o)
-					for ln in wrap_input_lines(r, line, inner - 24, .Regular) {
-						append(&opt_lines, ln)
-					}
-					opt_num += 1
-				}
-			}
-			if len(opt_lines) > 0 do card_h += f32(len(opt_lines)) * m.line_height + 6
-		}
-
-		if is_sel do sel_y0, sel_y1 = y, y + card_h
 		hit_y0 := max(y, clip_top)
 		hit_y1 := min(y + card_h, list_bottom)
 		if hit_y1 > hit_y0 {
@@ -3824,7 +3889,7 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 			}
 		}
 
-		y += card_h + 8
+		y += card_h + CARD_GAP
 	}
 
 	// --- Sections 1..N: Individual reply sections ---
@@ -3834,10 +3899,9 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 		in_sec := is_sel && app.panel_mode == .In_Section
 		who_col := (rp.role == "human" || rp.role == "answer") ? ui.COL_SPRING_GREEN : ui.COL_SPRING_BLUE
 		who_lbl := rp.role == "answer" ? fmt.tprintf("%s · answer", rp.author) : rp.author
-		rp_lines := wrap_input_lines(r, rp.body, inner - 18, .Regular)
-		card_h := m_sm.line_height + m.line_height * f32(max(len(rp_lines), 1)) + 14
+		rp_lines := reply_lines[ridx]
+		card_h := reply_heights[ridx]
 
-		if is_sel do sel_y0, sel_y1 = y, y + card_h
 		hit_y0 := max(y, clip_top)
 		hit_y1 := min(y + card_h, list_bottom)
 		if hit_y1 > hit_y0 {
@@ -3855,15 +3919,9 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 			ui.draw_text(r, x + pad + 10, ly, ln, ui.COL_FUJI_WHITE, .Regular)
 			ly += m.line_height
 		}
-		y += card_h + 8
+		y += card_h + CARD_GAP
 	}
 	ui.pop_clip(r)
-
-	// Keep the selected message section in view.
-	if sel_y0 >= 0 && list_bottom > content_top {
-		if sel_y1 > list_bottom do app.panel_scroll += min(sel_y1 - list_bottom, sel_y0 - content_top)
-		else if sel_y0 < content_top do app.panel_scroll = max(app.panel_scroll - (content_top - sel_y0), 0)
-	}
 
 	// --- Working agents strip right above the pinned bottom input box ---
 	if len(working_agents) > 0 || show_waiting {
