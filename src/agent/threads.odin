@@ -28,6 +28,7 @@ OPTION_ITEMS_SCHEMA :: `{ "type": "array", "items": {
 CARD_ITEM_PROPS :: `
         "round": { "type": "integer" },
         "kind": { "type": "string", "enum": ["message", "question", "edit", "move", "work", "contradiction", "disagreement", "suggestion"] },
+        "title": { "type": "string" },
         "quote": { "type": "string" },
         "body": { "type": "string" },
         "options": ` + OPTION_ITEMS_SCHEMA + `,
@@ -35,7 +36,7 @@ CARD_ITEM_PROPS :: `
         "target_page": { "type": "string" },
         "target_content": { "type": "string" }`
 
-CARD_ITEM_REQUIRED :: `"round", "kind", "quote", "body", "options", "from_request", "target_page", "target_content"`
+CARD_ITEM_REQUIRED :: `"round", "kind", "title", "quote", "body", "options", "from_request", "target_page", "target_content"`
 
 POSTS_SCHEMA :: `"posts": { "type": "array", "items": {
       "type": "object", "additionalProperties": false,
@@ -64,8 +65,9 @@ CARD_GUIDE :: "Cards are what a thread is made of. Each has its own kind:\n" +
 	"removing obsolete notes, and recording a settled answer as a statement.\n" +
 	"- `move`: move a self-contained section to a new or existing page: `quote` is the exact section text, `target_page` the destination slug, " +
 	"`target_content` the full Markdown the target page will have, `options` empty.\n" +
-	"- `work`: the code doesn't do what the text says. `body` is a one-line summary of the change; the user approves or denies it. The text wins: " +
-	"a mismatch is work, never a question about whether they meant it. Set `from_request` when the text is a request rather than a statement.\n" +
+	"- `work`: the code doesn't do what the text says. Give it a short human-readable `title` (a few plain words saying what the work will do, e.g. \"Rebind ]t/[t to jump between threads\") " +
+	"and a concise `body` of one or two sentences; leave implementation detail like file paths out of the card (the work agent reads the repo itself). " +
+	"The user approves or denies it. The text wins: a mismatch is work, never a question about whether they meant it. Set `from_request` when the text is a request rather than a statement.\n" +
 	"- `contradiction`: two statements in the pages can't both hold.\n" +
 	"- `disagreement`: a change goes against the spirit of the spec or sacrifices elegance; explain the tradeoff.\n" +
 	"- `suggestion`: a design idea the user should weigh; offer alternatives in `options` (with `label`, and optional `quote`/`replacement` to preview each edit) when helpful.\n" +
@@ -89,7 +91,11 @@ card_line :: proc(sb: ^strings.Builder, c: vault.Card, base: int) {
 	if vault.is_unresolved(c) do state = fmt.tprintf("%s, round %d", state, c.wave - base + 1)
 	fmt.sbprintf(sb, "  - [#%d %s, %s] %s", c.id, c.kind, state, who)
 	if len(c.quote) > 0 do fmt.sbprintf(sb, " on \"%s\"", c.quote)
-	fmt.sbprintf(sb, ": %s\n", c.body)
+	if c.kind == "work" && len(c.job_title) > 0 {
+		fmt.sbprintf(sb, ": %s — %s\n", c.job_title, c.body)
+	} else {
+		fmt.sbprintf(sb, ": %s\n", c.body)
+	}
 	switch c.kind {
 	case "edit":
 		if len(c.options) > 0 {
@@ -191,11 +197,11 @@ write_linked_sections :: proc(sb: ^strings.Builder, p: ^Pool, links: []vault.Lin
 
 @(private)
 Card_Post :: struct {
-	kind, quote, body, options, target_page, target_content: string,
-	first_option:                                            string,
-	option_items:                                            []vault.Card_Option,
-	from_request:                                            bool,
-	round:                                                   int,
+	kind, title, quote, body, options, target_page, target_content: string,
+	first_option:                                                   string,
+	option_items:                                                   []vault.Card_Option,
+	from_request:                                                   bool,
+	round:                                                          int,
 }
 
 @(private)
@@ -253,6 +259,7 @@ parse_card_post :: proc(c: json.Object) -> Card_Post {
 	items := parse_option_items(c["options"])
 	post := Card_Post{
 		kind           = json_str(c, "kind"),
+		title          = json_str(c, "title"),
 		quote          = json_str(c, "quote"),
 		body           = json_str(c, "body"),
 		options        = vault.encode_card_options(items, context.temp_allocator),
@@ -319,6 +326,8 @@ post_card :: proc(db: ^vault.DB, ctx: Post_Context, thread_id: i64, slug, sec_ke
 		c.target_content = post.target_content
 		if len(body) == 0 do c.body = fmt.tprintf("Move this section to %s.md.", target)
 	case "work":
+		title := strings.trim_space(post.title)
+		if len(title) == 0 do return 0, "work card requires a non-empty title"
 		if len(body) == 0 do return 0, "work card requires a non-empty body"
 		c.options = ""
 		repo, repo_ok := resolve_repo(ctx.target_repo)
@@ -329,7 +338,7 @@ post_card :: proc(db: ^vault.DB, ctx: Post_Context, thread_id: i64, slug, sec_ke
 		}
 		st, _ := vault.get_section_state(db, slug, sec_key, context.temp_allocator)
 		c.job_id = vault.enqueue_job(db, slug, sec_key, sec_text, st.worked_text, body, repo,
-			report_id = ctx.report_id, status = ctx.auto_start ? "queued" : "proposed", request_quote = post.from_request ? quote : "")
+			report_id = ctx.report_id, status = ctx.auto_start ? "queued" : "proposed", request_quote = post.from_request ? quote : "", title = title)
 	case:
 		if len(body) == 0 do return 0, fmt.tprintf("%s card requires a non-empty body", kind)
 		if len(post.option_items) > 0 {
@@ -419,7 +428,7 @@ apply_revisions :: proc(p: ^Pool, db: ^vault.DB, thread_id: i64, base: int, item
 		}
 		wave := 0
 		if round, has_round := json_int(r["round"]); has_round && round > 0 do wave = base + int(round) - 1
-		if !vault.revise_card(db, id, body, quote, options, wave) {
+		if !vault.revise_card(db, id, body, quote, options, wave, json_str(r, "title")) {
 			if drops != nil {
 				st := len(c.job_status) > 0 ? c.job_status : c.state
 				append(drops, fmt.tprintf("revise card #%d (%s) dropped: card is no longer revisable (%s)", id, c.kind, st))
@@ -703,10 +712,11 @@ TURN_SCHEMA :: `{
     ` + POSTS_SCHEMA + `,
     "revise": { "type": "array", "items": {
       "type": "object", "additionalProperties": false,
-      "required": ["card", "round", "quote", "body", "options"],
+      "required": ["card", "round", "title", "quote", "body", "options"],
       "properties": {
         "card": { "type": "integer" },
         "round": { "type": "integer" },
+        "title": { "type": "string" },
         "quote": { "type": "string" },
         "body": { "type": "string" },
         "options": ` + OPTION_ITEMS_SCHEMA + `
@@ -962,6 +972,9 @@ triage_report :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
 		ctx.auto_start = true
 		post.kind = "work"
 		post.body = json_str(obj, "summary")
+		post.title = json_str(obj, "title")
+		if len(post.title) == 0 do post.title = vault.first_sentence(post.body)
+		if len(post.title) == 0 do post.title = vault.first_sentence(rep.body)
 	case "spec_change":
 		post.body = json_str(obj, "suggestion")
 		if len(post.body) == 0 do post.body = note

@@ -3649,9 +3649,11 @@ render_explorer_work_agent :: proc(app: ^App_State, r: ^ui.Renderer, w: f32, y: 
 	feature := strings.trim_space(ag.status)
 	if len(feature) == 0 {
 		for job in app.jobs_cache {
-			if job.status == "running" && job.agent == ag.name && len(strings.trim_space(job.summary)) > 0 {
-				feature = strings.trim_space(job.summary)
-				break
+			if job.status == "running" && job.agent == ag.name {
+				if t := vault.job_display_title(job.title, job.summary); len(t) > 0 {
+					feature = t
+					break
+				}
 			}
 		}
 	}
@@ -3869,6 +3871,7 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 	w := effective_panel_width(app, host)
 	x := host.logical_w - w
 	m := r.atlas.metrics[.Regular]
+	m_bold := r.atlas.metrics[.Bold]
 	m_sm := r.atlas.metrics[.Small]
 	pad := f32(10)
 	inner := w - pad * 2
@@ -4015,6 +4018,7 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 	opt_indent := m.cell_w + 8
 	opt_wrap_w := max(inner - 24 - opt_indent, m.cell_w * 6)
 	Card_Layout :: struct {
+		heading:   []string, // work card short title
 		body:      []string,
 		extra:     [dynamic]string, // replacement, target, options or answer lines
 		opts:      [dynamic][]string, // interactive answer options of the live question
@@ -4034,9 +4038,29 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 			total_h += lay.h + (ci > 0 ? CARD_GAP : 0)
 			continue
 		}
-		lay.body = wrap_input_lines(r, c.body, inner - 18, .Regular)[:]
-		h := m_sm.line_height + m.line_height * f32(max(len(lay.body), 1)) + 14
-		if len(c.quote) > 0 && c.kind != "message" do h += m.line_height + 3
+		if c.kind == "work" {
+			work_title := vault.job_display_title(c.job_title, c.body)
+			if len(work_title) > 0 {
+				lay.heading = wrap_input_lines(r, work_title, inner - 18, .Bold)[:]
+			}
+			body_txt := strings.trim_space(c.body)
+			if len(strings.trim_space(c.job_title)) == 0 && len(work_title) > 0 && strings.has_prefix(body_txt, work_title) {
+				body_txt = strings.trim_space(body_txt[len(work_title):])
+			}
+			if len(body_txt) > 0 {
+				lay.body = wrap_input_lines(r, body_txt, inner - 18, .Regular)[:]
+			}
+		} else {
+			lay.body = wrap_input_lines(r, c.body, inner - 18, .Regular)[:]
+		}
+		h := m_sm.line_height + 14
+		if len(lay.heading) > 0 {
+			h += m_bold.line_height * f32(len(lay.heading))
+			if len(lay.body) > 0 do h += 3 + m.line_height * f32(len(lay.body))
+		} else {
+			h += m.line_height * f32(max(len(lay.body), 1))
+		}
+		if len(c.quote) > 0 && c.kind != "message" && c.kind != "work" do h += m.line_height + 3
 		live_choice := is_choice_card(c) && card_actionable(tv, c) && ci == app.panel_section_sel
 		live_text := is_text_card(c.kind) && card_actionable(tv, c) && ci == app.panel_section_sel
 		switch {
@@ -4127,7 +4151,8 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 			if is_sel do ui.draw_rect(r, x + pad, y, inner, card_h, ui.COL_SUMI3)
 			sx := x + pad + 8
 			sx += ui.draw_text(r, sx, y + 3, "✓", ui.with_alpha(col, 0.6), .Regular) + 6
-			line := fmt.tprintf("%s %s · %s", c.kind, card_status(c), first_line(c.body))
+			summary := c.kind == "work" ? vault.job_display_title(c.job_title, c.body) : first_line(c.body)
+			line := fmt.tprintf("%s %s · %s", c.kind, card_status(c), summary)
 			ui.draw_text(r, sx, y + 3, truncate(line, max(int((x + pad + inner - sx - 4) / max(m.cell_w, 1.0)), 6)), ui.COL_FUJI_GRAY, .Regular)
 			for ln, li in lay.extra {
 				ui.draw_text(r, sx, y + 3 + m.line_height * f32(li + 1), truncate(ln, max(int((x + pad + inner - sx - 4) / max(m.cell_w, 1.0)), 6)), ui.with_alpha(col, 0.6), .Regular)
@@ -4165,12 +4190,20 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 		ui.draw_text(r, x + pad + 10, y + 6, truncate(header, hdr_chars), header_col, .Small)
 		if len(au) > 0 do ui.draw_text(r, x + pad + inner - au_w - 8, y + 6, au, ui.COL_FUJI_GRAY, .Small)
 		ly := y + 8 + m_sm.line_height
-		if len(c.quote) > 0 && !is_msg {
+		if len(lay.heading) > 0 {
+			heading_col := later ? ui.COL_FUJI_GRAY : ui.COL_FUJI_WHITE
+			for ln in lay.heading {
+				ui.draw_text(r, x + pad + 10, ly, ln, heading_col, .Bold)
+				ly += m_bold.line_height
+			}
+			if len(lay.body) > 0 do ly += 3
+		}
+		if len(c.quote) > 0 && !is_msg && c.kind != "work" {
 			quote_chars := max(int((inner - 20) / max(m.cell_w, 1.0)), 8)
 			ui.draw_text(r, x + pad + 10, ly, truncate(fmt.tprintf("“%s”", c.quote), quote_chars), ui.with_alpha(accent, 0.85), .Regular)
 			ly += m.line_height + 3
 		}
-		body_col := later ? ui.COL_FUJI_GRAY : (is_msg ? ui.COL_OLD_WHITE : ui.COL_FUJI_WHITE)
+		body_col := later ? ui.COL_FUJI_GRAY : ((is_msg || len(lay.heading) > 0) ? ui.COL_OLD_WHITE : ui.COL_FUJI_WHITE)
 		for ln in lay.body {
 			ui.draw_text(r, x + pad + 10, ly, ln, body_col, .Regular)
 			ly += m.line_height

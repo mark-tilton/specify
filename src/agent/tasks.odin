@@ -247,7 +247,14 @@ write_other_work :: proc(sb: ^strings.Builder, db: ^vault.DB, exclude: i64) {
 			strings.write_string(sb, "## Other work (pending, running or landed in the last day)\n\n")
 			header = true
 		}
-		fmt.sbprintf(sb, "- #%d %s, %s § %s: %s\n", j.id, j.status, j.page, j.section, strings.trim_space(j.summary))
+		label := vault.job_display_title(j.title, j.summary)
+		if len(strings.trim_space(j.title)) > 0 {
+			if s := strings.trim_space(j.summary); len(s) > 0 && s != label {
+				fmt.sbprintf(sb, "- #%d %s, %s § %s: %s — %s\n", j.id, j.status, j.page, j.section, label, s)
+				continue
+			}
+		}
+		fmt.sbprintf(sb, "- #%d %s, %s § %s: %s\n", j.id, j.status, j.page, j.section, label)
 	}
 	if header do strings.write_string(sb, "\n")
 }
@@ -571,7 +578,7 @@ job_section_text :: proc(root: string, job: vault.Job, allocator := context.temp
 
 @(private)
 work_agent_summary :: proc(job: vault.Job, title: string, allocator := context.temp_allocator) -> string {
-	s := strings.trim_space(job.summary)
+	s := vault.job_display_title(job.title, job.summary)
 	if len(s) > 0 do return s
 	return fmt.aprintf("implementing %s", title, allocator = allocator)
 }
@@ -653,7 +660,11 @@ run_job :: proc(slot: ^Work_Slot, db: ^vault.DB, job: vault.Job) {
 	if job.report_id > 0 {
 		strings.write_string(&sb, "## Why now\n\nThe user reported that the code violates this section.\n\n")
 	}
-	fmt.sbprintf(&sb, "## Planned change\n\n%s\n\n", job.summary)
+	if t := strings.trim_space(job.title); len(t) > 0 {
+		fmt.sbprintf(&sb, "## Planned change\n\n%s\n\n%s\n\n", t, job.summary)
+	} else {
+		fmt.sbprintf(&sb, "## Planned change\n\n%s\n\n", job.summary)
+	}
 	strings.write_string(&sb,
 		"First confirm the change is still needed: another job may already have made it or be making it now. " +
 		"If the code already does it, change nothing and say so in your summary; if a running job covers part of it, do only the rest.\n\n")

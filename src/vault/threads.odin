@@ -203,6 +203,7 @@ Card :: struct {
 	target_content: string,
 	job_id:         i64,
 	job_status:     string,
+	job_title:      string,
 	wave:           int,
 	state:          string,
 	answer:         string,
@@ -286,7 +287,7 @@ UNRESOLVED_SQL :: `((c.kind IN ('question', 'contradiction', 'disagreement', 'su
 	OR (c.kind = 'work' AND COALESCE((SELECT jj.status FROM jobs jj WHERE jj.id = c.job_id), '') IN ('proposed', 'queued', 'running', 'failed', 'stopped')))`
 
 THREAD_COLS :: "t.id, t.title, t.status, t.agent, t.awaiting_agent, t.created_at, t.updated_at, t.merged_into"
-CARD_COLS :: "c.id, c.thread_id, c.kind, c.author, c.role, c.body, c.page, c.section, c.quote, c.options, c.target_page, c.target_content, c.job_id, c.state, c.answer, c.created_at, c.updated_at, COALESCE((SELECT j.status FROM jobs j WHERE j.id = c.job_id), ''), c.wave, c.edit_applied"
+CARD_COLS :: "c.id, c.thread_id, c.kind, c.author, c.role, c.body, c.page, c.section, c.quote, c.options, c.target_page, c.target_content, c.job_id, c.state, c.answer, c.created_at, c.updated_at, COALESCE((SELECT j.status FROM jobs j WHERE j.id = c.job_id), ''), c.wave, c.edit_applied, COALESCE((SELECT j.title FROM jobs j WHERE j.id = c.job_id), '')"
 
 @(private)
 read_thread :: proc(stmt: ^Stmt, allocator: runtime.Allocator) -> Thread {
@@ -325,6 +326,7 @@ read_card :: proc(stmt: ^Stmt, allocator: runtime.Allocator) -> Card {
 		job_status     = col_str(stmt, 17, allocator),
 		wave           = int(col_i64(stmt, 18)),
 		edit_applied   = col_i64(stmt, 19) != 0,
+		job_title      = col_str(stmt, 20, allocator),
 	}
 }
 
@@ -638,13 +640,18 @@ set_card_job :: proc(db: ^DB, id, job_id: i64) {
 }
 
 // Revises a card that is still open for revision (wave 0 keeps its wave); false when it no longer is.
-revise_card :: proc(db: ^DB, id: i64, body, quote, options: string, wave := 0) -> bool {
+revise_card :: proc(db: ^DB, id: i64, body, quote, options: string, wave := 0, title := "") -> bool {
 	c, ok := get_card(db, id, context.temp_allocator)
 	if !ok || !is_revisable(c) do return false
 	q := strings.trim_space(quote)
 	_ = exec_args(db, "UPDATE cards SET body = ?2, quote = ?3, options = ?4, wave = ?5, updated_at = ?6 WHERE id = ?1;", id, body, q, options, wave > 0 ? wave : c.wave, now_ms())
 	if c.kind == "work" && c.job_id > 0 {
-		_ = exec_args(db, "UPDATE jobs SET summary = ?2, updated_at = ?3 WHERE id = ?1 AND status IN ('proposed', 'failed', 'stopped');", c.job_id, body, now_ms())
+		t := strings.trim_space(title)
+		if len(t) > 0 {
+			_ = exec_args(db, "UPDATE jobs SET title = ?2, summary = ?3, updated_at = ?4 WHERE id = ?1 AND status IN ('proposed', 'failed', 'stopped');", c.job_id, t, body, now_ms())
+		} else {
+			_ = exec_args(db, "UPDATE jobs SET summary = ?2, updated_at = ?3 WHERE id = ?1 AND status IN ('proposed', 'failed', 'stopped');", c.job_id, body, now_ms())
+		}
 	}
 	if len(c.page) > 0 && len(q) > 0 do add_link(db, c.thread_id, c.page, c.section, q)
 	return true

@@ -140,8 +140,11 @@ test_stop_single_and_pause_all_work_agents :: proc(t: ^testing.T) {
 
 @(test)
 test_work_agent_summary_and_stop_or_requeue :: proc(t: ^testing.T) {
-	j1 := vault.Job{summary = "Add pause button to work panel"}
-	testing.expect_value(t, work_agent_summary(j1, "Specify"), "Add pause button to work panel")
+	j0 := vault.Job{title = "Pause all work agents", summary = "Adds a pause button to the work panel header."}
+	testing.expect_value(t, work_agent_summary(j0, "Specify"), "Pause all work agents")
+
+	j1 := vault.Job{summary = "Add pause button to work panel. Details in src/app/app.odin."}
+	testing.expect_value(t, work_agent_summary(j1, "Specify"), "Add pause button to work panel.")
 
 	j2 := vault.Job{summary = "   "}
 	testing.expect_value(t, work_agent_summary(j2, "Specify"), "implementing Specify")

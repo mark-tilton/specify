@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS jobs (
 	section       TEXT NOT NULL DEFAULT '',
 	section_text  TEXT NOT NULL DEFAULT '',
 	base_text     TEXT NOT NULL DEFAULT '',
+	title         TEXT NOT NULL DEFAULT '',
 	summary       TEXT NOT NULL DEFAULT '',
 	target_repo   TEXT NOT NULL DEFAULT '',
 	request_quote TEXT NOT NULL DEFAULT '',
@@ -107,6 +108,7 @@ Job :: struct {
 	section:       string,
 	section_text:  string,
 	base_text:     string,
+	title:         string,
 	summary:       string,
 	target_repo:   string,
 	request_quote: string,
@@ -199,7 +201,8 @@ open :: proc(path: string) -> (^DB, bool) {
 	}
 	if column_exists(db, "reports", "comment_id") do _ = exec_sql(db, "ALTER TABLE reports RENAME COLUMN comment_id TO thread_id;")
 	if column_exists(db, "agents", "comment_id") do _ = exec_sql(db, "ALTER TABLE agents RENAME COLUMN comment_id TO thread_id;")
-	if !ensure_column(db, "jobs", "request_quote", "TEXT NOT NULL DEFAULT ''") ||
+	if !ensure_column(db, "jobs", "title", "TEXT NOT NULL DEFAULT ''") ||
+	   !ensure_column(db, "jobs", "request_quote", "TEXT NOT NULL DEFAULT ''") ||
 	   !ensure_column(db, "agents", "thread_id", "INTEGER NOT NULL DEFAULT 0") ||
 	   !ensure_column(db, "threads", "merged_into", "INTEGER NOT NULL DEFAULT 0") ||
 	   !ensure_column(db, "cards", "wave", "INTEGER NOT NULL DEFAULT 1") ||
@@ -380,7 +383,31 @@ reset_scouting :: proc(db: ^DB) {
 
 // --- jobs ---
 
-JOB_COLS :: "id, page, section, section_text, base_text, summary, target_repo, request_quote, report_id, status, agent, result, created_at, updated_at"
+JOB_COLS :: "id, page, section, section_text, base_text, title, summary, target_repo, request_quote, report_id, status, agent, result, created_at, updated_at"
+
+// Returns the first sentence of s (up to '.', '!' or '?' followed by whitespace or end, or first newline).
+first_sentence :: proc(s: string) -> string {
+	t := strings.trim_space(s)
+	if len(t) == 0 do return ""
+	for i := 0; i < len(t); i += 1 {
+		ch := t[i]
+		if ch == '\n' || ch == '\r' {
+			return strings.trim_space(t[:i])
+		}
+		if ch == '.' || ch == '!' || ch == '?' {
+			if i + 1 == len(t) || t[i + 1] == ' ' || t[i + 1] == '\t' || t[i + 1] == '\n' || t[i + 1] == '\r' {
+				return strings.trim_space(t[:i + 1])
+			}
+		}
+	}
+	return t
+}
+
+// Short heading for a work job: its title if set, otherwise the first sentence of its summary.
+job_display_title :: proc(title, summary: string) -> string {
+	if t := strings.trim_space(title); len(t) > 0 do return t
+	return first_sentence(summary)
+}
 
 @(private)
 read_job :: proc(stmt: ^Stmt, allocator: runtime.Allocator) -> Job {
@@ -390,24 +417,25 @@ read_job :: proc(stmt: ^Stmt, allocator: runtime.Allocator) -> Job {
 		section       = col_str(stmt, 2, allocator),
 		section_text  = col_str(stmt, 3, allocator),
 		base_text     = col_str(stmt, 4, allocator),
-		summary       = col_str(stmt, 5, allocator),
-		target_repo   = col_str(stmt, 6, allocator),
-		request_quote = col_str(stmt, 7, allocator),
-		report_id     = col_i64(stmt, 8),
-		status        = col_str(stmt, 9, allocator),
-		agent         = col_str(stmt, 10, allocator),
-		result        = col_str(stmt, 11, allocator),
-		created_at    = col_i64(stmt, 12),
-		updated_at    = col_i64(stmt, 13),
+		title         = col_str(stmt, 5, allocator),
+		summary       = col_str(stmt, 6, allocator),
+		target_repo   = col_str(stmt, 7, allocator),
+		request_quote = col_str(stmt, 8, allocator),
+		report_id     = col_i64(stmt, 9),
+		status        = col_str(stmt, 10, allocator),
+		agent         = col_str(stmt, 11, allocator),
+		result        = col_str(stmt, 12, allocator),
+		created_at    = col_i64(stmt, 13),
+		updated_at    = col_i64(stmt, 14),
 	}
 }
 
 // `status` is 'queued' to start right away or 'proposed' to wait for the user's approval.
-enqueue_job :: proc(db: ^DB, page, section, section_text, base_text, summary, target_repo: string, report_id: i64 = 0, status := "queued", request_quote := "") -> i64 {
+enqueue_job :: proc(db: ^DB, page, section, section_text, base_text, summary, target_repo: string, report_id: i64 = 0, status := "queued", request_quote := "", title := "") -> i64 {
 	now := now_ms()
 	if !exec_args(db,
-		"INSERT INTO jobs (page, section, section_text, base_text, summary, target_repo, request_quote, report_id, status, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10);",
-		page, section, section_text, base_text, summary, target_repo, request_quote, report_id, status, now) {
+		"INSERT INTO jobs (page, section, section_text, base_text, title, summary, target_repo, request_quote, report_id, status, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11);",
+		page, section, section_text, base_text, strings.trim_space(title), summary, target_repo, request_quote, report_id, status, now) {
 		return 0
 	}
 	return sqlite3_last_insert_rowid(db)

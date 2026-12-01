@@ -181,17 +181,18 @@ test_work_without_repo_becomes_question :: proc(t: ^testing.T) {
 	defer vault.close(db)
 
 	tid := vault.open_thread(db, "Worktrees", "Clara")
-	id, _ := post_card(db, Post_Context{root = root, author = "Clara", target_repo = "/nowhere"}, tid, "spec", "Spec > Work", Card_Post{kind = "work", quote = "worktrees", body = "Use worktrees"})
+	id, _ := post_card(db, Post_Context{root = root, author = "Clara", target_repo = "/nowhere"}, tid, "spec", "Spec > Work", Card_Post{kind = "work", title = "Use worktrees", quote = "worktrees", body = "Run each work agent in its own git worktree."})
 	c, _ := vault.get_card(db, id, context.temp_allocator)
 	testing.expect_value(t, c.kind, "question")
 
 	repo := test_temp_root(t)
 	defer os.remove_all(repo)
 	testing.expect(t, os.make_directory(fmt.tprintf("%s/.git", repo)) == nil)
-	id, _ = post_card(db, Post_Context{root = root, author = "Clara", target_repo = repo}, tid, "spec", "Spec > Work", Card_Post{kind = "work", quote = "worktrees", body = "Use worktrees"})
+	id, _ = post_card(db, Post_Context{root = root, author = "Clara", target_repo = repo}, tid, "spec", "Spec > Work", Card_Post{kind = "work", title = "Use worktrees", quote = "worktrees", body = "Run each work agent in its own git worktree."})
 	c, _ = vault.get_card(db, id, context.temp_allocator)
 	testing.expect_value(t, c.kind, "work")
 	testing.expect_value(t, c.job_status, "proposed")
+	testing.expect_value(t, c.job_title, "Use worktrees")
 }
 
 @(test)
@@ -428,4 +429,48 @@ test_dropped_posts_and_revisions_reported_in_next_prompt :: proc(t: ^testing.T) 
 	testing.expect(t, !v.awaiting_agent)
 	prompt2 := build_turn_prompt(&p, db, "Clara", v, {})
 	testing.expect(t, !strings.contains(prompt2, "## Dropped cards from your last turn"))
+}
+
+@(test)
+test_work_card_requires_title_and_stores_it :: proc(t: ^testing.T) {
+	root, db := threads_fixture(t)
+	defer os.remove_all(root)
+	defer vault.close(db)
+
+	repo := test_temp_root(t)
+	defer os.remove_all(repo)
+	testing.expect(t, os.make_directory(fmt.tprintf("%s/.git", repo)) == nil)
+
+	tid := vault.open_thread(db, "Worktrees", "Clara")
+
+	// Work card without a title is rejected.
+	bad_id, bad_reason := post_card(db, Post_Context{root = root, author = "Clara", target_repo = repo}, tid, "spec", "Spec > Work",
+		Card_Post{kind = "work", quote = "worktrees", body = "Run each work agent in its own git worktree."})
+	testing.expect_value(t, bad_id, 0)
+	testing.expect(t, strings.contains(bad_reason, "title"))
+
+	// Work card with a title succeeds and stores the title on the job and card.
+	id, reason := post_card(db, Post_Context{root = root, author = "Clara", target_repo = repo}, tid, "spec", "Spec > Work",
+		Card_Post{kind = "work", title = "Isolate work agents in worktrees", quote = "worktrees", body = "Run each work agent in its own git worktree."})
+	testing.expect(t, id > 0)
+	testing.expect_value(t, reason, "")
+
+	c, found := vault.get_card(db, id, context.temp_allocator)
+	testing.expect(t, found)
+	testing.expect_value(t, c.kind, "work")
+	testing.expect_value(t, c.job_title, "Isolate work agents in worktrees")
+	testing.expect_value(t, c.body, "Run each work agent in its own git worktree.")
+
+	jobs := vault.list_jobs(db, 10, context.temp_allocator)
+	testing.expect_value(t, len(jobs), 1)
+	testing.expect_value(t, jobs[0].title, "Isolate work agents in worktrees")
+
+	// "Other work" in prompts shows the job's title, and falls back to the first sentence for legacy jobs.
+	_ = vault.enqueue_job(db, "spec", "Spec > Threads", "", "", "Legacy first sentence. Extra detail in src/app/app.odin.", repo, status = "proposed")
+	sb := strings.builder_make(context.temp_allocator)
+	write_other_work(&sb, db, 0)
+	other := strings.to_string(sb)
+	testing.expect(t, strings.contains(other, "Isolate work agents in worktrees"))
+	testing.expect(t, strings.contains(other, "Legacy first sentence."))
+	testing.expect(t, !strings.contains(other, "Extra detail in src/app/app.odin."))
 }

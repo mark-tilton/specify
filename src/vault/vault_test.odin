@@ -228,19 +228,30 @@ test_job_request_quote_and_migration :: proc(t: ^testing.T) {
 		);`))
 	close(db0)
 
-	// Reopening migrates the jobs table to add request_quote cleanly.
+	// Reopening migrates the jobs table to add title and request_quote cleanly.
 	db, ok := open(db_path)
 	testing.expect(t, ok)
 	defer close(db)
 
-	jid := enqueue_job(db, "spec", "Spec > Pages", "sec", "", "Add toast", "/repo", status = "proposed", request_quote = "Please add a toast on save.")
+	jid := enqueue_job(db, "spec", "Spec > Pages", "sec", "", "Add toast", "/repo", status = "proposed", request_quote = "Please add a toast on save.", title = "Show save toast")
 	testing.expect(t, jid > 0)
 	approve_job(db, jid, "sec")
 
 	claimed, cok := claim_job(db, "Iris", context.temp_allocator)
 	testing.expect(t, cok)
 	testing.expect_value(t, claimed.id, jid)
+	testing.expect_value(t, claimed.title, "Show save toast")
 	testing.expect_value(t, claimed.request_quote, "Please add a toast on save.")
+}
+
+@(test)
+test_job_display_title_and_first_sentence :: proc(t: ^testing.T) {
+	testing.expect_value(t, job_display_title("Rebind ]t/[t", "Rebinds ]t/[t to jump between threads."), "Rebind ]t/[t")
+	testing.expect_value(t, job_display_title("", "Remove play button. Drop btn_play from src/app/widgets.odin."), "Remove play button.")
+	testing.expect_value(t, job_display_title("  ", "Color move cards violet (src/app/app.odin) and allow moves. Details follow."), "Color move cards violet (src/app/app.odin) and allow moves.")
+	testing.expect_value(t, job_display_title("", "Single line without period"), "Single line without period")
+	testing.expect_value(t, job_display_title("", "First line\nSecond line"), "First line")
+	testing.expect_value(t, job_display_title("", "   "), "")
 }
 
 @(test)
