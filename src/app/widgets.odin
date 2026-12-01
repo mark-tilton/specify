@@ -23,7 +23,7 @@ point_in_rect :: proc(px, py: f32, r: [4]f32) -> bool {
 @(private)
 draw_wrapped_small :: proc(r: ^ui.Renderer, x, y, max_w: f32, text: string, color: ui.Color, max_lines: int = 6) -> f32 {
 	m := r.atlas.metrics[.Small]
-	max_cols := max(int(math.floor(max_w / max(m.cell_w, 1.0))), 20)
+	max_cols := max(int(math.floor(max_w / max(m.cell_w, 1.0))), 8)
 	pos := 0
 	line_y := y
 	lines_drawn := 0

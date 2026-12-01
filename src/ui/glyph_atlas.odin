@@ -7,11 +7,11 @@ import "core:os"
 import stbtt "vendor:stb/truetype"
 
 Font_Style :: enum u8 {
-	Regular = 0, // 16px body text
-	Bold    = 1, // 16px bold
-	Title   = 2, // 22px bold Page title
-	Heading = 3, // 18px bold section heading
-	Small   = 4, // 13px metadata bar / status bar
+	Regular = 0, // 21px (16pt) body text
+	Bold    = 1, // 21px (16pt) bold
+	Title   = 2, // ~29px bold Page title
+	Heading = 3, // ~24px bold section heading
+	Small   = 4, // ~17px metadata bar / status bar
 }
 
 Glyph_Key :: struct {
@@ -39,7 +39,7 @@ Font_Metrics :: struct {
 ATLAS_W :: 2048
 ATLAS_H :: 1024
 
-FONT_DEFAULT_PX :: f32(16.0)
+FONT_DEFAULT_PX :: f32(21.0) // 16pt at 96 DPI (16 * 96 / 72 ≈ 21.33px)
 FONT_MIN_PX     :: f32(10.0)
 FONT_MAX_PX     :: f32(32.0)
 

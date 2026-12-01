@@ -143,6 +143,7 @@ Session_Snapshot :: struct {
 	panel_w:          f32    `json:"panel_w"`,
 	selected_comment: i64    `json:"selected_comment"`,
 	font_size_px:     f32    `json:"font_size_px"`,
+	font_size_custom: bool   `json:"font_size_custom"`,
 	compose_text:     string `json:"compose_text"`,
 }
 
@@ -208,6 +209,7 @@ App_State :: struct {
 	explorer_sel:             int,
 	panel_open:               bool,
 	panel_w:                  f32,
+	font_size_custom:         bool,
 	panel_resizing:           bool,
 	panel_resize_hover:       bool,
 	cursor_resize_ew:         ^sdl.Cursor,
@@ -322,7 +324,10 @@ app_init :: proc "c" (host: ^shared.Host_API) -> rawptr {
 		if snap.panel_w > 0 do app.panel_w = snap.panel_w
 		app.selected_comment = snap.selected_comment
 		shared.set_fixed_str(app.compose_buf[:], &app.compose_len, snap.compose_text)
-		if snap.font_size_px > 0 do _ = ui.atlas_set_base_size(&app.renderer.atlas, snap.font_size_px, host.dpi_scale)
+		if snap.font_size_custom && snap.font_size_px > 0 {
+			_ = ui.atlas_set_base_size(&app.renderer.atlas, snap.font_size_px, host.dpi_scale)
+			app.font_size_custom = true
+		}
 		agent.pool_set_editing(&app.pool, app.buf.slug, app.buf.mode == .Insert)
 	}
 	if host.reload_count > 0 do set_toast(app, fmt.tprintf("hot-reloaded #%d", host.reload_count))
@@ -377,6 +382,7 @@ save_reload_snapshot :: proc(app: ^App_State, host: ^shared.Host_API) {
 		panel_w          = app.panel_w,
 		selected_comment = app.selected_comment,
 		font_size_px     = app.renderer.atlas.base_px,
+		font_size_custom = app.font_size_custom,
 		compose_text     = shared.get_fixed_str(app.compose_buf[:], app.compose_len),
 	}
 	bytes, err := json.marshal(snap, allocator = context.temp_allocator)
@@ -1301,12 +1307,18 @@ set_mode :: proc(app: ^App_State, mode: editor.Vim_Mode) {
 }
 
 @(private)
-set_font_size :: proc(app: ^App_State, host: ^shared.Host_API, px: f32) {
+set_font_size :: proc(app: ^App_State, host: ^shared.Host_API, px: f32, custom := true) {
 	actual := ui.atlas_set_base_size(&app.renderer.atlas, px, host.dpi_scale)
+	app.font_size_custom = custom
 	app.buf.layout_width = -1
 	app.vis_width = -1
 	set_toast(app, fmt.tprintf("font size: %dpx", int(math.round(actual))))
 	host.needs_redraw = true
+}
+
+@(private)
+status_bar_height :: proc(app: ^App_State) -> f32 {
+	return max(ui.STATUS_BAR_H, app.renderer.atlas.metrics[.Bold].line_height + 6)
 }
 
 @(private)
@@ -1332,7 +1344,7 @@ any_modal_open :: proc(app: ^App_State) -> bool {
 @(private)
 point_on_panel_divider :: proc(app: ^App_State, host: ^shared.Host_API, mx, my: f32) -> bool {
 	if !app.panel_open || any_modal_open(app) do return false
-	panel_h := max(host.logical_h - ui.STATUS_BAR_H, 100)
+	panel_h := max(host.logical_h - status_bar_height(app), 100)
 	if my < 0 || my >= panel_h do return false
 	panel_x := host.logical_w - effective_panel_width(app, host)
 	return math.abs(mx - panel_x) <= PANEL_RESIZE_HIT
@@ -1359,7 +1371,7 @@ stop_panel_resize :: proc(app: ^App_State) {
 editor_pane_bounds :: proc(app: ^App_State, host: ^shared.Host_API) -> (x, y, w, h: f32) {
 	x = app.explorer_open ? ui.EXPLORER_W : 0
 	right := app.panel_open ? effective_panel_width(app, host) : 0
-	return x, 0, max(host.logical_w - x - right, PANEL_MIN_EDITOR_W), max(host.logical_h - ui.STATUS_BAR_H, 100)
+	return x, 0, max(host.logical_w - x - right, PANEL_MIN_EDITOR_W), max(host.logical_h - status_bar_height(app), 100)
 }
 
 @(export)
@@ -1661,7 +1673,7 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 			set_font_size(app, host, app.renderer.atlas.base_px - 1)
 			return
 		case sdl.K_0, sdl.K_KP_0:
-			set_font_size(app, host, ui.FONT_DEFAULT_PX)
+			set_font_size(app, host, ui.FONT_DEFAULT_PX, custom = false)
 			return
 		}
 	}
@@ -2499,7 +2511,7 @@ execute_command :: proc(app: ^App_State, host: ^shared.Host_API, raw: string) {
 		app.help_open = true
 	case "font":
 		if arg == "reset" {
-			set_font_size(app, host, ui.FONT_DEFAULT_PX)
+			set_font_size(app, host, ui.FONT_DEFAULT_PX, custom = false)
 		} else if px, ok := strconv.parse_f32(arg); ok {
 			set_font_size(app, host, px)
 		} else {
@@ -3269,14 +3281,16 @@ render_vis_cards :: proc(app: ^App_State, r: ^ui.Renderer, px, py, pw, ph: f32) 
 @(private)
 render_explorer_agent :: proc(r: ^ui.Renderer, w: f32, y: ^f32, ag: vault.Agent_Record) {
 	m_sm := r.atlas.metrics[.Small]
+	name_x := 12 + m_sm.cell_w + 6
 	col := agent_state_color(ag.state)
 	ui.draw_text(r, 12, y^, ag.state == "idle" ? "○" : "●", col, .Small)
-	ui.draw_text(r, 24, y^, ag.name, ag.state == "idle" ? ui.COL_OLD_WHITE : ui.COL_FUJI_WHITE, .Small)
+	ui.draw_text(r, name_x, y^, ag.name, ag.state == "idle" ? ui.COL_OLD_WHITE : ui.COL_FUJI_WHITE, .Small)
 	badge := agent_model_badge(ag.model)
 	ui.draw_text(r, w - ui.measure_text(r, badge, .Small) - 12, y^, badge, ui.COL_FUJI_GRAY, .Small)
 	y^ += m_sm.line_height
 	if ag.state != "idle" && len(ag.status) > 0 {
-		ui.draw_text(r, 24, y^, truncate(ag.status, 28), col, .Small)
+		max_chars := max(int((w - name_x - 12) / max(m_sm.cell_w, 1.0)), 8)
+		ui.draw_text(r, name_x, y^, truncate(ag.status, max_chars), col, .Small)
 		y^ += m_sm.line_height
 	}
 	y^ += 2
@@ -3285,9 +3299,10 @@ render_explorer_agent :: proc(r: ^ui.Renderer, w: f32, y: ^f32, ag: vault.Agent_
 @(private)
 render_explorer_work_agent :: proc(app: ^App_State, r: ^ui.Renderer, w: f32, y: ^f32, ag: vault.Agent_Record) {
 	m_sm := r.atlas.metrics[.Small]
+	name_x := 12 + m_sm.cell_w + 6
 	col := agent_state_color(ag.state)
 	ui.draw_text(r, 12, y^, ag.state == "idle" ? "○" : "●", col, .Small)
-	ui.draw_text(r, 24, y^, ag.name, ag.state == "idle" ? ui.COL_OLD_WHITE : ui.COL_FUJI_WHITE, .Small)
+	ui.draw_text(r, name_x, y^, ag.name, ag.state == "idle" ? ui.COL_OLD_WHITE : ui.COL_FUJI_WHITE, .Small)
 
 	stop_label := "Stop"
 	sw := ui.measure_text(r, stop_label, .Small) + 10
@@ -3305,7 +3320,7 @@ render_explorer_work_agent :: proc(app: ^App_State, r: ^ui.Renderer, w: f32, y: 
 
 	badge := agent_model_badge(ag.model)
 	badge_x := stop_rect.x - ui.measure_text(r, badge, .Small) - 6
-	if badge_x > 24 + ui.measure_text(r, ag.name, .Small) + 6 {
+	if badge_x > name_x + ui.measure_text(r, ag.name, .Small) + 6 {
 		ui.draw_text(r, badge_x, y^, badge, ui.COL_FUJI_GRAY, .Small)
 	}
 	y^ += m_sm.line_height + 1
@@ -3320,7 +3335,7 @@ render_explorer_work_agent :: proc(app: ^App_State, r: ^ui.Renderer, w: f32, y: 
 		}
 	}
 	if len(feature) > 0 {
-		y^ += draw_wrapped_small(r, 24, y^, w - 36, feature, col, max_lines = 3)
+		y^ += draw_wrapped_small(r, name_x, y^, w - name_x - 12, feature, col, max_lines = 3)
 	}
 	y^ += 3
 }
@@ -3335,6 +3350,7 @@ render_explorer :: proc(app: ^App_State, r: ^ui.Renderer, h: f32) {
 	defer ui.pop_clip(r)
 	m_sm := r.atlas.metrics[.Small]
 	m_reg := r.atlas.metrics[.Regular]
+	max_sm_chars := max(int((w - 24) / max(m_sm.cell_w, 1.0)), 8)
 	clear(&app.page_rows)
 	clear(&app.work_stop_btns)
 	y := f32(14)
@@ -3342,15 +3358,18 @@ render_explorer :: proc(app: ^App_State, r: ^ui.Renderer, h: f32) {
 	n := agent.pool_count(&app.pool)
 	ui.draw_text(r, 12, y, fmt.tprintf("SPEC AGENTS (%d)", n), ui.COL_FUJI_GRAY, .Small)
 	bh := m_sm.line_height + 2
-	app.btn_agent_minus = {w - 52, y - 1, 18, bh}
-	app.btn_agent_plus = {w - 30, y - 1, 18, bh}
-	ui.draw_box(r, w - 52, y - 1, 18, bh, ui.COL_SUMI1, ui.COL_SUMI6, 1)
-	ui.draw_text(r, w - 47, y, "-", ui.COL_OLD_WHITE, .Small)
-	ui.draw_box(r, w - 30, y - 1, 18, bh, ui.COL_SUMI1, ui.COL_SUMI6, 1)
-	ui.draw_text(r, w - 25, y, "+", ui.COL_OLD_WHITE, .Small)
+	bw := max(math.round(m_sm.cell_w + 10), f32(20))
+	plus_x := w - bw - 12
+	minus_x := plus_x - bw - 4
+	app.btn_agent_minus = {minus_x, y - 1, bw, bh}
+	app.btn_agent_plus = {plus_x, y - 1, bw, bh}
+	ui.draw_box(r, minus_x, y - 1, bw, bh, ui.COL_SUMI1, ui.COL_SUMI6, 1)
+	ui.draw_text(r, minus_x + math.round((bw - ui.measure_text(r, "-", .Small)) * 0.5), y, "-", ui.COL_OLD_WHITE, .Small)
+	ui.draw_box(r, plus_x, y - 1, bw, bh, ui.COL_SUMI1, ui.COL_SUMI6, 1)
+	ui.draw_text(r, plus_x + math.round((bw - ui.measure_text(r, "+", .Small)) * 0.5), y, "+", ui.COL_OLD_WHITE, .Small)
 	y += m_sm.line_height + 6
 	if n == 0 {
-		ui.draw_text(r, 12, y, "paused — click + to start", ui.COL_FUJI_GRAY, .Small)
+		ui.draw_text(r, 12, y, truncate("paused — click + to start", max_sm_chars), ui.COL_FUJI_GRAY, .Small)
 		y += m_sm.line_height + 2
 	}
 	for ag in app.agents_cache {
@@ -3408,11 +3427,16 @@ render_explorer :: proc(app: ^App_State, r: ^ui.Renderer, h: f32) {
 			ui.draw_rect(r, 0, y, w - 1, row_h, ui.COL_SUMI4)
 		}
 		text_col := active ? ui.COL_CRYSTAL_BLUE : (selected ? ui.COL_FUJI_WHITE : ui.COL_OLD_WHITE)
-		ui.draw_text(r, 10, y + 1, truncate(fmt.tprintf("%s%s", active ? "▸ " : "· ", p.title), 22), text_col, active ? .Bold : .Regular)
-		if c := open_count_for(app, p.slug); c > 0 {
+		c := open_count_for(app, p.slug)
+		count_reserved := f32(0)
+		if c > 0 {
 			cs := fmt.tprintf("%d", c)
-			ui.draw_text(r, w - ui.measure_text(r, cs, .Small) - 12, y + 3, cs, ui.COL_SPRING_BLUE, .Small)
+			cw := ui.measure_text(r, cs, .Small)
+			count_reserved = cw + 10
+			ui.draw_text(r, w - cw - 12, y + math.round((row_h - m_sm.line_height) * 0.5), cs, ui.COL_SPRING_BLUE, .Small)
 		}
+		title_max_chars := max(int((w - 22 - count_reserved) / max(m_reg.cell_w, 1.0)), 6)
+		ui.draw_text(r, 10, y + 1, truncate(fmt.tprintf("%s%s", active ? "▸ " : "· ", p.title), title_max_chars), text_col, active ? .Bold : .Regular)
 		append(&app.page_rows, struct{ idx: int, y0: f32, y1: f32 }{i, y, y + row_h})
 		y += row_h
 	}
@@ -3431,7 +3455,7 @@ render_explorer :: proc(app: ^App_State, r: ^ui.Renderer, h: f32) {
 			case "gap":         col = ui.COL_SPRING_BLUE
 			case "spec_change": col = ui.COL_CARP_YELLOW; label = "spec"
 			}
-			ui.draw_text(r, 12, y, truncate(fmt.tprintf("%s · %s", label, rep.body), 30), col, .Small)
+			ui.draw_text(r, 12, y, truncate(fmt.tprintf("%s · %s", label, rep.body), max_sm_chars), col, .Small)
 			y += m_sm.line_height + 2
 			if y > h - 120 do break
 		}
@@ -3455,7 +3479,7 @@ render_explorer :: proc(app: ^App_State, r: ^ui.Renderer, h: f32) {
 			}
 			label := len(job.section) > 0 ? job.section : job.page
 			if i := strings.last_index(label, " > "); i >= 0 do label = label[i + 3:]
-			ui.draw_text(r, 12, y, truncate(fmt.tprintf("%s · %s", job.status, label), 30), col, .Small)
+			ui.draw_text(r, 12, y, truncate(fmt.tprintf("%s · %s", job.status, label), max_sm_chars), col, .Small)
 			y += m_sm.line_height + 2
 			if y > h - 20 do break
 		}
@@ -3465,7 +3489,7 @@ render_explorer :: proc(app: ^App_State, r: ^ui.Renderer, h: f32) {
 		footer_y := h - m_sm.line_height - 8
 		ui.draw_rect(r, 0, footer_y - 4, w - 1, h - (footer_y - 4), ui.COL_SUMI0)
 		ui.draw_rect(r, 0, footer_y - 5, w - 1, 1, ui.COL_SUMI4)
-		ui.draw_text(r, 10, footer_y, "j/k  Enter: open  Esc", ui.COL_FUJI_GRAY, .Small)
+		ui.draw_text(r, 10, footer_y, truncate("j/k  Enter: open  Esc", max_sm_chars), ui.COL_FUJI_GRAY, .Small)
 	}
 }
 
@@ -3484,10 +3508,12 @@ truncate :: proc(s: string, max_runes: int) -> string {
 render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h: f32, secs: []vault.Section, anchors: []Anchor) {
 	w := effective_panel_width(app, host)
 	x := host.logical_w - w
-	m := r.atlas.metrics[.Small]
+	m := r.atlas.metrics[.Regular]
+	m_sm := r.atlas.metrics[.Small]
 	pad := f32(10)
 	inner := w - pad * 2
 	max_chars := max(int(inner / max(m.cell_w, 1.0)), 8)
+	footer_max_chars := max(int(inner / max(m_sm.cell_w, 1.0)), 8)
 	focused := app.focus == .Panel
 	ui.draw_rect(r, x, 0, w, h, ui.COL_SUMI0)
 	if app.panel_resizing || app.panel_resize_hover {
@@ -3524,24 +3550,28 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 	app.panel_input_rect = {}
 
 	// Header bar with thread title and optional prev/next switcher.
+	header_h := max(m_sm.line_height + 10, f32(28))
+	hdr_ty := math.round((header_h - m_sm.line_height) * 0.5)
+	clip_top := header_h + 2
+	content_top := header_h + 10
 	right_reserved := f32(0)
 	if len(ordered) > 0 {
 		counter := fmt.tprintf("%d/%d", cur_idx + 1, len(ordered))
 		cw := ui.measure_text(r, counter, .Small)
 		if len(ordered) > 1 {
-			btn_w := f32(18)
+			btn_w := max(math.round(m_sm.cell_w + 10), f32(18))
 			rx := x + w - pad - btn_w
-			app.btn_thread_next = {rx, 3, btn_w, 22}
-			ui.draw_text(r, rx + 5, 7, "›", ui.COL_FUJI_GRAY, .Small)
+			app.btn_thread_next = {rx, 3, btn_w, header_h - 6}
+			ui.draw_text(r, rx + math.round((btn_w - ui.measure_text(r, "›", .Small)) * 0.5), hdr_ty, "›", ui.COL_FUJI_GRAY, .Small)
 			cx := rx - cw - 6
-			ui.draw_text(r, cx, 7, counter, ui.COL_FUJI_GRAY, .Small)
+			ui.draw_text(r, cx, hdr_ty, counter, ui.COL_FUJI_GRAY, .Small)
 			lx := cx - btn_w - 4
-			app.btn_thread_prev = {lx, 3, btn_w, 22}
-			ui.draw_text(r, lx + 5, 7, "‹", ui.COL_FUJI_GRAY, .Small)
+			app.btn_thread_prev = {lx, 3, btn_w, header_h - 6}
+			ui.draw_text(r, lx + math.round((btn_w - ui.measure_text(r, "‹", .Small)) * 0.5), hdr_ty, "‹", ui.COL_FUJI_GRAY, .Small)
 			right_reserved = (x + w - pad) - lx + 8
 		} else {
 			cx := x + w - pad - cw
-			ui.draw_text(r, cx, 7, counter, ui.COL_FUJI_GRAY, .Small)
+			ui.draw_text(r, cx, hdr_ty, counter, ui.COL_FUJI_GRAY, .Small)
 			right_reserved = cw + 8
 		}
 	}
@@ -3552,16 +3582,21 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 		cm_hdr := app.comments_cache[ordered[cur_idx].comment]
 		if len(cm_hdr.section) > 0 do title = cm_hdr.section
 	}
-	title_chars := max(int((inner - right_reserved) / max(m.cell_w, 1.0)), 8)
-	ui.draw_text(r, x + pad, 7, truncate(fmt.tprintf("THREADS · %s", title), title_chars), focused ? ui.COL_SPRING_BLUE : ui.COL_CRYSTAL_BLUE, .Small)
-	ui.draw_rect(r, x + 1, 28, w - 1, 1, ui.COL_SUMI4)
+	title_chars := max(int((inner - right_reserved) / max(m_sm.cell_w, 1.0)), 8)
+	ui.draw_text(r, x + pad, hdr_ty, truncate(fmt.tprintf("THREADS · %s", title), title_chars), focused ? ui.COL_SPRING_BLUE : ui.COL_CRYSTAL_BLUE, .Small)
+	ui.draw_rect(r, x + 1, header_h, w - 1, 1, ui.COL_SUMI4)
 
-	footer_y := h - m.line_height - 6
+	footer_y := h - m_sm.line_height - 6
 	if cur_idx < 0 {
 		msg := agent.pool_count(&app.pool) > 0 ? "No open threads on this page. Agents comment after you stop editing a section." : "No open threads. Agents are paused (:agents N or + in the explorer)."
-		_ = draw_wrapped_small(r, x + pad, 40, inner, msg, ui.COL_FUJI_GRAY, 6)
+		msg_lines := wrap_input_lines(r, msg, inner, .Regular)
+		my := content_top
+		for ln in msg_lines {
+			ui.draw_text(r, x + pad, my, ln, ui.COL_FUJI_GRAY, .Regular)
+			my += m.line_height
+		}
 		hint := focused ? "Esc: editor  <Space>t: close" : "Tab: focus  ]c [c: next/prev  <Space>t: close"
-		ui.draw_text(r, x + pad, footer_y, truncate(hint, max_chars), ui.COL_FUJI_GRAY, .Small)
+		ui.draw_text(r, x + pad, footer_y, truncate(hint, footer_max_chars), ui.COL_FUJI_GRAY, .Small)
 		return
 	}
 
@@ -3582,9 +3617,9 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 
 	// Compute bottom-up heights: footer hint, pinned input box, active agents strip.
 	compose_txt := shared.get_fixed_str(app.compose_buf[:], app.compose_len)
-	compose_lines := wrap_input_lines(r, compose_txt, inner - 14, .Small)
+	compose_lines := wrap_input_lines(r, compose_txt, inner - 14, .Regular)
 	compose_vis := clamp(len(compose_lines), 1, 5)
-	input_label_h := m.line_height + 2
+	input_label_h := m_sm.line_height + 2
 	input_box_h := f32(compose_vis) * m.line_height + 10
 	input_total_h := input_label_h + input_box_h + 6
 	input_y := footer_y - input_total_h - 4
@@ -3600,9 +3635,11 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 	list_bottom := agents_y - 4
 
 	// Scrollable message sections for this single thread.
-	ui.push_clip(r, x + 1, 30, w - 1, max(list_bottom - 30, 0))
-	y := 38 - app.panel_scroll
+	ui.push_clip(r, x + 1, clip_top, w - 1, max(list_bottom - clip_top, 0))
+	y := content_top - app.panel_scroll
 	sel_y0, sel_y1: f32 = -1, -1
+	opt_indent := m.cell_w + 8
+	opt_wrap_w := max(inner - 24 - opt_indent, m.cell_w * 6)
 
 	// --- Section 0: Root message ---
 	{
@@ -3612,8 +3649,8 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 		is_sel := focused && app.panel_section_sel == 0
 		in_sec := is_sel && (app.panel_mode == .In_Section || app.panel_mode == .Question_Input)
 
-		body_lines := wrap_input_lines(r, cm.body, inner - 18, .Small)
-		card_h := m.line_height * f32(1 + max(len(body_lines), 1)) + 14
+		body_lines := wrap_input_lines(r, cm.body, inner - 18, .Regular)
+		card_h := m_sm.line_height + m.line_height * f32(max(len(body_lines), 1)) + 14
 		if len(cm.quote) > 0 do card_h += m.line_height + 3
 
 		q_opts: [dynamic]string
@@ -3628,20 +3665,20 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 			if len(q_opts) > 0 {
 				card_h += 6
 				for o in q_opts {
-					wlines := wrap_input_lines(r, o, inner - 38, .Small)
+					wlines := wrap_input_lines(r, o, opt_wrap_w, .Regular)
 					append(&q_opt_wrapped, wlines[:])
 					card_h += f32(max(len(wlines), 1)) * m.line_height + 6
 				}
 			}
 			ctx_txt := shared.get_fixed_str(app.question_ctx_buf[:], app.question_ctx_len)
-			q_ctx_lines = wrap_input_lines(r, ctx_txt, inner - 32, .Small)[:]
+			q_ctx_lines = wrap_input_lines(r, ctx_txt, inner - 32, .Regular)[:]
 			ctx_vis := clamp(len(q_ctx_lines), 1, 4)
 			q_ctx_box_h = f32(ctx_vis) * m.line_height + 10
 			card_h += q_ctx_box_h + 10
 		} else if cm.kind == "move" && len(strings.trim_space(cm.target_page)) > 0 {
 			target_slug := vault.slugify(cm.target_page, context.temp_allocator)
 			label := vault.page_exists(app.root, target_slug) ? "existing page" : "new page"
-			for ln in wrap_input_lines(r, fmt.tprintf("→ %s: %s.md", label, target_slug), inner - 24, .Small) {
+			for ln in wrap_input_lines(r, fmt.tprintf("→ %s: %s.md", label, target_slug), inner - 24, .Regular) {
 				append(&opt_lines, ln)
 			}
 			if len(opt_lines) > 0 do card_h += f32(len(opt_lines)) * m.line_height + 6
@@ -3649,7 +3686,7 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 			if cm.kind == "edit" {
 				for raw_ln, idx in strings.split_lines(cm.options, context.temp_allocator) {
 					prefix := idx == 0 ? "→ " : "  "
-					for ln in wrap_input_lines(r, fmt.tprintf("%s%s", prefix, raw_ln), inner - 24, .Small) {
+					for ln in wrap_input_lines(r, fmt.tprintf("%s%s", prefix, raw_ln), inner - 24, .Regular) {
 						append(&opt_lines, ln)
 					}
 				}
@@ -3659,7 +3696,7 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 					o := strings.trim_space(raw_opt)
 					if len(o) == 0 do continue
 					line := is_text_suggestion(cm.kind) ? fmt.tprintf("%d. → %s", opt_num, o) : fmt.tprintf("%d. %s", opt_num, o)
-					for ln in wrap_input_lines(r, line, inner - 24, .Small) {
+					for ln in wrap_input_lines(r, line, inner - 24, .Regular) {
 						append(&opt_lines, ln)
 					}
 					opt_num += 1
@@ -3669,7 +3706,7 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 		}
 
 		if is_sel do sel_y0, sel_y1 = y, y + card_h
-		hit_y0 := max(y, 30)
+		hit_y0 := max(y, clip_top)
 		hit_y1 := min(y + card_h, list_bottom)
 		if hit_y1 > hit_y0 {
 			append(&app.panel_section_hits, Panel_Section_Hit{section_idx = 0, y0 = hit_y0, y1 = hit_y1})
@@ -3701,17 +3738,19 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 		case "failed":   header = fmt.tprintf("%s · failed", header)
 		case "stopped":  header = fmt.tprintf("%s · stopped", header)
 		}
-		ui.draw_text(r, x + pad + 10, y + 6, header, accent_col, .Small)
 		au := cm.author
-		ui.draw_text(r, x + pad + inner - ui.measure_text(r, au, .Small) - 8, y + 6, au, ui.COL_FUJI_GRAY, .Small)
-		ly := y + 8 + m.line_height
+		au_w := ui.measure_text(r, au, .Small)
+		hdr_chars := max(int((inner - au_w - 24) / max(m_sm.cell_w, 1.0)), 6)
+		ui.draw_text(r, x + pad + 10, y + 6, truncate(header, hdr_chars), accent_col, .Small)
+		ui.draw_text(r, x + pad + inner - au_w - 8, y + 6, au, ui.COL_FUJI_GRAY, .Small)
+		ly := y + 8 + m_sm.line_height
 		if len(cm.quote) > 0 {
 			quote_chars := max(int((inner - 20) / max(m.cell_w, 1.0)), 8)
-			ui.draw_text(r, x + pad + 10, ly, truncate(fmt.tprintf("“%s”", cm.quote), quote_chars), ui.with_alpha(accent_col, 0.85), .Small)
+			ui.draw_text(r, x + pad + 10, ly, truncate(fmt.tprintf("“%s”", cm.quote), quote_chars), ui.with_alpha(accent_col, 0.85), .Regular)
 			ly += m.line_height + 3
 		}
 		for ln in body_lines {
-			ui.draw_text(r, x + pad + 10, ly, ln, ui.COL_FUJI_WHITE, .Small)
+			ui.draw_text(r, x + pad + 10, ly, ln, ui.COL_FUJI_WHITE, .Regular)
 			ly += m.line_height
 		}
 
@@ -3729,14 +3768,14 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 					}
 					marker := chosen ? "●" : "○"
 					marker_col := chosen ? ui.COL_CARP_YELLOW : (cursor_on ? ui.COL_FUJI_WHITE : ui.COL_FUJI_GRAY)
-					ui.draw_text(r, x + pad + 13, ly + 2, marker, marker_col, .Small)
+					ui.draw_text(r, x + pad + 13, ly + 2, marker, marker_col, .Regular)
 					txt_col := chosen ? ui.COL_CARP_YELLOW : (cursor_on ? ui.COL_FUJI_WHITE : ui.COL_OLD_WHITE)
 					oy := ly + 2
 					for ln in wlines {
-						ui.draw_text(r, x + pad + 28, oy, ln, txt_col, .Small)
+						ui.draw_text(r, x + pad + 13 + opt_indent, oy, ln, txt_col, .Regular)
 						oy += m.line_height
 					}
-					oy0 := max(ly, 30)
+					oy0 := max(ly, clip_top)
 					oy1 := min(ly + row_h, list_bottom)
 					if oy1 > oy0 {
 						append(&app.question_opt_hits, Question_Option_Hit{
@@ -3756,7 +3795,7 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 			ctx_insert := focused && app.panel_mode == .Question_Input
 			ctx_border := ctx_insert ? ui.COL_SPRING_GREEN : (ctx_focused ? ui.COL_CARP_YELLOW : ui.COL_SUMI4)
 			ui.draw_box(r, ctx_x, ly, ctx_w, q_ctx_box_h, ui.COL_SUMI0, ctx_border, 1)
-			cy0 := max(ly, 30)
+			cy0 := max(ly, clip_top)
 			cy1 := min(ly + q_ctx_box_h, list_bottom)
 			if cy1 > cy0 {
 				app.question_ctx_rect = {ctx_x, cy0, ctx_w, cy1 - cy0}
@@ -3764,13 +3803,13 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 			if app.question_ctx_len == 0 && !ctx_insert {
 				ph_txt := ctx_focused ? "Add context… (i to type, Enter to send)" : "Add context…"
 				ph_chars := max(int((ctx_w - 12) / max(m.cell_w, 1.0)), 6)
-				ui.draw_text(r, ctx_x + 6, ly + 5, truncate(ph_txt, ph_chars), ui.COL_FUJI_GRAY, .Small)
+				ui.draw_text(r, ctx_x + 6, ly + 5, truncate(ph_txt, ph_chars), ui.COL_FUJI_GRAY, .Regular)
 			} else {
 				cstart := max(len(q_ctx_lines) - 4, 0)
 				cy := ly + 5
 				last_w := f32(0)
 				for ln in q_ctx_lines[cstart:] {
-					last_w = ui.draw_text(r, ctx_x + 6, cy, ln, ui.COL_FUJI_WHITE, .Small)
+					last_w = ui.draw_text(r, ctx_x + 6, cy, ln, ui.COL_FUJI_WHITE, .Regular)
 					cy += m.line_height
 				}
 				if ctx_insert {
@@ -3780,7 +3819,7 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 		} else if len(opt_lines) > 0 {
 			opt_col := is_text_suggestion(cm.kind) ? ui.COL_SPRING_GREEN : ui.COL_CARP_YELLOW
 			for ln in opt_lines {
-				ui.draw_text(r, x + pad + 14, ly + 3, ln, opt_col, .Small)
+				ui.draw_text(r, x + pad + 14, ly + 3, ln, opt_col, .Regular)
 				ly += m.line_height
 			}
 		}
@@ -3795,11 +3834,11 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 		in_sec := is_sel && app.panel_mode == .In_Section
 		who_col := (rp.role == "human" || rp.role == "answer") ? ui.COL_SPRING_GREEN : ui.COL_SPRING_BLUE
 		who_lbl := rp.role == "answer" ? fmt.tprintf("%s · answer", rp.author) : rp.author
-		rp_lines := wrap_input_lines(r, rp.body, inner - 18, .Small)
-		card_h := m.line_height * f32(1 + max(len(rp_lines), 1)) + 14
+		rp_lines := wrap_input_lines(r, rp.body, inner - 18, .Regular)
+		card_h := m_sm.line_height + m.line_height * f32(max(len(rp_lines), 1)) + 14
 
 		if is_sel do sel_y0, sel_y1 = y, y + card_h
-		hit_y0 := max(y, 30)
+		hit_y0 := max(y, clip_top)
 		hit_y1 := min(y + card_h, list_bottom)
 		if hit_y1 > hit_y0 {
 			append(&app.panel_section_hits, Panel_Section_Hit{section_idx = sec_idx, y0 = hit_y0, y1 = hit_y1})
@@ -3811,9 +3850,9 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 			ui.draw_box(r, x + pad, y, inner, card_h, ui.COL_TRANSPARENT, who_col, 1)
 		}
 		ui.draw_text(r, x + pad + 10, y + 6, who_lbl, who_col, .Small)
-		ly := y + 8 + m.line_height
+		ly := y + 8 + m_sm.line_height
 		for ln in rp_lines {
-			ui.draw_text(r, x + pad + 10, ly, ln, ui.COL_FUJI_WHITE, .Small)
+			ui.draw_text(r, x + pad + 10, ly, ln, ui.COL_FUJI_WHITE, .Regular)
 			ly += m.line_height
 		}
 		y += card_h + 8
@@ -3821,9 +3860,9 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 	ui.pop_clip(r)
 
 	// Keep the selected message section in view.
-	if sel_y0 >= 0 && list_bottom > 38 {
-		if sel_y1 > list_bottom do app.panel_scroll += min(sel_y1 - list_bottom, sel_y0 - 38)
-		else if sel_y0 < 38 do app.panel_scroll = max(app.panel_scroll - (38 - sel_y0), 0)
+	if sel_y0 >= 0 && list_bottom > content_top {
+		if sel_y1 > list_bottom do app.panel_scroll += min(sel_y1 - list_bottom, sel_y0 - content_top)
+		else if sel_y0 < content_top do app.panel_scroll = max(app.panel_scroll - (content_top - sel_y0), 0)
 	}
 
 	// --- Working agents strip right above the pinned bottom input box ---
@@ -3835,18 +3874,18 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 			for ag in working_agents {
 				spin_col := ag.role == "work" ? ui.COL_SPRING_GREEN : ui.COL_SPRING_BLUE
 				sx := x + pad
-				sx += ui.draw_text(r, sx, ay, spin, spin_col, .Small) + 6
-				sx += ui.draw_text(r, sx, ay, ag.name, ui.COL_FUJI_WHITE, .Small) + 6
+				sx += ui.draw_text(r, sx, ay, spin, spin_col, .Regular) + 6
+				sx += ui.draw_text(r, sx, ay, ag.name, ui.COL_FUJI_WHITE, .Regular) + 6
 				if len(ag.state) > 0 {
 					rem_chars := max(int((x + w - pad - sx) / max(m.cell_w, 1.0)), 4)
-					ui.draw_text(r, sx, ay, truncate(ag.state, rem_chars), ui.COL_FUJI_GRAY, .Small)
+					ui.draw_text(r, sx, ay, truncate(ag.state, rem_chars), ui.COL_FUJI_GRAY, .Regular)
 				}
 				ay += agents_row_h
 			}
 		} else {
 			sx := x + pad
-			sx += ui.draw_text(r, sx, ay, spin, ui.COL_FUJI_GRAY, .Small) + 6
-			ui.draw_text(r, sx, ay, "waiting for an agent…", ui.COL_FUJI_GRAY, .Small)
+			sx += ui.draw_text(r, sx, ay, spin, ui.COL_FUJI_GRAY, .Regular) + 6
+			ui.draw_text(r, sx, ay, "waiting for an agent…", ui.COL_FUJI_GRAY, .Regular)
 		}
 	}
 
@@ -3863,7 +3902,7 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 		lbl = "Reply to thread (i to type)"
 		lbl_col = ui.COL_SPRING_BLUE
 	}
-	ui.draw_text(r, x + pad, input_y + 1, truncate(lbl, max_chars), lbl_col, .Small)
+	ui.draw_text(r, x + pad, input_y + 1, truncate(lbl, footer_max_chars), lbl_col, .Small)
 
 	box_y := input_y + input_label_h
 	app.panel_input_rect = {x + pad, box_y, inner, input_box_h}
@@ -3872,13 +3911,13 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 	ui.draw_box(r, x + pad, box_y, inner, input_box_h, box_bg, box_border, 1)
 
 	if app.compose_len == 0 && !in_bottom {
-		ui.draw_text(r, x + pad + 7, box_y + 5, truncate("Write a reply…", max_chars - 2), ui.COL_FUJI_GRAY, .Small)
+		ui.draw_text(r, x + pad + 7, box_y + 5, truncate("Write a reply…", max(max_chars - 2, 4)), ui.COL_FUJI_GRAY, .Regular)
 	} else {
 		start := max(len(compose_lines) - 5, 0)
 		ly := box_y + 5
 		last_w := f32(0)
 		for ln in compose_lines[start:] {
-			last_w = ui.draw_text(r, x + pad + 7, ly, ln, ui.COL_FUJI_WHITE, .Small)
+			last_w = ui.draw_text(r, x + pad + 7, ly, ln, ui.COL_FUJI_WHITE, .Regular)
 			ly += m.line_height
 		}
 		if in_bottom {
@@ -3928,15 +3967,17 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 			}
 		}
 	}
-	ui.draw_text(r, x + pad, footer_y, truncate(hint, max_chars), ui.COL_FUJI_GRAY, .Small)
+	ui.draw_text(r, x + pad, footer_y, truncate(hint, footer_max_chars), ui.COL_FUJI_GRAY, .Small)
 }
 
 @(private)
 render_status_bar :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, secs: []vault.Section) {
-	y := host.logical_h - ui.STATUS_BAR_H
+	sb_h := status_bar_height(app)
+	y := host.logical_h - sb_h
 	w := host.logical_w
 	ui.draw_rect(r, 0, y, w, 1, ui.COL_SUMI4)
-	ty := y + 3
+	ty := y + math.round((sb_h - r.atlas.metrics[.Bold].line_height) * 0.5)
+	ty_sm := y + math.round((sb_h - r.atlas.metrics[.Small].line_height) * 0.5)
 	lx := f32(10)
 
 	mode_s, mode_c := "NORMAL", ui.COL_CRYSTAL_BLUE
@@ -3961,7 +4002,7 @@ render_status_bar :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_A
 		if ag.state != "idle" do append(&busy, ag.name)
 	}
 	if len(busy) > 0 {
-		lx += ui.draw_text(r, lx, ty, fmt.tprintf("● %s", strings.join(busy[:], ", ", context.temp_allocator)), ui.COL_SPRING_BLUE, .Small) + 12
+		lx += ui.draw_text(r, lx, ty_sm, fmt.tprintf("● %s", strings.join(busy[:], ", ", context.temp_allocator)), ui.COL_SPRING_BLUE, .Small) + 12
 	}
 	if app.pending_key != .None {
 		pk := ""
@@ -3976,7 +4017,7 @@ render_status_bar :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_A
 		case .D:      pk = "d"
 		case .Y:      pk = "y"
 		}
-		lx += ui.draw_text(r, lx, ty, pk, ui.COL_CARP_YELLOW, .Small) + 12
+		lx += ui.draw_text(r, lx, ty_sm, pk, ui.COL_CARP_YELLOW, .Small) + 12
 	}
 	if app.search_active && !app.search_open && app.search_len > 0 {
 		q := shared.get_fixed_str(app.search_buf[:], app.search_len)
@@ -3984,17 +4025,17 @@ render_status_bar :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_A
 		cur := editor.active_search_match_index(app.search_matches[:], app.buf.cursor)
 		badge := cur >= 0 ? fmt.tprintf("/%s [%d/%d]", q, cur + 1, total) : fmt.tprintf("/%s [%d]", q, total)
 		col := total > 0 ? ui.COL_CARP_YELLOW : ui.COL_PEACH_RED
-		lx += ui.draw_text(r, lx, ty, badge, col, .Small) + 12
+		lx += ui.draw_text(r, lx, ty_sm, badge, col, .Small) + 12
 	}
 	if app.toast_len > 0 {
-		lx += ui.draw_text(r, lx, ty, shared.get_fixed_str(app.toast[:], app.toast_len), ui.COL_WAVE_AQUA, .Small) + 12
+		lx += ui.draw_text(r, lx, ty_sm, shared.get_fixed_str(app.toast[:], app.toast_len), ui.COL_WAVE_AQUA, .Small) + 12
 	}
 
 	vi, col := editor.cursor_visual_pos(&app.buf)
 	open_n := len(app.comments_cache)
 	right := fmt.tprintf("%s?help  %d:%d", open_n > 0 ? fmt.tprintf("comments:%d  ", open_n) : "", max(vi + 1, 1), col + 1)
 	rw := ui.measure_text(r, right, .Small)
-	ui.draw_text(r, w - rw - 12, ty, right, open_n > 0 ? ui.COL_SPRING_BLUE : ui.COL_FUJI_GRAY, .Small)
+	ui.draw_text(r, w - rw - 12, ty_sm, right, open_n > 0 ? ui.COL_SPRING_BLUE : ui.COL_FUJI_GRAY, .Small)
 
 	title := ""
 	for p in app.pages_cache {
@@ -4008,31 +4049,36 @@ render_status_bar :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_A
 	left, right_b := lx + 8, w - rw - 24
 	if right_b > left {
 		cw := ui.measure_text(r, center, .Small)
-		ui.push_clip(r, left, y, right_b - left, ui.STATUS_BAR_H)
-		ui.draw_text(r, max(left, math.round((w - cw) * 0.5)), ty, center, ui.COL_CRYSTAL_BLUE, .Small)
+		ui.push_clip(r, left, y, right_b - left, sb_h)
+		ui.draw_text(r, max(left, math.round((w - cw) * 0.5)), ty_sm, center, ui.COL_CRYSTAL_BLUE, .Small)
 		ui.pop_clip(r)
 	}
 }
 
 @(private)
 render_cmd_float :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API) {
-	fw := min(f32(560), host.logical_w - 40)
-	fh := f32(68)
+	m_reg := r.atlas.metrics[.Regular]
+	m_sm := r.atlas.metrics[.Small]
+	fw := min(f32(620), host.logical_w - 40)
+	fh := max(m_reg.line_height + m_sm.line_height + 24, f32(68))
 	fx := math.round((host.logical_w - fw) * 0.5)
 	fy := math.round(host.logical_h * 0.22)
 	ui.draw_box(r, fx, fy, fw, fh, ui.COL_SUMI0, ui.COL_SUMI6, 1)
-	tw := ui.draw_text(r, fx + 12, fy + 12, fmt.tprintf(":%s", shared.get_fixed_str(app.cmd_buf[:], app.cmd_len)), ui.COL_SURIMI_ORANGE, .Regular)
-	ui.draw_rect(r, fx + 13 + tw, fy + 13, 2, r.atlas.metrics[.Regular].line_height - 2, ui.COL_SURIMI_ORANGE)
-	ui.draw_text(r, fx + 12, fy + fh - 22, ":new <title>  :open <page>  :report <text>  :agents N  :backend  :reaudit  :font  :q", ui.COL_FUJI_GRAY, .Small)
+	tw := ui.draw_text(r, fx + 12, fy + 10, fmt.tprintf(":%s", shared.get_fixed_str(app.cmd_buf[:], app.cmd_len)), ui.COL_SURIMI_ORANGE, .Regular)
+	ui.draw_rect(r, fx + 13 + tw, fy + 11, 2, m_reg.line_height - 2, ui.COL_SURIMI_ORANGE)
+	hint_chars := max(int((fw - 24) / max(m_sm.cell_w, 1.0)), 8)
+	ui.draw_text(r, fx + 12, fy + fh - m_sm.line_height - 6, truncate(":new <title>  :open <page>  :report <text>  :agents N  :backend  :reaudit  :font  :q", hint_chars), ui.COL_FUJI_GRAY, .Small)
 }
 
 @(private)
 render_search_float :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API) {
 	px, _, pw, _ := editor_pane_bounds(app, host)
-	fw := min(f32(460), max(pw - 24, f32(220)))
-	fh := f32(56)
+	m_reg := r.atlas.metrics[.Regular]
+	m_sm := r.atlas.metrics[.Small]
+	fw := min(f32(520), max(pw - 24, f32(220)))
+	fh := max(m_reg.line_height + m_sm.line_height + 20, f32(56))
 	fx := px + 12
-	fy := host.logical_h - ui.STATUS_BAR_H - fh - 8
+	fy := host.logical_h - status_bar_height(app) - fh - 8
 	ui.draw_box(r, fx, fy, fw, fh, ui.COL_SUMI0, ui.COL_SURIMI_ORANGE, 1)
 
 	q := shared.get_fixed_str(app.search_buf[:], app.search_len)
@@ -4051,16 +4097,17 @@ render_search_float :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host
 	}
 	cw := len(count_str) > 0 ? ui.measure_text(r, count_str, .Small) + 16 : f32(0)
 
-	ui.push_clip(r, fx + 10, fy + 6, max(fw - cw - 20, f32(40)), r.atlas.metrics[.Regular].line_height + 4)
+	ui.push_clip(r, fx + 10, fy + 6, max(fw - cw - 20, f32(40)), m_reg.line_height + 4)
 	tw := ui.draw_text(r, fx + 12, fy + 8, fmt.tprintf("/%s", q), ui.COL_CARP_YELLOW, .Regular)
-	ui.draw_rect(r, fx + 13 + tw, fy + 9, 2, r.atlas.metrics[.Regular].line_height - 2, ui.COL_SURIMI_ORANGE)
+	ui.draw_rect(r, fx + 13 + tw, fy + 9, 2, m_reg.line_height - 2, ui.COL_SURIMI_ORANGE)
 	ui.pop_clip(r)
 
 	if len(count_str) > 0 {
 		sw := ui.measure_text(r, count_str, .Small)
 		ui.draw_text(r, fx + fw - sw - 12, fy + 10, count_str, count_col, .Small)
 	}
-	ui.draw_text(r, fx + 12, fy + fh - 20, "Enter: jump   n / N: next / prev   Esc: cancel", ui.COL_FUJI_GRAY, .Small)
+	hint_chars := max(int((fw - 24) / max(m_sm.cell_w, 1.0)), 8)
+	ui.draw_text(r, fx + 12, fy + fh - m_sm.line_height - 6, truncate("Enter: jump   n / N: next / prev   Esc: cancel", hint_chars), ui.COL_FUJI_GRAY, .Small)
 }
 
 @(private)

@@ -40,9 +40,9 @@ with_alpha :: proc "contextless" (c: Color, a: f32) -> Color {
 }
 
 // Layout metrics (compact Ghostty/Neovim aesthetic)
-STATUS_BAR_H :: f32(24.0)
+STATUS_BAR_H :: f32(32.0)
 GUTTER_SIGN_W :: f32(18.0)
 GUTTER_NUM_W  :: f32(36.0)
 GUTTER_TOTAL_W :: GUTTER_SIGN_W + GUTTER_NUM_W + 14.0
-EXPLORER_W    :: f32(220.0)
-AUX_W         :: f32(340.0)
+EXPLORER_W    :: f32(280.0)
+AUX_W         :: f32(420.0)
