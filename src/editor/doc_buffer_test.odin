@@ -588,3 +588,19 @@ test_vertical_move_adjacent_and_edge_replaced_vis_blocks :: proc(t: ^testing.T) 
 	buffer_move_vertical(b, -1)
 	testing.expect_value(t, b.cursor, fences[0].start)
 }
+
+@(test)
+test_layout_wraps_at_100_columns_in_wide_pane :: proc(t: ^testing.T) {
+	// With cell_w = 10, 100 columns is 1000px. In a 2000px pane, content_column_width caps at 1000px.
+	testing.expect_value(t, content_column_width(2000, 10), f32(1000))
+	testing.expect_value(t, content_column_width(600, 10), f32(600) - ui.GUTTER_TOTAL_W - PAD_RIGHT)
+
+	// A 150-character line must wrap into 2 visual lines at 100 columns even in a 2000px pane.
+	sb := strings.builder_make(context.temp_allocator)
+	for _ in 0 ..< 150 do strings.write_byte(&sb, 'a')
+	b := make_buf(strings.to_string(sb), width = 2000)
+	defer free_buf(b)
+	testing.expect_value(t, len(b.lines), 2)
+	testing.expect_value(t, b.lines[0].byte_end - b.lines[0].byte_start, TEXT_COLUMN_WIDTH)
+	testing.expect_value(t, b.lines[1].byte_end - b.lines[1].byte_start, 50)
+}

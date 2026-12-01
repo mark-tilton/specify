@@ -805,12 +805,15 @@ layout_mockup :: proc(source: string, max_w: f32, m_small: ui.Font_Metrics, allo
 
 	pad :: f32(8.0)
 	avail_w := max(out.canvas_w - pad * 2.0, 120.0)
-	max_h :: f32(400.0)
 	sx := avail_w / max(out.design_w, 1.0)
-	sy := (max_h - pad * 2.0) / max(out.design_h, 1.0)
-	out.scale = min(min(sx, sy), 1.25)
+	out.scale = min(sx, 1.25)
 	scaled_w := out.design_w * out.scale
 	scaled_h := out.design_h * out.scale
+	if scaled_h + pad * 2.0 > VIS_MAX_EXTREME_H {
+		out.scale *= (VIS_MAX_EXTREME_H - pad * 2.0) / max(scaled_h, 1.0)
+		scaled_w = out.design_w * out.scale
+		scaled_h = out.design_h * out.scale
+	}
 	out.offset_x = math.floor(max((out.canvas_w - scaled_w) * 0.5, pad))
 	out.offset_y = pad
 	out.canvas_h = math.ceil(max(scaled_h + pad * 2.0, 64.0))
@@ -876,15 +879,16 @@ parse_media_spec :: proc(source: string) -> Media_Spec {
 // ============================================================================
 
 VIDEO_CONTROLS_H :: f32(26.0)
+VIS_MAX_EXTREME_H :: f32(2400.0)
 
 vis_media_canvas_height :: proc(canvas_w: f32, media_w, media_h: i32, is_video: bool, has_caption: bool, m_small: ui.Font_Metrics) -> f32 {
 	inner_w := max(canvas_w - 8.0, 120.0)
 	img_h: f32
 	if media_w > 0 && media_h > 0 {
 		aspect := f32(media_h) / f32(media_w)
-		img_h = clamp(math.ceil(inner_w * aspect), 96.0, 360.0)
+		img_h = clamp(math.ceil(inner_w * aspect), 96.0, VIS_MAX_EXTREME_H)
 	} else {
-		img_h = clamp(math.ceil(inner_w * 9.0 / 16.0), 120.0, 280.0)
+		img_h = clamp(math.ceil(inner_w * 9.0 / 16.0), 120.0, VIS_MAX_EXTREME_H)
 	}
 	h := img_h + 8.0
 	if is_video do h += VIDEO_CONTROLS_H

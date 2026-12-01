@@ -89,6 +89,14 @@ Doc_Buffer :: struct {
 
 PAD_TOP :: f32(16.0)
 PAD_RIGHT :: f32(28.0)
+TEXT_COLUMN_WIDTH :: 100
+
+// Returns the pixel width available for page text and visualizations, capped at TEXT_COLUMN_WIDTH regular columns.
+content_column_width :: proc(pane_w: f32, reg_cell_w: f32) -> f32 {
+	avail := pane_w - ui.GUTTER_TOTAL_W - PAD_RIGHT
+	max_w := f32(TEXT_COLUMN_WIDTH) * max(reg_cell_w, 1.0)
+	return min(avail, max_w)
+}
 
 buffer_destroy :: proc(b: ^Doc_Buffer) {
 	delete(b.slug)
@@ -220,6 +228,8 @@ buffer_relayout :: proc(b: ^Doc_Buffer, r: ^ui.Renderer, pane_w: f32) {
 
 	y := PAD_TOP
 	text_x := ui.GUTTER_TOTAL_W
+	reg_cell_w := max(r.atlas.metrics[.Regular].cell_w, 1.0)
+	col_w := content_column_width(pane_w, reg_cell_w)
 	active_rb_idx := -1
 	active_rb_start_y := f32(0)
 	cb := b.collapsed_block
@@ -315,8 +325,11 @@ buffer_relayout :: proc(b: ^Doc_Buffer, r: ^ui.Renderer, pane_w: f32) {
 			}
 		} else {
 			active_rb_idx = -1
-			avail_w := max(pane_w - text_x - PAD_RIGHT, m.cell_w * 12.0)
-			max_cols := max(int(math.floor(avail_w / max(m.cell_w, 1.0))), 12)
+			avail_w := max(col_w, m.cell_w * 12.0)
+			max_cols := max(int(math.floor(avail_w / max(m.cell_w, 1.0) + 1e-4)), 12)
+			if m.cell_w == reg_cell_w {
+				max_cols = min(max_cols, TEXT_COLUMN_WIDTH)
+			}
 
 			pos := li.start
 			first := true

@@ -721,7 +721,7 @@ refresh_vis :: proc(app: ^App_State, pane_w: f32) {
 	app.vis_gaps = make([dynamic]editor.Gap, 0, len(fences), a)
 	app.vis_replaced = make([dynamic]editor.Replaced_Block, 0, len(fences), a)
 	m_small := app.renderer.atlas.metrics[.Small]
-	card_w := vis_card_width(pane_w)
+	card_w := vis_card_width(pane_w, &app.renderer)
 	app.vis_edit_fence_start = -1
 	for f in fences {
 		v := Vis_View{fence = f, status = "none"}
@@ -788,8 +788,8 @@ sync_buffer_gaps :: proc(
 }
 
 @(private)
-vis_card_width :: proc(pane_w: f32) -> f32 {
-	return max(min(pane_w - ui.GUTTER_TOTAL_W - editor.PAD_RIGHT, 760.0), 200.0)
+vis_card_width :: proc(pane_w: f32, r: ^ui.Renderer) -> f32 {
+	return max(editor.content_column_width(pane_w, r.atlas.metrics[.Regular].cell_w), 200.0)
 }
 
 // ============================================================================
@@ -908,7 +908,7 @@ active_diff_preview :: proc(app: ^App_State, r: ^ui.Renderer, pane_w, pane_h: f3
 		}
 	}
 
-	avail_w := max(pane_w - ui.GUTTER_TOTAL_W - editor.PAD_RIGHT, 120.0)
+	avail_w := max(editor.content_column_width(pane_w, r.atlas.metrics[.Regular].cell_w), 120.0)
 	max_diff_h := max(pane_h - editor.PAD_TOP * 2.0, r.atlas.metrics[style].line_height * 4.0)
 	layout := editor.layout_inline_diff(
 		prefix,
@@ -3343,7 +3343,7 @@ render_vis_cards :: proc(app: ^App_State, r: ^ui.Renderer, px, py, pw, ph: f32) 
 	b := &app.buf
 	text := editor.buffer_text(b)
 	m_small := r.atlas.metrics[.Small]
-	card_w := vis_card_width(pw)
+	card_w := vis_card_width(pw, r)
 	clear(&app.vis_card_hits)
 	clear(&app.video_controls)
 	for v in app.vis_views {

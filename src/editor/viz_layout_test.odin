@@ -100,3 +100,23 @@ test_parse_media_spec_and_card_layout :: proc(t: ^testing.T) {
 	testing.expect(t, vd_ch > ss_ch) // video includes controls bar height
 	testing.expect(t, vd_h > ss_h)
 }
+
+@(test)
+test_vis_uncapped_height :: proc(t: ^testing.T) {
+	m := test_small_metrics()
+
+	// Tall mockup is no longer capped at 400px.
+	tall_mockup := "mockup 480x800\nwindow 8,8 464,784 \"Tall\"\n"
+	ml := layout_mockup(tall_mockup, 800, m, context.temp_allocator)
+	testing.expect(t, ml.canvas_h > 700.0)
+	testing.expect(t, ml.scale > 0 && ml.scale <= 1.25)
+
+	// Extreme mockup height is still bounded by VIS_MAX_EXTREME_H.
+	extreme_mockup := "mockup 480x10000\nwindow 8,8 464,9984 \"Extreme\"\n"
+	ex := layout_mockup(extreme_mockup, 800, m, context.temp_allocator)
+	testing.expect(t, ex.canvas_h <= VIS_MAX_EXTREME_H + 1.0)
+
+	// Wide 16:9 screenshot fills the 100-column width without being capped at 360px height.
+	_, _, wide_ss_ch := vis_card_layout("screenshot\npath: /tmp/shot.png\nsize: 1600x900", 1020, m)
+	testing.expect(t, wide_ss_ch > 500.0)
+}
