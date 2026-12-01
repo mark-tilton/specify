@@ -1263,7 +1263,7 @@ reply_to_comment :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
 		replies := vault.list_replies(db, cm.id, context.temp_allocator)
 
 		if is_comment_answer(replies[:]) {
-			set_busy(slot, db, .Review, "drafting edit", fmt.tprintf("drafting edit on %s", cm.page), cm.page, cm.section)
+			set_busy(slot, db, .Review, "drafting edit", fmt.tprintf("drafting edit on %s", cm.page), cm.page, cm.section, cm.id)
 
 			sb := strings.builder_make(context.temp_allocator)
 			fmt.sbprintf(&sb, "You are %s. The user answered a comment (%s) on one of their spec pages.\n\n", slot.name, cm.kind)
@@ -1313,7 +1313,7 @@ reply_to_comment :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
 			return true
 		}
 
-		set_busy(slot, db, .Review, "replying", fmt.tprintf("replying on %s", cm.page), cm.page, cm.section)
+		set_busy(slot, db, .Review, "replying", fmt.tprintf("replying on %s", cm.page), cm.page, cm.section, cm.id)
 
 		sb := strings.builder_make(context.temp_allocator)
 		fmt.sbprintf(&sb, "You are %s. The user replied to a comment on one of their spec pages.\n\n", slot.name)
@@ -1758,7 +1758,8 @@ stop_or_requeue_job :: proc(slot: ^Work_Slot, db: ^vault.DB, job: vault.Job) -> 
 run_job :: proc(slot: ^Work_Slot, db: ^vault.DB, job: vault.Job) {
 	p := slot.pool
 	title, section_text := job_section_text(p.root, job, context.temp_allocator)
-	set_agent_busy(p, db, slot.name, .Work, "implementing", work_agent_summary(job, title), job.page, job.section)
+	thread_id := vault.job_thread(db, job.id)
+	set_agent_busy(p, db, slot.name, .Work, "implementing", work_agent_summary(job, title), job.page, job.section, thread_id)
 	commit_pages(p, fmt.tprintf("%s: %s", title, job.section))
 
 	is_specify := job.target_repo == p.repo_root
@@ -2007,7 +2008,8 @@ integrate_and_fix :: proc(slot: ^Work_Slot, db: ^vault.DB, job: vault.Job, wt, m
 	p := slot.pool
 	summary := strings.trim_space(job.summary)
 	status := len(summary) > 0 ? fmt.tprintf("integrating: %s", summary) : fmt.tprintf("integrating job %d with newer code", job.id)
-	set_agent_busy(p, db, slot.name, .Work, "integrating", status, job.page, job.section)
+	thread_id := vault.job_thread(db, job.id)
+	set_agent_busy(p, db, slot.name, .Work, "integrating", status, job.page, job.section, thread_id)
 	conflicts, cancelled, iok := integrate_target(wt, job.target_repo, msg, &slot.stop_flag)
 	if cancelled do return false, "cancelled"
 	if !iok do return false, "couldn't merge the latest code into the branch"

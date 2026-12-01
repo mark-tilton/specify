@@ -576,14 +576,14 @@ set_idle :: proc(slot: ^Agent_Slot, db: ^vault.DB) {
 }
 
 @(private)
-set_agent_busy :: proc(p: ^Pool, db: ^vault.DB, name: string, role: Agent_Role, state, status: string, page := "", section := "") {
-	vault.register_agent(db, name, role_to_string(role), backend_label(pool_get_backend(p, role)), state, status, page, section)
+set_agent_busy :: proc(p: ^Pool, db: ^vault.DB, name: string, role: Agent_Role, state, status: string, page := "", section := "", comment_id: i64 = 0) {
+	vault.register_agent(db, name, role_to_string(role), backend_label(pool_get_backend(p, role)), state, status, page, section, comment_id)
 	push_ui_wakeup()
 }
 
 @(private)
-set_busy :: proc(slot: ^Agent_Slot, db: ^vault.DB, role: Agent_Role, state, status: string, page := "", section := "") {
-	set_agent_busy(slot.pool, db, slot.name, role, state, status, page, section)
+set_busy :: proc(slot: ^Agent_Slot, db: ^vault.DB, role: Agent_Role, state, status: string, page := "", section := "", comment_id: i64 = 0) {
+	set_agent_busy(slot.pool, db, slot.name, role, state, status, page, section, comment_id)
 }
 
 // --- pages repo ---

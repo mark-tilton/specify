@@ -540,3 +540,46 @@ test_approve_job_retries_stopped_job :: proc(t: ^testing.T) {
 	testing.expect_value(t, retried.id, jid)
 	testing.expect_value(t, retried.section_text, "# S\nupdated body\n")
 }
+
+@(test)
+test_agent_comment_id_and_migration :: proc(t: ^testing.T) {
+	root := temp_root(t)
+	defer os.remove_all(root)
+	db_path := state_db_path(root, context.temp_allocator)
+
+	// Simulate a legacy DB whose agents table predates comment_id.
+	db0, ok0 := open(db_path)
+	testing.expect(t, ok0)
+	testing.expect(t, exec_sql(db0, `
+		DROP TABLE agents;
+		CREATE TABLE agents (
+			name       TEXT PRIMARY KEY,
+			role       TEXT NOT NULL,
+			model      TEXT NOT NULL DEFAULT '',
+			state      TEXT NOT NULL DEFAULT 'idle',
+			status     TEXT NOT NULL DEFAULT '',
+			page       TEXT NOT NULL DEFAULT '',
+			section    TEXT NOT NULL DEFAULT '',
+			updated_at INTEGER NOT NULL
+		);`))
+	close(db0)
+
+	db, ok := open(db_path)
+	testing.expect(t, ok)
+	defer close(db)
+
+	register_agent(db, "Clara", "review", "agy", "replying", "replying on spec", "spec", "Spec > Threads", 42)
+	register_agent(db, "Iris", "work", "agy", "implementing", "implementing feature", "spec", "Spec > Threads", 99)
+
+	agents := list_agents(db, context.temp_allocator)
+	testing.expect_value(t, len(agents), 2)
+	testing.expect_value(t, agents[0].name, "Clara")
+	testing.expect_value(t, agents[0].comment_id, i64(42))
+	testing.expect_value(t, agents[1].name, "Iris")
+	testing.expect_value(t, agents[1].comment_id, i64(99))
+
+	// Returning to idle clears comment_id to 0.
+	register_agent(db, "Clara", "review", "agy", "idle", "")
+	agents = list_agents(db, context.temp_allocator)
+	testing.expect_value(t, agents[0].comment_id, i64(0))
+}

@@ -107,6 +107,7 @@ CREATE TABLE IF NOT EXISTS agents (
 	status     TEXT NOT NULL DEFAULT '',
 	page       TEXT NOT NULL DEFAULT '',
 	section    TEXT NOT NULL DEFAULT '',
+	comment_id INTEGER NOT NULL DEFAULT 0,
 	updated_at INTEGER NOT NULL
 );
 
@@ -217,6 +218,7 @@ Agent_Record :: struct {
 	status:     string,
 	page:       string,
 	section:    string,
+	comment_id: i64,
 	updated_at: i64,
 }
 
@@ -270,7 +272,8 @@ open :: proc(path: string) -> (^DB, bool) {
 	}
 	if !ensure_column(db, "jobs", "request_quote", "TEXT NOT NULL DEFAULT ''") ||
 	   !ensure_column(db, "comments", "target_page", "TEXT NOT NULL DEFAULT ''") ||
-	   !ensure_column(db, "comments", "target_content", "TEXT NOT NULL DEFAULT ''") {
+	   !ensure_column(db, "comments", "target_content", "TEXT NOT NULL DEFAULT ''") ||
+	   !ensure_column(db, "agents", "comment_id", "INTEGER NOT NULL DEFAULT 0") {
 		sqlite3_close(db)
 		return nil, false
 	}
@@ -891,12 +894,12 @@ claim_stale_vis :: proc(db: ^DB, key: string) -> bool {
 
 // --- agents ---
 
-register_agent :: proc(db: ^DB, name, role, model, state, status: string, page := "", section := "") {
+register_agent :: proc(db: ^DB, name, role, model, state, status: string, page := "", section := "", comment_id: i64 = 0) {
 	_ = exec_args(db,
-		`INSERT INTO agents (name, role, model, state, status, page, section, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+		`INSERT INTO agents (name, role, model, state, status, page, section, comment_id, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
 		 ON CONFLICT(name) DO UPDATE SET role = excluded.role, model = excluded.model, state = excluded.state,
-		   status = excluded.status, page = excluded.page, section = excluded.section, updated_at = excluded.updated_at;`,
-		name, role, model, state, status, page, section, now_ms())
+		   status = excluded.status, page = excluded.page, section = excluded.section, comment_id = excluded.comment_id, updated_at = excluded.updated_at;`,
+		name, role, model, state, status, page, section, comment_id, now_ms())
 }
 
 unregister_agent :: proc(db: ^DB, name: string) {
@@ -905,7 +908,7 @@ unregister_agent :: proc(db: ^DB, name: string) {
 
 list_agents :: proc(db: ^DB, allocator := context.allocator) -> [dynamic]Agent_Record {
 	out := make([dynamic]Agent_Record, 0, 8, allocator)
-	stmt := prepare(db, "SELECT name, role, model, state, status, page, section, updated_at FROM agents ORDER BY role, name;")
+	stmt := prepare(db, "SELECT name, role, model, state, status, page, section, comment_id, updated_at FROM agents ORDER BY role, name;")
 	if stmt == nil do return out
 	defer sqlite3_finalize(stmt)
 	for sqlite3_step(stmt) == SQLITE_ROW {
@@ -917,7 +920,8 @@ list_agents :: proc(db: ^DB, allocator := context.allocator) -> [dynamic]Agent_R
 			status     = col_str(stmt, 4, allocator),
 			page       = col_str(stmt, 5, allocator),
 			section    = col_str(stmt, 6, allocator),
-			updated_at = col_i64(stmt, 7),
+			comment_id = col_i64(stmt, 7),
+			updated_at = col_i64(stmt, 8),
 		})
 	}
 	return out
