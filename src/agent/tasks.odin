@@ -85,7 +85,7 @@ SCHEMA_JSON := [Schema]string{
   "properties": {
     "reply": { "type": "string" },
     "resolve": { "type": "boolean" },
-    "kind": { "type": "string", "enum": ["", "grammar", "structure", "suggestion", "note", "question", "answer", "edit", "duplicate", "contradiction", "disagreement", "work"] },
+    "kind": { "type": "string", "enum": ["keep", "grammar", "structure", "suggestion", "note", "question", "answer", "edit", "duplicate", "contradiction", "disagreement", "work"] },
     "body": { "type": "string" },
     "options": { "type": "array", "items": { "type": "string" } },
     "target_repo": { "type": "string" }
@@ -95,7 +95,7 @@ SCHEMA_JSON := [Schema]string{
   "type": "object", "additionalProperties": false,
   "required": ["kind", "quote", "replacement", "summary", "options", "target_repo"],
   "properties": {
-    "kind": { "type": "string", "enum": ["", "grammar", "structure", "suggestion", "note", "question", "answer", "edit", "duplicate", "contradiction", "disagreement", "work"] },
+    "kind": { "type": "string", "enum": ["keep", "grammar", "structure", "suggestion", "note", "question", "answer", "edit", "duplicate", "contradiction", "disagreement", "work"] },
     "quote": { "type": "string" },
     "replacement": { "type": "string" },
     "summary": { "type": "string" },
@@ -847,7 +847,7 @@ reclassify_thread :: proc(
 @(private)
 apply_edit_request_result :: proc(p: ^Pool, db: ^vault.DB, cm: vault.Comment, author: string, obj: json.Object) -> bool {
 	raw_kind := json_str(obj, "kind")
-	kind := len(raw_kind) > 0 ? raw_kind : "edit"
+	kind := len(raw_kind) > 0 && raw_kind != "keep" ? raw_kind : "edit"
 	if !is_valid_reclassify_kind(kind) {
 		vault.set_comment_awaiting(db, cm.id, false)
 		return false
@@ -916,7 +916,7 @@ apply_reply_result :: proc(p: ^Pool, db: ^vault.DB, cm: vault.Comment, author: s
 
 	target_kind := cm.kind
 	kind_changed := false
-	if len(raw_kind) > 0 && is_valid_reclassify_kind(raw_kind) {
+	if raw_kind != "keep" && is_valid_reclassify_kind(raw_kind) {
 		target_kind = raw_kind
 		kind_changed = raw_kind != cm.kind
 	}
@@ -977,7 +977,7 @@ reply_to_comment :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
 			fmt.sbprintf(&sb, "You are %s. The user answered a comment (%s) on one of their spec pages.\n\n", slot.name, cm.kind)
 			write_context_intro(&sb, p)
 			strings.write_string(&sb,
-				"Normally, set `kind` to \"edit\" (or \"\") and turn the user's answer into a concrete edit request for this section that they can approve or reject with y/n.\n" +
+				"Normally, set `kind` to \"edit\" (or \"keep\") and turn the user's answer into a concrete edit request for this section that they can approve or reject with y/n.\n" +
 				"- Keep the edit minimal, natural, and faithful to the user's answer and writing style — do not pad or rewrite unrelated text.\n" +
 				"- Prefer putting an exact verbatim sentence or paragraph from the section in `quote`, and the updated version in `replacement`.\n" +
 				"- Only leave `quote` empty if the answer should be appended as a new paragraph at the end of the section.\n" +
@@ -1026,7 +1026,7 @@ reply_to_comment :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
 		strings.write_string(&sb,
 			"Answer briefly and concretely, reading code or pages when that helps.\n" +
 			"- If their reply changes what kind of thread this should be (e.g. turning a question into `work` or `edit`, turning a `work` request into a `question`/`contradiction`/`note`, or revising a proposed `work` plan), " +
-			"set `kind` to the new type (or \"\" to keep the current type) and put the updated thread summary in `body` (leave `body` empty to keep the existing body).\n" +
+			"set `kind` to the new type (or \"keep\" to keep the current type) and put the updated thread summary in `body` (leave `body` empty to keep the existing body).\n" +
 			"- For `work`: put a one-line summary of the code change in `body` and set `target_repo` to the absolute git repo path.\n" +
 			"- For `edit`: put the single replacement text for the thread's quote in `options` and a one-sentence description in `body`.\n" +
 			"- For `question`, `suggestion`, or `grammar`: optionally put choices or replacements in `options`.\n" +

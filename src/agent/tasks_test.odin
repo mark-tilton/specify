@@ -704,3 +704,29 @@ test_reply_and_answer_can_change_thread_kind :: proc(t: ^testing.T) {
 	testing.expect_value(t, lcm.job_status, "running")
 	testing.expect(t, !lcm.awaiting_agent)
 }
+
+// Gemini rejects schemas whose enums contain an empty string.
+@(test)
+test_schema_enums_have_no_empty_values :: proc(t: ^testing.T) {
+	for s in Schema {
+		v, err := json.parse_string(SCHEMA_JSON[s], allocator = context.temp_allocator)
+		testing.expectf(t, err == nil, "%v schema parses: %v", s, err)
+		check_enums(t, s, v)
+	}
+}
+
+@(private)
+check_enums :: proc(t: ^testing.T, s: Schema, v: json.Value) {
+	#partial switch x in v {
+	case json.Object:
+		if e, ok := x["enum"].(json.Array); ok {
+			for item in e {
+				str, _ := item.(json.String)
+				testing.expectf(t, len(str) > 0, "%v schema has an empty enum value", s)
+			}
+		}
+		for _, child in x do check_enums(t, s, child)
+	case json.Array:
+		for child in x do check_enums(t, s, child)
+	}
+}
