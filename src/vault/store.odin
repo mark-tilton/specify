@@ -409,13 +409,12 @@ enqueue_job :: proc(db: ^DB, page, section, section_text, base_text, summary, ta
 	return sqlite3_last_insert_rowid(db)
 }
 
-// Atomically claims the oldest queued job for an agent: one running job per page, and
-// only once every card before its work card in the thread is resolved.
+// Atomically claims the oldest queued job for an agent, once every earlier wave in its
+// thread is resolved. Jobs run concurrently; each lands on top of whatever landed first.
 claim_job :: proc(db: ^DB, agent: string, allocator := context.allocator) -> (job: Job, ok: bool) {
 	stmt := prepare(db,
 		`UPDATE jobs SET status = 'running', agent = ?1, updated_at = ?2
 		 WHERE id = (SELECT id FROM jobs j WHERE status = 'queued'
-		   AND NOT EXISTS (SELECT 1 FROM jobs r WHERE r.status = 'running' AND r.page = j.page)
 		   AND NOT EXISTS (
 		     SELECT 1 FROM cards w JOIN cards c ON c.thread_id = w.thread_id AND c.wave < w.wave
 		     WHERE w.job_id = j.id AND w.kind = 'work' AND ` + UNRESOLVED_SQL + `
