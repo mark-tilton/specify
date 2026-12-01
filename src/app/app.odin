@@ -250,11 +250,7 @@ App_State :: struct {
 	toast:                    [256]u8,
 	toast_len:                i32,
 
-	page_rows:                [dynamic]struct {
-		idx: int,
-		y0:  f32,
-		y1:  f32,
-	},
+	explorer_rows:            [dynamic]Explorer_Row_Hit,
 	panel_section_hits:       [dynamic]Panel_Section_Hit,
 	question_opt_hits:        [dynamic]Question_Option_Hit,
 	question_ctx_rect:        [4]f32,
@@ -265,6 +261,26 @@ App_State :: struct {
 	btn_work_pause:           [4]f32,
 	work_stop_btns:           [dynamic]Work_Stop_Hit,
 	btn_usage:                [4]f32,
+}
+
+Explorer_Item_Kind :: enum {
+	Spec_Agent,
+	Work_Agent,
+	Vis_Agent,
+	Page,
+}
+
+Explorer_Item :: struct {
+	kind:     Explorer_Item_Kind,
+	page_idx: int,
+	agent:    vault.Agent_Record,
+}
+
+Explorer_Row_Hit :: struct {
+	item_idx: int,
+	page_idx: int, // >= 0 for a page row, -1 for an agent row
+	y0:       f32,
+	y1:       f32,
 }
 
 Work_Stop_Hit :: struct {
@@ -350,7 +366,7 @@ app_shutdown :: proc "c" (state: rawptr, host: ^shared.Host_API, for_reload: boo
 	delete(app.search_matches)
 	delete(app.global_search_docs)
 	delete(app.global_search_matches)
-	delete(app.page_rows)
+	delete(app.explorer_rows)
 	delete(app.work_stop_btns)
 	delete(app.panel_section_hits)
 	delete(app.question_opt_hits)
@@ -499,23 +515,72 @@ refresh_caches :: proc(app: ^App_State) {
 	app.last_db_version = vault.data_version(app.db)
 	app.last_refresh_ms = vault.now_ms()
 	app.vis_db_version = -1
-	if len(app.pages_cache) > 0 {
-		app.explorer_sel = clamp(app.explorer_sel, 0, len(app.pages_cache) - 1)
+	items := explorer_items(app)
+	if len(items) > 0 {
+		app.explorer_sel = clamp(app.explorer_sel, 0, len(items) - 1)
 	} else {
 		app.explorer_sel = 0
 	}
 }
 
 @(private)
+explorer_items :: proc(app: ^App_State, allocator := context.temp_allocator) -> [dynamic]Explorer_Item {
+	items := make([dynamic]Explorer_Item, 0, len(app.agents_cache) + len(app.owned_cache) + len(app.pages_cache), allocator)
+	for ag in app.agents_cache {
+		if ag.role == "review" && !owns_open_thread(app, ag.name) {
+			append(&items, Explorer_Item{kind = .Spec_Agent, page_idx = -1, agent = ag})
+		}
+	}
+	for v in app.owned_cache {
+		if len(v.agent) == 0 do continue
+		running := false
+		for ag in app.agents_cache {
+			if ag.role == "review" && ag.name == v.agent {
+				append(&items, Explorer_Item{kind = .Spec_Agent, page_idx = -1, agent = ag})
+				running = true
+				break
+			}
+		}
+		if running do continue
+		status := fmt.tprintf("“%s”", v.title)
+		switch {
+		case v.needs_you > 0:  status = fmt.tprintf("%s · %d for you", status, v.needs_you)
+		case v.in_progress:    status = fmt.tprintf("%s · work running", status)
+		case v.awaiting_agent: status = fmt.tprintf("%s · turn queued", status)
+		}
+		append(&items, Explorer_Item{
+			kind     = .Spec_Agent,
+			page_idx = -1,
+			agent    = vault.Agent_Record{name = v.agent, state = "owning", status = status},
+		})
+	}
+	for ag in app.agents_cache {
+		if ag.role == "work" {
+			append(&items, Explorer_Item{kind = .Work_Agent, page_idx = -1, agent = ag})
+		}
+	}
+	for ag in app.agents_cache {
+		if ag.role == "vis" {
+			append(&items, Explorer_Item{kind = .Vis_Agent, page_idx = -1, agent = ag})
+		}
+	}
+	for _, i in app.pages_cache {
+		append(&items, Explorer_Item{kind = .Page, page_idx = i})
+	}
+	return items
+}
+
+@(private)
 sync_explorer_sel :: proc(app: ^App_State) {
-	for p, i in app.pages_cache {
-		if p.slug == app.buf.slug {
+	items := explorer_items(app)
+	for it, i in items {
+		if it.kind == .Page && app.pages_cache[it.page_idx].slug == app.buf.slug {
 			app.explorer_sel = i
 			return
 		}
 	}
-	if len(app.pages_cache) > 0 {
-		app.explorer_sel = clamp(app.explorer_sel, 0, len(app.pages_cache) - 1)
+	if len(items) > 0 {
+		app.explorer_sel = clamp(app.explorer_sel, 0, len(items) - 1)
 	} else {
 		app.explorer_sel = 0
 	}
@@ -1756,9 +1821,7 @@ app_event :: proc "c" (state: rawptr, host: ^shared.Host_API, event: ^sdl.Event)
 				return
 			}
 			if point_in_rect(mx, my, app.btn_work_pause) {
-				paused := !agent.pool_work_paused(&app.pool)
-				agent.pool_set_work_paused(&app.pool, paused)
-				set_toast(app, paused ? "work agents paused" : "work agents resumed")
+				toggle_work_agents(app)
 				return
 			}
 			for &hit in app.work_stop_btns {
@@ -1774,12 +1837,17 @@ app_event :: proc "c" (state: rawptr, host: ^shared.Host_API, event: ^sdl.Event)
 				app.usage_open = !app.usage_open
 				return
 			}
-			for row in app.page_rows {
-				if my >= row.y0 && my <= row.y1 && row.idx < len(app.pages_cache) {
-					app.explorer_sel = row.idx
-					slug := strings.clone(app.pages_cache[row.idx].slug, context.temp_allocator)
-					open_page(app, slug)
-					app.focus = .Editor
+			for row in app.explorer_rows {
+				if my >= row.y0 && my <= row.y1 {
+					app.explorer_sel = row.item_idx
+					if row.page_idx >= 0 && row.page_idx < len(app.pages_cache) {
+						slug := strings.clone(app.pages_cache[row.page_idx].slug, context.temp_allocator)
+						open_page(app, slug)
+						app.focus = .Editor
+					} else {
+						if app.buf.mode != .Normal do set_mode(app, .Normal)
+						app.focus = .Explorer
+					}
 					return
 				}
 			}
@@ -2097,26 +2165,53 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 	}
 
 	if app.focus == .Explorer {
-		n_pages := len(app.pages_cache)
+		items := explorer_items(app)
+		n_items := len(items)
 		switch key {
 		case sdl.K_ESCAPE:
 			app.focus = .Editor
 		case sdl.K_J, sdl.K_DOWN:
-			if n_pages > 0 do app.explorer_sel = min(app.explorer_sel + 1, n_pages - 1)
+			if n_items > 0 do app.explorer_sel = min(app.explorer_sel + 1, n_items - 1)
 		case sdl.K_K, sdl.K_UP:
-			if n_pages > 0 do app.explorer_sel = max(app.explorer_sel - 1, 0)
+			if n_items > 0 do app.explorer_sel = max(app.explorer_sel - 1, 0)
 		case sdl.K_G:
-			if n_pages > 0 {
-				if shift do app.explorer_sel = n_pages - 1
+			if n_items > 0 {
+				if shift do app.explorer_sel = n_items - 1
 				else do app.explorer_sel = 0
 			}
 		case sdl.K_RETURN, sdl.K_KP_ENTER, sdl.K_O:
-			if n_pages > 0 {
-				sel := clamp(app.explorer_sel, 0, n_pages - 1)
-				slug := strings.clone(app.pages_cache[sel].slug, context.temp_allocator)
-				open_page(app, slug)
+			if n_items > 0 {
+				sel := clamp(app.explorer_sel, 0, n_items - 1)
+				it := items[sel]
+				if it.kind == .Page {
+					slug := strings.clone(app.pages_cache[it.page_idx].slug, context.temp_allocator)
+					open_page(app, slug)
+					app.focus = .Editor
+				}
 			}
-			app.focus = .Editor
+		case sdl.K_X:
+			if n_items > 0 {
+				sel := clamp(app.explorer_sel, 0, n_items - 1)
+				it := items[sel]
+				if it.kind == .Work_Agent {
+					name := strings.clone(it.agent.name, context.temp_allocator)
+					if agent.pool_stop_work_agent(&app.pool, name) {
+						set_toast(app, fmt.tprintf("stopping %s", name))
+					}
+				}
+			}
+		case sdl.K_P:
+			if n_items > 0 {
+				sel := clamp(app.explorer_sel, 0, n_items - 1)
+				it := items[sel]
+				switch it.kind {
+				case .Work_Agent:
+					toggle_work_agents(app)
+				case .Spec_Agent, .Vis_Agent:
+					toggle_spec_agents(app)
+				case .Page:
+				}
+			}
 		case sdl.K_L, sdl.K_RIGHT:
 			app.focus = .Editor
 		case sdl.K_TAB:
@@ -2753,6 +2848,53 @@ execute_command :: proc(app: ^App_State, host: ^shared.Host_API, raw: string) {
 		case "":       toggle_spec_agents(app)
 		case:          set_toast(app, "usage: :agents [pause|resume]")
 		}
+	case "work":
+		usage :: "usage: :work [pause|resume|stop <agent>]"
+		parts := strings.fields(arg, context.temp_allocator)
+		if len(parts) == 0 {
+			toggle_work_agents(app)
+		} else {
+			switch parts[0] {
+			case "pause":
+				if len(parts) != 1 {
+					set_toast(app, usage)
+					return
+				}
+				if !agent.pool_work_paused(&app.pool) do toggle_work_agents(app)
+			case "resume":
+				if len(parts) != 1 {
+					set_toast(app, usage)
+					return
+				}
+				if agent.pool_work_paused(&app.pool) do toggle_work_agents(app)
+			case "stop":
+				if len(parts) != 2 {
+					set_toast(app, usage)
+					return
+				}
+				target := parts[1]
+				stopped_name := target
+				stopped := agent.pool_stop_work_agent(&app.pool, target)
+				if !stopped {
+					for ag in app.agents_cache {
+						if ag.role == "work" && strings.equal_fold(ag.name, target) {
+							if agent.pool_stop_work_agent(&app.pool, ag.name) {
+								stopped_name = ag.name
+								stopped = true
+								break
+							}
+						}
+					}
+				}
+				if stopped {
+					set_toast(app, fmt.tprintf("stopping %s", stopped_name))
+				} else {
+					set_toast(app, fmt.tprintf("no running work agent named %s", target))
+				}
+			case:
+				set_toast(app, usage)
+			}
+		}
 	case "backend":
 		usage :: "usage: :backend <review|work|vis|all> <agy|claude|codex>[:model]"
 		parts := strings.fields(arg, context.temp_allocator)
@@ -3108,6 +3250,13 @@ toggle_spec_agents :: proc(app: ^App_State) {
 	paused := !agent.pool_spec_paused(&app.pool)
 	agent.pool_set_spec_paused(&app.pool, paused)
 	set_toast(app, paused ? "spec agents paused" : "spec agents resumed")
+}
+
+@(private)
+toggle_work_agents :: proc(app: ^App_State) {
+	paused := !agent.pool_work_paused(&app.pool)
+	agent.pool_set_work_paused(&app.pool, paused)
+	set_toast(app, paused ? "work agents paused" : "work agents resumed")
 }
 
 @(private)
@@ -3597,13 +3746,19 @@ owns_open_thread :: proc(app: ^App_State, name: string) -> bool {
 }
 
 @(private)
-render_explorer_agent :: proc(r: ^ui.Renderer, w: f32, y: ^f32, ag: vault.Agent_Record) {
+render_explorer_agent :: proc(r: ^ui.Renderer, w: f32, y: ^f32, ag: vault.Agent_Record, selected: bool) -> (y0, y1: f32) {
 	m_sm := r.atlas.metrics[.Small]
+	row_y0 := y^ - 1
+	row_h := m_sm.line_height + (len(ag.status) > 0 ? m_sm.line_height : 0) + 2
+	if selected {
+		ui.draw_rect(r, 0, row_y0, w - 1, row_h, ui.COL_SUMI5)
+		ui.draw_rect(r, 0, row_y0, 2, row_h, ui.COL_SPRING_BLUE)
+	}
 	name_x := 12 + m_sm.cell_w + 6
 	col := agent_state_color(ag.state)
 	idle := ag.state == "owning"
 	ui.draw_text(r, 12, y^, idle ? "○" : "●", col, .Small)
-	ui.draw_text(r, name_x, y^, ag.name, idle ? ui.COL_OLD_WHITE : ui.COL_FUJI_WHITE, .Small)
+	ui.draw_text(r, name_x, y^, ag.name, (idle && !selected) ? ui.COL_OLD_WHITE : ui.COL_FUJI_WHITE, .Small)
 	if len(ag.model) > 0 {
 		badge := agent_model_badge(ag.model)
 		ui.draw_text(r, w - ui.measure_text(r, badge, .Small) - 12, y^, badge, ui.COL_FUJI_GRAY, .Small)
@@ -3615,13 +3770,34 @@ render_explorer_agent :: proc(r: ^ui.Renderer, w: f32, y: ^f32, ag: vault.Agent_
 		y^ += m_sm.line_height
 	}
 	y^ += 2
+	return row_y0, row_y0 + row_h
 }
 
 @(private)
-render_explorer_work_agent :: proc(app: ^App_State, r: ^ui.Renderer, w: f32, y: ^f32, ag: vault.Agent_Record) {
+render_explorer_work_agent :: proc(app: ^App_State, r: ^ui.Renderer, w: f32, y: ^f32, ag: vault.Agent_Record, selected: bool) -> (y0, y1: f32) {
 	m_sm := r.atlas.metrics[.Small]
 	name_x := 12 + m_sm.cell_w + 6
 	col := agent_state_color(ag.state)
+
+	feature := strings.trim_space(ag.status)
+	if len(feature) == 0 {
+		for job in app.jobs_cache {
+			if job.status == "running" && job.agent == ag.name {
+				if t := vault.job_display_title(job.title, job.summary); len(t) > 0 {
+					feature = t
+					break
+				}
+			}
+		}
+	}
+	feat_h := len(feature) > 0 ? draw_wrapped_small(r, name_x, y^, w - name_x - 12, feature, col, max_lines = 3, draw = false) : 0
+	row_y0 := y^ - 1
+	row_h := m_sm.line_height + 1 + feat_h + 3
+	if selected {
+		ui.draw_rect(r, 0, row_y0, w - 1, row_h, ui.COL_SUMI5)
+		ui.draw_rect(r, 0, row_y0, 2, row_h, ui.COL_SPRING_BLUE)
+	}
+
 	ui.draw_text(r, 12, y^, "●", col, .Small)
 	ui.draw_text(r, name_x, y^, ag.name, ui.COL_FUJI_WHITE, .Small)
 
@@ -3646,21 +3822,11 @@ render_explorer_work_agent :: proc(app: ^App_State, r: ^ui.Renderer, w: f32, y: 
 	}
 	y^ += m_sm.line_height + 1
 
-	feature := strings.trim_space(ag.status)
-	if len(feature) == 0 {
-		for job in app.jobs_cache {
-			if job.status == "running" && job.agent == ag.name {
-				if t := vault.job_display_title(job.title, job.summary); len(t) > 0 {
-					feature = t
-					break
-				}
-			}
-		}
-	}
 	if len(feature) > 0 {
 		y^ += draw_wrapped_small(r, name_x, y^, w - name_x - 12, feature, col, max_lines = 3)
 	}
 	y^ += 3
+	return row_y0, row_y0 + row_h
 }
 
 @(private)
@@ -3674,15 +3840,24 @@ render_explorer :: proc(app: ^App_State, r: ^ui.Renderer, h: f32) {
 	m_sm := r.atlas.metrics[.Small]
 	m_reg := r.atlas.metrics[.Regular]
 	max_sm_chars := max(int((w - 24) / max(m_sm.cell_w, 1.0)), 8)
-	clear(&app.page_rows)
+	clear(&app.explorer_rows)
 	clear(&app.work_stop_btns)
 	y := f32(14)
 
+	items := explorer_items(app)
+	sel := len(items) > 0 ? clamp(app.explorer_sel, 0, len(items) - 1) : -1
+	spec_n, work_n, vis_n := 0, 0, 0
+	for it in items {
+		switch it.kind {
+		case .Spec_Agent: spec_n += 1
+		case .Work_Agent: work_n += 1
+		case .Vis_Agent:  vis_n += 1
+		case .Page:
+		}
+	}
+
 	// Spec agents: every thread owner, working or waiting between turns, plus any agent
 	// mid-call that owns no thread yet (reading the spec or triaging a report).
-	spec_n := 0
-	for ag in app.agents_cache do if ag.role == "review" && !owns_open_thread(app, ag.name) do spec_n += 1
-	for v in app.owned_cache do if len(v.agent) > 0 do spec_n += 1
 	spec_paused := agent.pool_spec_paused(&app.pool)
 	bh := m_sm.line_height + 2
 	ui.draw_text(r, 12, y, fmt.tprintf("SPEC AGENTS (%d)", spec_n), ui.COL_FUJI_GRAY, .Small)
@@ -3696,36 +3871,14 @@ render_explorer :: proc(app: ^App_State, r: ^ui.Renderer, h: f32) {
 	if spec_n == 0 {
 		ui.draw_text(r, 12, y, truncate(spec_paused ? "paused" : "nothing to look into", max_sm_chars), spec_paused ? ui.COL_CARP_YELLOW : ui.COL_FUJI_GRAY, .Small)
 		y += m_sm.line_height + 2
-	}
-	for ag in app.agents_cache {
-		if ag.role == "review" && !owns_open_thread(app, ag.name) {
-			render_explorer_agent(r, w, &y, ag)
+	} else {
+		for it, idx in items {
+			if it.kind != .Spec_Agent do continue
+			y0, y1 := render_explorer_agent(r, w, &y, it.agent, focused && idx == sel)
+			append(&app.explorer_rows, Explorer_Row_Hit{item_idx = idx, page_idx = -1, y0 = y0, y1 = y1})
 		}
-	}
-	for v in app.owned_cache {
-		if len(v.agent) == 0 do continue
-		running := false
-		for ag in app.agents_cache {
-			if ag.role == "review" && ag.name == v.agent {
-				render_explorer_agent(r, w, &y, ag)
-				running = true
-				break
-			}
-		}
-		if running do continue
-		status := fmt.tprintf("“%s”", v.title)
-		switch {
-		case v.needs_you > 0: status = fmt.tprintf("%s · %d for you", status, v.needs_you)
-		case v.in_progress:   status = fmt.tprintf("%s · work running", status)
-		case v.awaiting_agent: status = fmt.tprintf("%s · turn queued", status)
-		}
-		render_explorer_agent(r, w, &y, vault.Agent_Record{name = v.agent, state = "owning", status = status})
 	}
 
-	work_n := 0
-	for ag in app.agents_cache {
-		if ag.role == "work" do work_n += 1
-	}
 	y += 6
 	work_paused := agent.pool_work_paused(&app.pool)
 	ui.draw_text(r, 12, y, fmt.tprintf("WORK AGENTS (%d)", work_n), ui.COL_FUJI_GRAY, .Small)
@@ -3742,17 +3895,13 @@ render_explorer :: proc(app: ^App_State, r: ^ui.Renderer, h: f32) {
 		ui.draw_text(r, 12, y, work_paused ? "paused" : "none running", work_paused ? ui.COL_CARP_YELLOW : ui.COL_FUJI_GRAY, .Small)
 		y += m_sm.line_height + 2
 	} else {
-		for ag in app.agents_cache {
-			if ag.role == "work" {
-				render_explorer_work_agent(app, r, w, &y, ag)
-			}
+		for it, idx in items {
+			if it.kind != .Work_Agent do continue
+			y0, y1 := render_explorer_work_agent(app, r, w, &y, it.agent, focused && idx == sel)
+			append(&app.explorer_rows, Explorer_Row_Hit{item_idx = idx, page_idx = -1, y0 = y0, y1 = y1})
 		}
 	}
 
-	vis_n := 0
-	for ag in app.agents_cache {
-		if ag.role == "vis" do vis_n += 1
-	}
 	y += 6
 	ui.draw_text(r, 12, y, fmt.tprintf("VISUALIZERS (%d)", vis_n), ui.COL_FUJI_GRAY, .Small)
 	y += m_sm.line_height + 6
@@ -3760,10 +3909,10 @@ render_explorer :: proc(app: ^App_State, r: ^ui.Renderer, h: f32) {
 		ui.draw_text(r, 12, y, "none running", ui.COL_FUJI_GRAY, .Small)
 		y += m_sm.line_height + 2
 	} else {
-		for ag in app.agents_cache {
-			if ag.role == "vis" {
-				render_explorer_agent(r, w, &y, ag)
-			}
+		for it, idx in items {
+			if it.kind != .Vis_Agent do continue
+			y0, y1 := render_explorer_agent(r, w, &y, it.agent, focused && idx == sel)
+			append(&app.explorer_rows, Explorer_Row_Hit{item_idx = idx, page_idx = -1, y0 = y0, y1 = y1})
 		}
 	}
 	y += 4
@@ -3777,10 +3926,11 @@ render_explorer :: proc(app: ^App_State, r: ^ui.Renderer, h: f32) {
 	y += 10
 	ui.draw_text(r, 12, y, "PAGES", focused ? ui.COL_SPRING_BLUE : ui.COL_FUJI_GRAY, .Small)
 	y += m_sm.line_height + 6
-	sel := len(app.pages_cache) > 0 ? clamp(app.explorer_sel, 0, len(app.pages_cache) - 1) : -1
-	for p, i in app.pages_cache {
+	for it, idx in items {
+		if it.kind != .Page do continue
+		p := app.pages_cache[it.page_idx]
 		active := p.slug == app.buf.slug
-		selected := focused && i == sel
+		selected := focused && idx == sel
 		row_h := m_reg.line_height + 2
 		if selected {
 			ui.draw_rect(r, 0, y, w - 1, row_h, ui.COL_SUMI5)
@@ -3799,7 +3949,7 @@ render_explorer :: proc(app: ^App_State, r: ^ui.Renderer, h: f32) {
 		}
 		title_max_chars := max(int((w - 22 - count_reserved) / max(m_reg.cell_w, 1.0)), 6)
 		ui.draw_text(r, 10, y + 1, truncate(fmt.tprintf("%s%s", active ? "▸ " : "· ", p.title), title_max_chars), text_col, active ? .Bold : .Regular)
-		append(&app.page_rows, struct{ idx: int, y0: f32, y1: f32 }{i, y, y + row_h})
+		append(&app.explorer_rows, Explorer_Row_Hit{item_idx = idx, page_idx = it.page_idx, y0 = y, y1 = y + row_h})
 		y += row_h
 	}
 
@@ -3851,7 +4001,18 @@ render_explorer :: proc(app: ^App_State, r: ^ui.Renderer, h: f32) {
 		footer_y := h - m_sm.line_height - 8
 		ui.draw_rect(r, 0, footer_y - 4, w - 1, h - (footer_y - 4), ui.COL_SUMI0)
 		ui.draw_rect(r, 0, footer_y - 5, w - 1, 1, ui.COL_SUMI4)
-		ui.draw_text(r, 10, footer_y, truncate("j/k  Enter: open  Esc", max_sm_chars), ui.COL_FUJI_GRAY, .Small)
+		hint := "j/k  Enter: open  p/x  Esc"
+		if sel >= 0 && sel < len(items) {
+			switch items[sel].kind {
+			case .Work_Agent:
+				hint = work_paused ? "j/k  x: stop  p: resume  Esc" : "j/k  x: stop  p: pause  Esc"
+			case .Spec_Agent, .Vis_Agent:
+				hint = spec_paused ? "j/k  p: resume  Esc" : "j/k  p: pause  Esc"
+			case .Page:
+				hint = "j/k  Enter: open  p/x  Esc"
+			}
+		}
+		ui.draw_text(r, 10, footer_y, truncate(hint, max_sm_chars), ui.COL_FUJI_GRAY, .Small)
 	}
 }
 
@@ -4492,7 +4653,7 @@ render_cmd_float :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_AP
 	tw := ui.draw_text(r, fx + 12, fy + 10, fmt.tprintf(":%s", shared.get_fixed_str(app.cmd_buf[:], app.cmd_len)), ui.COL_SURIMI_ORANGE, .Regular)
 	ui.draw_rect(r, fx + 13 + tw, fy + 11, 2, m_reg.line_height - 2, ui.COL_SURIMI_ORANGE)
 	hint_chars := max(int((fw - 24) / max(m_sm.cell_w, 1.0)), 8)
-	ui.draw_text(r, fx + 12, fy + fh - m_sm.line_height - 6, truncate(":new <title>  :open <page>  :report <text>  :agents  :backend  :rescout  :font  :q", hint_chars), ui.COL_FUJI_GRAY, .Small)
+	ui.draw_text(r, fx + 12, fy + fh - m_sm.line_height - 6, truncate(":new <title>  :open <page>  :report <text>  :agents  :work  :backend  :rescout  :font  :q", hint_chars), ui.COL_FUJI_GRAY, .Small)
 }
 
 @(private)
@@ -4701,7 +4862,8 @@ render_help_float :: proc(r: ^ui.Renderer, host: ^shared.Host_API) {
 		{"<Space>c", "report a problem"},
 		{"<Space><Space>", "jump to a page or heading"},
 		{"<Space>e / <Space>E  <Space>u", "explorer (toggle / focus), provider usage"},
-		{";", "commands (:new, :agents, :backend, :rescout, …)"},
+		{"explorer: j/k  Enter  p  x", "pages & agents, open page, pause/resume pool, stop work agent"},
+		{";", "commands (:new, :agents, :work, :backend, :rescout, …)"},
 		{"Ctrl + / - / 0", "font size"},
 		{"Ctrl+q", "quit"},
 	}

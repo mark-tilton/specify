@@ -21,7 +21,7 @@ point_in_rect :: proc(px, py: f32, r: [4]f32) -> bool {
 }
 
 @(private)
-draw_wrapped_small :: proc(r: ^ui.Renderer, x, y, max_w: f32, text: string, color: ui.Color, max_lines: int = 6) -> f32 {
+draw_wrapped_small :: proc(r: ^ui.Renderer, x, y, max_w: f32, text: string, color: ui.Color, max_lines: int = 6, draw := true) -> f32 {
 	m := r.atlas.metrics[.Small]
 	max_cols := max(int(math.floor(max_w / max(m.cell_w, 1.0))), 8)
 	pos := 0
@@ -32,7 +32,7 @@ draw_wrapped_small :: proc(r: ^ui.Renderer, x, y, max_w: f32, text: string, colo
 		end := min(pos + max_cols, len(text))
 		if nl := strings.index_byte(text[pos:end], '\n'); nl >= 0 {
 			end = pos + nl
-			ui.draw_text(r, x, line_y, text[pos:end], color, .Small)
+			if draw do ui.draw_text(r, x, line_y, text[pos:end], color, .Small)
 			pos = end + 1
 		} else {
 			if end < len(text) {
@@ -43,7 +43,7 @@ draw_wrapped_small :: proc(r: ^ui.Renderer, x, y, max_w: f32, text: string, colo
 			for end > pos && end < len(text) && (text[end] & 0xC0) == 0x80 {
 				end -= 1
 			}
-			ui.draw_text(r, x, line_y, text[pos:end], color, .Small)
+			if draw do ui.draw_text(r, x, line_y, text[pos:end], color, .Small)
 			pos = end
 		}
 		line_y += m.line_height
