@@ -2848,12 +2848,12 @@ comment_style :: proc(cm: vault.Comment) -> (sign: string, col: ui.Color) {
 	case "disagreement":                 return "≠", ui.COL_ONI_VIOLET
 	case "question":
 		if cm.answered || cm.status == "answered" {
-			return "✓", ui.COL_WAVE_AQUA
+			return "✓", ui.COL_CARP_YELLOW
 		}
 		return "?", ui.COL_CARP_YELLOW
 	case "work":
 		if cm.job_status == "running" {
-			return "▶", ui.COL_SPRING_GREEN
+			return "▶", ui.COL_SURIMI_ORANGE
 		}
 		return "+", ui.COL_SURIMI_ORANGE
 	case "contradiction":                return "!", ui.COL_PEACH_RED
