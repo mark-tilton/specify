@@ -2378,6 +2378,7 @@ kind_style :: proc(kind: string) -> (sign: string, col: ui.Color) {
 	case "question":                           return "?", ui.COL_CARP_YELLOW
 	case "decision":                           return "◆", ui.COL_CARP_YELLOW
 	case "duplicate":                          return "=", ui.COL_ONI_VIOLET
+	case "disagreement":                       return "≠", ui.COL_ONI_VIOLET
 	case "work":                               return "+", ui.COL_SURIMI_ORANGE
 	case "answer":                             return "»", ui.COL_WAVE_AQUA
 	case "contradiction":                      return "!", ui.COL_PEACH_RED

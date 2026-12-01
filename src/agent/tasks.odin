@@ -38,7 +38,7 @@ SCHEMA_JSON := [Schema]string{
       "required": ["thread", "kind", "quote", "body", "options", "from_request", "target_page", "target_content"],
       "properties": {
         "thread": { "type": "integer" },
-        "kind": { "type": "string", "enum": ["grammar", "structure", "suggestion", "note", "question", "answer", "edit", "move", "duplicate", "contradiction", "work"] },
+        "kind": { "type": "string", "enum": ["grammar", "structure", "suggestion", "note", "question", "answer", "edit", "move", "duplicate", "contradiction", "disagreement", "work"] },
         "quote": { "type": "string" },
         "body": { "type": "string" },
         "options": { "type": "array", "items": { "type": "string" } },
@@ -85,7 +85,7 @@ SCHEMA_JSON := [Schema]string{
   "properties": {
     "reply": { "type": "string" },
     "resolve": { "type": "boolean" },
-    "kind": { "type": "string", "enum": ["", "grammar", "structure", "suggestion", "note", "question", "answer", "edit", "duplicate", "contradiction", "work"] },
+    "kind": { "type": "string", "enum": ["", "grammar", "structure", "suggestion", "note", "question", "answer", "edit", "duplicate", "contradiction", "disagreement", "work"] },
     "body": { "type": "string" },
     "options": { "type": "array", "items": { "type": "string" } },
     "target_repo": { "type": "string" }
@@ -95,7 +95,7 @@ SCHEMA_JSON := [Schema]string{
   "type": "object", "additionalProperties": false,
   "required": ["kind", "quote", "replacement", "summary", "options", "target_repo"],
   "properties": {
-    "kind": { "type": "string", "enum": ["", "grammar", "structure", "suggestion", "note", "question", "answer", "edit", "duplicate", "contradiction", "work"] },
+    "kind": { "type": "string", "enum": ["", "grammar", "structure", "suggestion", "note", "question", "answer", "edit", "duplicate", "contradiction", "disagreement", "work"] },
     "quote": { "type": "string" },
     "replacement": { "type": "string" },
     "summary": { "type": "string" },
@@ -306,6 +306,7 @@ review_section :: proc(slot: ^Agent_Slot, db: ^vault.DB, pg: vault.Page_File, se
 		"Threads are how you talk to the user:\n" +
 		"- `question`: the text leaves open a decision that would change the code, and two reasonable readings diverge. Offer natural `options`.\n" +
 		"- `contradiction`: two statements in the pages can't both hold.\n" +
+		"- `disagreement`: a change goes against the spirit of the spec, sacrifices elegance in the design, or doesn't fit the section or project. Explain the tradeoff and offer alternative `options` when helpful.\n" +
 		"- `grammar`: typos, capitalisation, punctuation that is inconsistent across a list, unfinished sentences, stray characters. Be thorough; each is cheap to fix or dismiss. Put the corrected text in `options`.\n" +
 		"- `suggestion`: a clearer or tighter wording that keeps the user's intent. Put exact replacement text(s) for `quote` in `options`.\n" +
 		"- `structure`: a clearer order, a section that belongs on another page, text worth dropping or splitting.\n" +
@@ -746,7 +747,7 @@ is_comment_answer :: proc(replies: []vault.Reply) -> bool {
 @(private)
 is_valid_reclassify_kind :: proc(kind: string) -> bool {
 	switch kind {
-	case "grammar", "structure", "suggestion", "note", "question", "answer", "edit", "duplicate", "contradiction", "work":
+	case "grammar", "structure", "suggestion", "note", "question", "answer", "edit", "duplicate", "contradiction", "disagreement", "work":
 		return true
 	}
 	return false
@@ -982,7 +983,7 @@ reply_to_comment :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
 				"- Only leave `quote` empty if the answer should be appended as a new paragraph at the end of the section.\n" +
 				"- Put a brief one-sentence description of the edit in `summary`.\n\n" +
 				"If the user's answer changes what kind of thread this should be instead of editing the spec, set `kind` to the new type " +
-				"(`grammar`, `structure`, `suggestion`, `note`, `question`, `answer`, `edit`, `duplicate`, `contradiction`, or `work`):\n" +
+				"(`grammar`, `structure`, `suggestion`, `note`, `question`, `answer`, `edit`, `duplicate`, `contradiction`, `disagreement`, or `work`):\n" +
 				"- For `work`: put a one-line summary of the code change in `summary`, set `target_repo` to the absolute git repo path, and leave `replacement` empty.\n" +
 				"- For other non-`edit` kinds: put the updated thread body in `summary`, any choices or suggested replacements in `options`, and leave `replacement` and `target_repo` empty.\n" +
 				"- Leave unused string fields as \"\" and unused array fields as [].\n\n")

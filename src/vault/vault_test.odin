@@ -454,3 +454,28 @@ test_threads_never_overlap :: proc(t: ^testing.T) {
 	_, c8, _ := open_thread(db, page, secs[:], th("P > A", "", "note"))
 	testing.expect_value(t, c8, Thread_Conflict.None)
 }
+
+@(test)
+test_disagreement_blocking :: proc(t: ^testing.T) {
+	root := temp_root(t)
+	defer os.remove_all(root)
+	db, ok := open(state_db_path(root, context.temp_allocator))
+	testing.expect(t, ok)
+	defer close(db)
+
+	testing.expect(t, is_blocking_kind("disagreement"))
+
+	d := add_comment(db, "p", "S", "quote", "disagreement", "Goes against the spirit of the spec", author = "Clara")
+	testing.expect_value(t, count_blocking_comments(db, "p", "S"), 1)
+
+	rid := add_report(db, "something is broken")
+	bug_jid := enqueue_job(db, "p", "S", "# S\nquote\n", "", "fix it", "/repo", report_id = rid)
+	_, claimed := claim_job(db, "Iris", context.temp_allocator)
+	testing.expect(t, !claimed)
+
+	set_comment_status(db, d, "resolved")
+	testing.expect_value(t, count_blocking_comments(db, "p", "S"), 0)
+	job, unblocked := claim_job(db, "Iris", context.temp_allocator)
+	testing.expect(t, unblocked)
+	testing.expect_value(t, job.id, bug_jid)
+}

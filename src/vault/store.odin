@@ -126,7 +126,8 @@ CREATE TABLE IF NOT EXISTS provider_usage (
 `
 
 // Comment kinds that must be settled by the human before work starts on their section.
-BLOCKING_KINDS :: []string{"question", "contradiction", "edit"}
+BLOCKING_KINDS     :: []string{"question", "contradiction", "edit", "disagreement"}
+BLOCKING_KINDS_SQL :: "('question', 'contradiction', 'edit', 'disagreement')"
 
 is_blocking_kind :: proc(kind: string) -> bool {
 	for k in BLOCKING_KINDS {
@@ -140,7 +141,7 @@ Comment :: struct {
 	page:           string,
 	section:        string,
 	quote:          string,
-	kind:           string, // grammar | structure | note | suggestion | edit | move | question | decision | duplicate | work | answer | contradiction
+	kind:           string, // grammar | structure | note | suggestion | edit | move | question | decision | duplicate | work | answer | contradiction | disagreement
 	body:           string,
 	options:        string, // newline-separated choices, or exact replacement text for edit
 	target_page:    string, // destination page slug for kind == "move"
@@ -536,7 +537,7 @@ open_comment_counts :: proc(db: ^DB, allocator := context.allocator) -> [dynamic
 }
 
 count_blocking_comments :: proc(db: ^DB, page, section: string) -> int {
-	stmt := prepare(db, "SELECT COUNT(*) FROM comments WHERE status = 'open' AND page = ?1 AND section = ?2 AND kind IN ('question', 'contradiction', 'edit');")
+	stmt := prepare(db, "SELECT COUNT(*) FROM comments WHERE status = 'open' AND page = ?1 AND section = ?2 AND kind IN " + BLOCKING_KINDS_SQL + ";")
 	if stmt == nil do return 0
 	defer sqlite3_finalize(stmt)
 	bind_str(stmt, 1, page)
@@ -682,7 +683,7 @@ enqueue_job :: proc(db: ^DB, page, section, section_text, base_text, summary, ta
 }
 
 // Atomically claims the oldest queued job for an agent.
-// Bug-report jobs wait until all open questions/contradictions/edits on their report and section are settled.
+// Bug-report jobs wait until all open blocking comments on their report and section are settled.
 claim_job :: proc(db: ^DB, agent: string, allocator := context.allocator) -> (job: Job, ok: bool) {
 	stmt := prepare(db,
 		`UPDATE jobs SET status = 'running', agent = ?1, updated_at = ?2
@@ -691,12 +692,12 @@ claim_job :: proc(db: ^DB, agent: string, allocator := context.allocator) -> (jo
 		   AND (j.report_id = 0 OR (
 		     NOT EXISTS (
 		       SELECT 1 FROM comments c
-		       WHERE c.status = 'open' AND c.page = j.page AND c.section = j.section AND c.kind IN ('question', 'contradiction', 'edit')
+		       WHERE c.status = 'open' AND c.page = j.page AND c.section = j.section AND c.kind IN ` + BLOCKING_KINDS_SQL + `
 		     )
 		     AND NOT EXISTS (
 		       SELECT 1 FROM reports rp
 		       JOIN comments c ON c.id = rp.comment_id
-		       WHERE rp.id = j.report_id AND c.status = 'open' AND c.kind IN ('question', 'contradiction', 'edit')
+		       WHERE rp.id = j.report_id AND c.status = 'open' AND c.kind IN ` + BLOCKING_KINDS_SQL + `
 		     )
 		   ))
 		   ORDER BY id LIMIT 1)
