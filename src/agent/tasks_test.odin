@@ -35,17 +35,17 @@ test_vis_schema_and_media_capture :: proc(t: ^testing.T) {
 	root := test_temp_root(t)
 	defer os.remove_all(root)
 	pool := Pool{root = root, repo_root = root}
-	slot := Agent_Slot{pool = &pool, name = "test"}
+	stop_flag := false
 
 	// Headless capture_cmd writing to $SPECIFY_VIS_OUT
-	out_path, ok := materialize_vis_media(&slot, &pool, "k1", "screenshot", `printf "PNGDATA" > "$SPECIFY_VIS_OUT"`, root, "", "")
+	out_path, ok := materialize_vis_media(&pool, "test", &stop_flag, "k1", "screenshot", `printf "PNGDATA" > "$SPECIFY_VIS_OUT"`, root, "", "")
 	testing.expect(t, ok)
 	testing.expect(t, file_nonempty(out_path))
 
 	// Local artifact_path copy
 	src_vid := fmt.tprintf("%s/src.mp4", root)
 	_ = os.write_entire_file(src_vid, transmute([]u8)string("MP4DATA"))
-	vid_path, vok := materialize_vis_media(&slot, &pool, "k2", "video", "", "", "", src_vid)
+	vid_path, vok := materialize_vis_media(&pool, "test", &stop_flag, "k2", "video", "", "", "", src_vid)
 	testing.expect(t, vok)
 	testing.expect(t, file_nonempty(vid_path))
 }

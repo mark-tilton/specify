@@ -20,8 +20,10 @@ import vault "specify:vault"
 // over. A dispatcher thread does the spawning and starts queued work on separate
 // work-agent threads, so spec agents are never blocked by pending work.
 
-MAX_AGENTS  :: 8
-AGENT_MODEL :: "gemini-4-neon-medium"
+MAX_AGENTS     :: 8
+MAX_VIS_AGENTS :: 4
+AGENT_MODEL    :: "gemini-4-neon-medium"
+VIS_MODEL      :: "sonnet@medium"
 
 // A section is reviewed once its page has been untouched this long.
 SETTLE_MS :: 15_000
@@ -30,7 +32,8 @@ SPEC_NAMES := [?]string{
 	"Clara", "Marco", "Nadia", "Theo", "Sora", "Julian", "Elena", "Devon", "Ines", "Felix",
 	"Hana", "Rafael", "Mila", "Oskar", "Lena", "Tomas", "Yara", "Emil", "Noor", "Silas",
 }
-WORK_NAMES  := [4]string{"Iris", "Owen", "Maya", "Leo"}
+WORK_NAMES := [4]string{"Iris", "Owen", "Maya", "Leo"}
+VIS_NAMES  := [4]string{"Alma", "Bram", "Cora", "Dante"}
 
 Agent_Backend :: enum {
 	Agy,
@@ -38,10 +41,11 @@ Agent_Backend :: enum {
 	Codex,
 }
 
-// Review covers reviews, replies, triage and vis; Work implements jobs.
+// Review covers reviews, replies and triage; Work implements jobs; Vis draws visualizations.
 Agent_Role :: enum {
 	Review,
 	Work,
+	Vis,
 }
 
 Role_Backend :: struct {
@@ -82,6 +86,27 @@ Work_Slot :: struct {
 	job:        vault.Job,
 }
 
+Vis_Task :: struct {
+	slug:      string,
+	title:     string,
+	sec_key:   string,
+	sec_text:  string,
+	prompt:    string,
+	key:       string,
+	claim_key: string,
+	claim_ts:  i64,
+}
+
+Vis_Slot :: struct {
+	pool:      ^Pool,
+	name:      string,
+	state:     Work_State,
+	stop_flag: bool,
+	done:      bool,
+	th:        ^thread.Thread,
+	task:      Vis_Task,
+}
+
 Pool :: struct {
 	root:          string, // specify home: pages/ + state.db
 	db_path:       string,
@@ -95,6 +120,7 @@ Pool :: struct {
 	dispatcher:    ^thread.Thread,
 	dispatch_stop: bool,
 	work_slots:    [dynamic]^Work_Slot,
+	vis_slots:     [dynamic]^Vis_Slot,
 	work_paused:   bool,
 	count:         int,
 	tmp_seq:       int,
@@ -127,15 +153,29 @@ parse_backend :: proc(s: string) -> (Agent_Backend, bool) {
 }
 
 role_to_string :: proc(r: Agent_Role) -> string {
-	return r == .Work ? "work" : "review"
+	switch r {
+	case .Review: return "review"
+	case .Work:   return "work"
+	case .Vis:    return "vis"
+	}
+	return "review"
 }
 
 parse_role :: proc(s: string) -> (Agent_Role, bool) {
 	switch strings.to_lower(strings.trim_space(s), context.temp_allocator) {
-	case "review", "spec": return .Review, true
-	case "work":           return .Work, true
+	case "review", "spec":                   return .Review, true
+	case "work":                             return .Work, true
+	case "vis", "visualizer", "visualizers": return .Vis, true
 	}
 	return .Review, false
+}
+
+default_backend :: proc(r: Agent_Role) -> Role_Backend {
+	switch r {
+	case .Review, .Work: return Role_Backend{backend = .Agy, model = ""}
+	case .Vis:           return Role_Backend{backend = .Claude, model = VIS_MODEL}
+	}
+	return {}
 }
 
 // "claude", "claude:opus@medium", "codex:gpt-5" ...
@@ -193,12 +233,17 @@ pool_start :: proc(p: ^Pool, root: string, shader_dir: string) {
 	p.schema_dir, _ = filepath.join({root, ".schemas"})
 	write_schemas(p)
 
+	for r in Agent_Role {
+		def := default_backend(r)
+		p.backends[r] = Role_Backend{backend = def.backend, model = strings.clone(def.model)}
+	}
 	count := 0
 	if db, ok := vault.open(p.db_path); ok {
 		vault.reset_transient_state(db)
 		for r in Agent_Role {
 			if spec, found := vault.kv_get(db, fmt.tprintf("backend:%s", role_to_string(r)), context.temp_allocator); found {
 				if rb, pok := parse_backend_spec(spec); pok {
+					delete(p.backends[r].model)
 					p.backends[r] = Role_Backend{backend = rb.backend, model = strings.clone(rb.model)}
 				}
 			}
@@ -222,6 +267,7 @@ pool_stop :: proc(p: ^Pool) {
 	for k in p.handed_names do delete(k)
 	delete(p.handed_names)
 	delete(p.work_slots)
+	delete(p.vis_slots)
 	delete(p.root)
 	delete(p.db_path)
 	delete(p.repo_root)
@@ -302,8 +348,10 @@ pool_scale :: proc(p: ^Pool, new_count: int, persist := true) {
 		thread.destroy(disp)
 		stop_spec_agents(p)
 		stop_work_agents(p)
+		stop_vis_agents(p)
 	} else {
 		reap_finished_workers(p)
+		reap_finished_visualizers(p)
 	}
 	if persist {
 		if db, ok := vault.open(p.db_path); ok {
@@ -361,6 +409,7 @@ dispatcher_main :: proc(p: ^Pool) {
 	for !sync.atomic_load(&p.dispatch_stop) {
 		free_all(context.temp_allocator)
 		for !sync.atomic_load(&p.dispatch_stop) && spawn_next_job(p, db) {}
+		for !sync.atomic_load(&p.dispatch_stop) && spawn_next_vis(p, db) {}
 		reap_spec_agents(p)
 		dispatch_spec_agents(p, db)
 		for i := 0; i < 5 && !sync.atomic_load(&p.dispatch_stop); i += 1 {
@@ -466,7 +515,6 @@ spec_agent_main :: proc(slot: ^Agent_Slot) {
 			free_all(context.temp_allocator)
 			did := triage_report(slot, db) ||
 				review_next_section(slot, db) ||
-				draw_next_vis(slot, db) ||
 				audit_next_repo(slot, db)
 			if did {
 				// A scout that opened a thread becomes that thread's agent.
@@ -719,6 +767,198 @@ work_agent_main :: proc(slot: ^Work_Slot) {
 		push_ui_wakeup()
 	}
 	run_job(slot, db, job)
+}
+
+@(private)
+free_vis_task :: proc(task: Vis_Task) {
+	delete(task.slug)
+	delete(task.title)
+	delete(task.sec_key)
+	delete(task.sec_text)
+	delete(task.prompt)
+	delete(task.key)
+	delete(task.claim_key)
+}
+
+@(private)
+vis_name_in_use_locked :: proc(p: ^Pool, name: string) -> bool {
+	for s in p.vis_slots {
+		if s.name == name do return true
+	}
+	return false
+}
+
+@(private)
+next_vis_name_locked :: proc(p: ^Pool, allocator := context.allocator) -> string {
+	for base in VIS_NAMES {
+		if !vis_name_in_use_locked(p, base) {
+			return strings.clone(base, allocator)
+		}
+	}
+	for suffix := 2; ; suffix += 1 {
+		for base in VIS_NAMES {
+			cand := fmt.tprintf("%s-%d", base, suffix)
+			if !vis_name_in_use_locked(p, cand) {
+				return strings.clone(cand, allocator)
+			}
+		}
+	}
+}
+
+@(private)
+remove_vis_slot_locked :: proc(p: ^Pool, target: ^Vis_Slot) {
+	for s, i in p.vis_slots {
+		if s == target {
+			unordered_remove(&p.vis_slots, i)
+			return
+		}
+	}
+}
+
+@(private)
+destroy_vis_slot :: proc(slot: ^Vis_Slot) {
+	if slot == nil do return
+	delete(slot.name)
+	free(slot)
+}
+
+@(private)
+reap_finished_visualizers :: proc(p: ^Pool) {
+	to_reap: [dynamic]^Vis_Slot
+	defer delete(to_reap)
+
+	sync.mutex_lock(&p.mu)
+	for slot in p.vis_slots {
+		if slot.state == .Running && slot.th != nil && sync.atomic_load(&slot.done) {
+			slot.state = .Reaping
+			append(&to_reap, slot)
+		}
+	}
+	sync.mutex_unlock(&p.mu)
+
+	if len(to_reap) == 0 do return
+	for slot in to_reap {
+		thread.join(slot.th)
+		thread.destroy(slot.th)
+	}
+	sync.mutex_lock(&p.mu)
+	for slot in to_reap {
+		remove_vis_slot_locked(p, slot)
+	}
+	sync.mutex_unlock(&p.mu)
+	for slot in to_reap {
+		destroy_vis_slot(slot)
+	}
+}
+
+@(private)
+stop_vis_agents :: proc(p: ^Pool) {
+	to_reap: [dynamic]^Vis_Slot
+	defer delete(to_reap)
+
+	sync.mutex_lock(&p.mu)
+	for slot in p.vis_slots {
+		if slot.state == .Running && slot.th != nil {
+			sync.atomic_store(&slot.stop_flag, true)
+			slot.state = .Reaping
+			append(&to_reap, slot)
+		}
+	}
+	sync.mutex_unlock(&p.mu)
+
+	if len(to_reap) == 0 do return
+	for slot in to_reap {
+		thread.join(slot.th)
+		thread.destroy(slot.th)
+	}
+	sync.mutex_lock(&p.mu)
+	for slot in to_reap {
+		remove_vis_slot_locked(p, slot)
+	}
+	sync.mutex_unlock(&p.mu)
+	for slot in to_reap {
+		destroy_vis_slot(slot)
+	}
+}
+
+// Claims the next pending or stale vis block and spawns a dedicated visualizer thread for it.
+@(private)
+spawn_next_vis :: proc(p: ^Pool, db: ^vault.DB) -> bool {
+	reap_finished_visualizers(p)
+
+	slot: ^Vis_Slot
+	sync.mutex_lock(&p.mu)
+	if p.count > 0 && len(p.vis_slots) < MAX_VIS_AGENTS {
+		slot = new(Vis_Slot)
+		slot.pool = p
+		slot.name = next_vis_name_locked(p)
+		slot.state = .Reserved
+		append(&p.vis_slots, slot)
+	}
+	sync.mutex_unlock(&p.mu)
+	if slot == nil do return false
+
+	task, ok := claim_next_vis(p, db, slot.name, context.allocator)
+	if !ok {
+		sync.mutex_lock(&p.mu)
+		remove_vis_slot_locked(p, slot)
+		sync.mutex_unlock(&p.mu)
+		destroy_vis_slot(slot)
+		return false
+	}
+
+	sync.mutex_lock(&p.mu)
+	stopped := sync.atomic_load(&slot.stop_flag)
+	if p.count == 0 || stopped {
+		remove_vis_slot_locked(p, slot)
+		sync.mutex_unlock(&p.mu)
+		vault.abandon_vis(db, task.key, task.claim_ts)
+		vault.release_claim(db, task.claim_key)
+		free_vis_task(task)
+		destroy_vis_slot(slot)
+		return false
+	}
+	slot.state = .Running
+	slot.task = task
+	slot.th = thread.create_and_start_with_poly_data(slot, vis_agent_main)
+	spawned := slot.th != nil
+	if !spawned {
+		remove_vis_slot_locked(p, slot)
+	}
+	sync.mutex_unlock(&p.mu)
+
+	if !spawned {
+		vault.abandon_vis(db, task.key, task.claim_ts)
+		vault.release_claim(db, task.claim_key)
+		free_vis_task(task)
+		destroy_vis_slot(slot)
+		return false
+	}
+	return true
+}
+
+@(private)
+vis_agent_main :: proc(slot: ^Vis_Slot) {
+	context = runtime.default_context()
+	p := slot.pool
+	task := slot.task
+	defer {
+		free_vis_task(task)
+		free_all(context.temp_allocator)
+		sync.atomic_store(&slot.done, true)
+	}
+	db, ok := vault.open(p.db_path)
+	if !ok {
+		log_agent_error(slot.name, "failed to open state.db")
+		return
+	}
+	defer {
+		vault.release_claim(db, task.claim_key)
+		vault.unregister_agent(db, slot.name)
+		vault.close(db)
+		push_ui_wakeup()
+	}
+	draw_vis_task(p, db, slot.name, &slot.stop_flag, task)
 }
 
 @(private)

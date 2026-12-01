@@ -552,7 +552,8 @@ open_count_for :: proc(app: ^App_State, slug: string) -> int {
 backends_label :: proc(app: ^App_State) -> string {
 	rv := agent.backend_label(agent.pool_get_backend(&app.pool, .Review))
 	wk := agent.backend_label(agent.pool_get_backend(&app.pool, .Work))
-	return fmt.tprintf("review %s · work %s", rv, wk)
+	vs := agent.backend_label(agent.pool_get_backend(&app.pool, .Vis))
+	return fmt.tprintf("review %s · work %s · vis %s", rv, wk, vs)
 }
 
 // ============================================================================
@@ -2598,7 +2599,7 @@ execute_command :: proc(app: ^App_State, host: ^shared.Host_API, raw: string) {
 			set_toast(app, fmt.tprintf("agents: %d (:agents <0..%d>)", agent.pool_count(&app.pool), agent.MAX_AGENTS))
 		}
 	case "backend":
-		usage :: "usage: :backend <review|work|all> <agy|claude|codex>[:model]"
+		usage :: "usage: :backend <review|work|vis|all> <agy|claude|codex>[:model]"
 		parts := strings.fields(arg, context.temp_allocator)
 		if len(parts) != 2 {
 			set_toast(app, fmt.tprintf("%s — %s", backends_label(app), usage))
@@ -3543,6 +3544,24 @@ render_explorer :: proc(app: ^App_State, r: ^ui.Renderer, h: f32) {
 			}
 		}
 	}
+
+	vis_n := 0
+	for ag in app.agents_cache {
+		if ag.role == "vis" do vis_n += 1
+	}
+	y += 6
+	ui.draw_text(r, 12, y, fmt.tprintf("VISUALIZERS (%d)", vis_n), ui.COL_FUJI_GRAY, .Small)
+	y += m_sm.line_height + 6
+	if vis_n == 0 {
+		ui.draw_text(r, 12, y, "none running", ui.COL_FUJI_GRAY, .Small)
+		y += m_sm.line_height + 2
+	} else {
+		for ag in app.agents_cache {
+			if ag.role == "vis" {
+				render_explorer_agent(r, w, &y, ag)
+			}
+		}
+	}
 	y += 4
 	uw := ui.measure_text(r, "Usage", .Small) + 14
 	app.btn_usage = {12, y, uw, m_sm.line_height + 4}
@@ -3979,7 +3998,7 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 		ay := agents_y + 4
 		if len(working_agents) > 0 {
 			for ag in working_agents {
-				spin_col := ag.role == "work" ? ui.COL_SPRING_GREEN : ui.COL_SPRING_BLUE
+				spin_col := ag.role == "work" ? ui.COL_SPRING_GREEN : (ag.role == "vis" ? ui.COL_WAVE_AQUA : ui.COL_SPRING_BLUE)
 				sx := x + pad
 				sx += ui.draw_text(r, sx, ay, spin, spin_col, .Regular) + 6
 				sx += ui.draw_text(r, sx, ay, ag.name, ui.COL_FUJI_WHITE, .Regular) + 6

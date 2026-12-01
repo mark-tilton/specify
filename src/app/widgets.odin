@@ -945,7 +945,7 @@ render_usage_float :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_
 	ui.draw_text(r, col_avg, y, format_duration_compact(tot_avg_ms), tot_avg_ms > 0 ? ui.COL_OLD_WHITE : ui.COL_FUJI_GRAY, .Small)
 
 	// Footer hint
-	ui.draw_text(r, fx + 14, fy + fh - 22, "Switch: :backend [spec|review|work|all] <agy|claude|codex|default> [model]  ·  Toggle: <Space>u", ui.COL_FUJI_GRAY, .Small)
+	ui.draw_text(r, fx + 14, fy + fh - 22, "Switch: :backend [spec|review|work|vis|all] <agy|claude|codex>[:model]  ·  Toggle: <Space>u", ui.COL_FUJI_GRAY, .Small)
 }
 
 @(private)

@@ -70,12 +70,12 @@ write_schemas :: proc(p: ^Pool) {
 
 // Runs a read-only agent turn and returns its JSON answer.
 @(private)
-ask_structured :: proc(p: ^Pool, agent_name: string, stop_flag: ^bool, db: ^vault.DB, s: Schema, prompt: string) -> (obj: json.Object, ok: bool) {
-	rb := pool_get_backend(p, .Review)
+ask_structured :: proc(p: ^Pool, agent_name: string, stop_flag: ^bool, db: ^vault.DB, s: Schema, prompt: string, role: Agent_Role = .Review) -> (obj: json.Object, ok: bool) {
+	rb := pool_get_backend(p, role)
 	out, errs, code, cancelled, ran, provider, model, dur := run_agent_structured(
 		p, p.root, rb.backend, rb.model, stop_flag, schema_path(p, s), SCHEMA_JSON[s], prompt)
 	status := "ok"
-	defer record_invocation_usage(db, provider, model, agent_name, "review", out, dur, status)
+	defer record_invocation_usage(db, provider, model, agent_name, role_to_string(role), out, dur, status)
 	if cancelled {
 		status = "cancelled"
 		return nil, false
@@ -301,13 +301,13 @@ commit_vis_draw :: proc(db: ^vault.DB, root, slug, key, source, status: string, 
 	return vault.finish_vis(db, key, source, status, claim_ts)
 }
 
-draw_next_vis :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
-	p := slot.pool
+@(private)
+claim_next_vis :: proc(p: ^Pool, db: ^vault.DB, agent_name: string, allocator := context.allocator) -> (task: Vis_Task, ok: bool) {
 	now := vault.now_ms()
 	for pg in vault.list_pages(p.root, context.temp_allocator) {
 		if now - pg.mtime_ms < SETTLE_MS || is_being_edited(p, pg.slug) do continue
-		text, ok := vault.read_page(p.root, pg.slug, context.temp_allocator)
-		if !ok do continue
+		text, rok := vault.read_page(p.root, pg.slug, context.temp_allocator)
+		if !rok do continue
 		fences := vault.parse_fences(text, .Vis, context.temp_allocator)
 		if len(fences) == 0 do continue
 		secs := vault.parse_sections(text, context.temp_allocator)
@@ -328,8 +328,7 @@ draw_next_vis :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
 			if has && existing.status != "stale" do continue
 
 			claim := vis_claim_key(pg.slug, sec_key, fence_idx, context.temp_allocator)
-			if !vault.try_claim(db, claim, slot.name) do continue
-			defer vault.release_claim(db, claim)
+			if !vault.try_claim(db, claim, agent_name) do continue
 
 			existing, has = vault.get_vis(db, key, context.temp_allocator)
 			claimed := false
@@ -338,14 +337,34 @@ draw_next_vis :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
 			} else if existing.status == "stale" {
 				claimed = vault.claim_stale_vis(db, key)
 			}
-			if !claimed do continue
+			if !claimed {
+				vault.release_claim(db, claim)
+				continue
+			}
 			row, row_ok := vault.get_vis(db, key, context.temp_allocator)
 			claim_ts := row_ok ? row.updated_at : 0
-			draw_vis(slot, db, pg, sec_key, sec_text, f.prompt, key, claim_ts)
-			return true
+			return Vis_Task{
+				slug      = strings.clone(pg.slug, allocator),
+				title     = strings.clone(pg.title, allocator),
+				sec_key   = strings.clone(sec_key, allocator),
+				sec_text  = strings.clone(sec_text, allocator),
+				prompt    = strings.clone(f.prompt, allocator),
+				key       = strings.clone(key, allocator),
+				claim_key = strings.clone(claim, allocator),
+				claim_ts  = claim_ts,
+			}, true
 		}
 	}
-	return false
+	return {}, false
+}
+
+draw_next_vis :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
+	task, ok := claim_next_vis(slot.pool, db, slot.name, context.temp_allocator)
+	if !ok do return false
+	defer vault.release_claim(db, task.claim_key)
+	sync.atomic_store(&slot.looking, false)
+	draw_vis_task(slot.pool, db, slot.name, &slot.stop_flag, task)
+	return true
 }
 
 @(private)
@@ -389,7 +408,7 @@ copy_media_file :: proc(src, dst: string) -> bool {
 }
 
 @(private)
-materialize_vis_media :: proc(slot: ^Agent_Slot, p: ^Pool, key, kind, capture_cmd, capture_workdir, artifact_url, artifact_path: string) -> (out_path: string, ok: bool) {
+materialize_vis_media :: proc(p: ^Pool, agent_name: string, stop_flag: ^bool, key, kind, capture_cmd, capture_workdir, artifact_url, artifact_path: string) -> (out_path: string, ok: bool) {
 	media_dir := fmt.tprintf("%s/vis_media", p.root)
 	_ = os.make_directory_all(media_dir)
 	ext := vis_media_ext(kind, artifact_url, artifact_path)
@@ -405,13 +424,13 @@ materialize_vis_media :: proc(slot: ^Agent_Slot, p: ^Pool, key, kind, capture_cm
 		}
 		_, stderr_s, code, cancelled, ran := run_cmd_cancelable(
 			workdir,
-			&slot.stop_flag,
+			stop_flag,
 			[]string{"sh", "-c", `export SPECIFY_VIS_OUT="$1"; shift; sh -c "$1"`, "_", target, capture_cmd},
 			context.temp_allocator,
 		)
 		if cancelled do return "", false
 		if !ran || code != 0 {
-			log_agent_error(slot.name, fmt.tprintf("vis %s capture_cmd failed (exit=%d): %s", kind, code, strings.trim_space(stderr_s)))
+			log_agent_error(agent_name, fmt.tprintf("vis %s capture_cmd failed (exit=%d): %s", kind, code, strings.trim_space(stderr_s)))
 		}
 		if file_nonempty(target) do return target, true
 		if len(artifact_path) > 0 && file_nonempty(artifact_path) && copy_media_file(artifact_path, target) {
@@ -422,7 +441,7 @@ materialize_vis_media :: proc(slot: ^Agent_Slot, p: ^Pool, key, kind, capture_cm
 	if len(artifact_url) > 0 && (strings.has_prefix(artifact_url, "http://") || strings.has_prefix(artifact_url, "https://")) {
 		_, stderr_s, code, cancelled, ran := run_cmd_cancelable(
 			p.root,
-			&slot.stop_flag,
+			stop_flag,
 			[]string{"curl", "-fsSL", "--max-time", "30", "-o", target, artifact_url},
 			context.temp_allocator,
 		)
@@ -430,7 +449,7 @@ materialize_vis_media :: proc(slot: ^Agent_Slot, p: ^Pool, key, kind, capture_cm
 		if ran && code == 0 && file_nonempty(target) {
 			return target, true
 		}
-		log_agent_error(slot.name, fmt.tprintf("vis %s download failed (exit=%d): %s", kind, code, strings.trim_space(stderr_s)))
+		log_agent_error(agent_name, fmt.tprintf("vis %s download failed (exit=%d): %s", kind, code, strings.trim_space(stderr_s)))
 	}
 
 	if len(artifact_path) > 0 && file_nonempty(artifact_path) {
@@ -475,11 +494,10 @@ format_media_vis_source :: proc(kind, path, url, caption: string) -> string {
 }
 
 @(private)
-draw_vis :: proc(slot: ^Agent_Slot, db: ^vault.DB, pg: vault.Page_File, sec_key, sec_text, prompt, key: string, claim_ts: i64) {
-	p := slot.pool
-	set_busy(slot, db, .Review, "drawing", fmt.tprintf("drawing for %s", pg.title), pg.slug, sec_key)
+draw_vis_task :: proc(p: ^Pool, db: ^vault.DB, agent_name: string, stop_flag: ^bool, task: Vis_Task) {
+	set_agent_busy(p, db, agent_name, .Vis, "drawing", fmt.tprintf("drawing for %s", task.title), task.slug, task.sec_key)
 	sb := strings.builder_make(context.temp_allocator)
-	fmt.sbprintf(&sb, "You are %s. The user asked for a visualization in one of their spec pages.\n\n", slot.name)
+	fmt.sbprintf(&sb, "You are %s. The user asked for a visualization in one of their spec pages.\n\n", agent_name)
 	write_context_intro(&sb, p)
 	strings.write_string(&sb,
 		"Choose the best visualization `kind` for the request: `flowchart`, `sequence`, `mockup`, `screenshot`, or `video`.\n" +
@@ -511,14 +529,14 @@ draw_vis :: proc(slot: ^Agent_Slot, db: ^vault.DB, pg: vault.Page_File, sec_key,
 		"   - Set `artifact_path` to an existing local video file path.\n" +
 		"   Put a short description in `caption` and leave `source` empty.\n\n" +
 		"Leave unused string fields as \"\".\n\n")
-	fmt.sbprintf(&sb, "## Page `%s` — section \"%s\"\n\n%s\n\n## Request\n\n%s\n", page_ref(p, pg.slug), sec_key, sec_text, prompt)
+	fmt.sbprintf(&sb, "## Page `%s` — section \"%s\"\n\n%s\n\n## Request\n\n%s\n", page_ref(p, task.slug), task.sec_key, task.sec_text, task.prompt)
 
-	obj, ok := ask(slot, db, .Vis, strings.to_string(sb))
+	obj, ok := ask_structured(p, agent_name, stop_flag, db, .Vis, strings.to_string(sb), .Vis)
 	if !ok {
-		if sync.atomic_load(&slot.stop_flag) {
-			vault.abandon_vis(db, key, claim_ts)
+		if sync.atomic_load(stop_flag) {
+			vault.abandon_vis(db, task.key, task.claim_ts)
 		} else {
-			_ = commit_vis_draw(db, p.root, pg.slug, key, "", "failed", claim_ts)
+			_ = commit_vis_draw(db, p.root, task.slug, task.key, "", "failed", task.claim_ts)
 		}
 		return
 	}
@@ -528,33 +546,33 @@ draw_vis :: proc(slot: ^Agent_Slot, db: ^vault.DB, pg: vault.Page_File, sec_key,
 	caption := json_str(obj, "caption")
 
 	if kind == "screenshot" || kind == "video" {
-		if !vis_key_still_current(p.root, pg.slug, key) {
-			vault.abandon_vis(db, key, claim_ts)
+		if !vis_key_still_current(p.root, task.slug, task.key) {
+			vault.abandon_vis(db, task.key, task.claim_ts)
 			return
 		}
 		capture_cmd := json_str(obj, "capture_cmd")
 		capture_workdir := json_str(obj, "capture_workdir")
 		artifact_url := json_str(obj, "artifact_url")
 		artifact_path := json_str(obj, "artifact_path")
-		media_path, mok := materialize_vis_media(slot, p, key, kind, capture_cmd, capture_workdir, artifact_url, artifact_path)
+		media_path, mok := materialize_vis_media(p, agent_name, stop_flag, task.key, kind, capture_cmd, capture_workdir, artifact_url, artifact_path)
 		if !mok {
-			if sync.atomic_load(&slot.stop_flag) {
-				vault.abandon_vis(db, key, claim_ts)
+			if sync.atomic_load(stop_flag) {
+				vault.abandon_vis(db, task.key, task.claim_ts)
 			} else {
-				_ = commit_vis_draw(db, p.root, pg.slug, key, "", "failed", claim_ts)
+				_ = commit_vis_draw(db, p.root, task.slug, task.key, "", "failed", task.claim_ts)
 			}
 			return
 		}
-		_ = commit_vis_draw(db, p.root, pg.slug, key, format_media_vis_source(kind, media_path, artifact_url, caption), "ready", claim_ts)
+		_ = commit_vis_draw(db, p.root, task.slug, task.key, format_media_vis_source(kind, media_path, artifact_url, caption), "ready", task.claim_ts)
 		return
 	}
 
 	src := normalize_vis_source(kind, json_str(obj, "source"))
 	if len(src) == 0 {
-		_ = commit_vis_draw(db, p.root, pg.slug, key, "", "failed", claim_ts)
+		_ = commit_vis_draw(db, p.root, task.slug, task.key, "", "failed", task.claim_ts)
 		return
 	}
-	_ = commit_vis_draw(db, p.root, pg.slug, key, src, "ready", claim_ts)
+	_ = commit_vis_draw(db, p.root, task.slug, task.key, src, "ready", task.claim_ts)
 }
 
 // --- work ---

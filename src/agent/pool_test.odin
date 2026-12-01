@@ -1,5 +1,6 @@
 package specify_agent
 
+import "core:fmt"
 import "core:os"
 import "core:sync"
 import "core:testing"
@@ -180,4 +181,111 @@ test_work_agent_summary_and_stop_or_requeue :: proc(t: ^testing.T) {
 	cards := vault.list_cards(db, tid, context.temp_allocator)
 	testing.expect_value(t, len(cards), 2)
 	testing.expect_value(t, cards[1].kind, "message")
+}
+
+@(private)
+test_vis_worker_wait :: proc(slot: ^Vis_Slot) {
+	for !sync.atomic_load(&slot.stop_flag) {
+		time.sleep(2 * time.Millisecond)
+	}
+	sync.atomic_store(&slot.done, true)
+}
+
+@(test)
+test_visualizer_role_and_default_backend :: proc(t: ^testing.T) {
+	testing.expect_value(t, role_to_string(.Vis), "vis")
+
+	r1, ok1 := parse_role("vis")
+	testing.expect(t, ok1)
+	testing.expect_value(t, r1, Agent_Role.Vis)
+
+	r2, ok2 := parse_role("visualizer")
+	testing.expect(t, ok2)
+	testing.expect_value(t, r2, Agent_Role.Vis)
+
+	def := default_backend(.Vis)
+	testing.expect_value(t, def.backend, Agent_Backend.Claude)
+	testing.expect_value(t, def.model, "sonnet@medium")
+	testing.expect_value(t, backend_label(def), "claude:sonnet@medium")
+
+	root, err := os.make_directory_temp("", "specify_vis_pool_test_", context.temp_allocator)
+	testing.expect_value(t, err, nil)
+	defer os.remove_all(root)
+	_ = os.make_directory_all(fmt.tprintf("%s/pages/.git", root))
+
+	p: Pool
+	pool_start(&p, root, "")
+	defer pool_stop(&p)
+
+	rb := pool_get_backend(&p, .Vis)
+	testing.expect_value(t, rb.backend, Agent_Backend.Claude)
+	testing.expect_value(t, rb.model, "sonnet@medium")
+	testing.expect_value(t, backend_label(rb), "claude:sonnet@medium")
+}
+
+@(test)
+test_vis_slot_naming_reap_and_stop :: proc(t: ^testing.T) {
+	p: Pool
+	defer delete(p.vis_slots)
+
+	expected := [6]string{"Alma", "Bram", "Cora", "Dante", "Alma-2", "Bram-2"}
+	for want in expected {
+		slot := new(Vis_Slot)
+		slot.pool = &p
+		slot.name = next_vis_name_locked(&p)
+		slot.state = .Running
+		slot.th = thread.create_and_start_with_poly_data(slot, test_vis_worker_wait)
+		append(&p.vis_slots, slot)
+		testing.expect_value(t, slot.name, want)
+	}
+	testing.expect_value(t, len(p.vis_slots), 6)
+
+	sync.atomic_store(&p.vis_slots[1].stop_flag, true)
+	for !sync.atomic_load(&p.vis_slots[1].done) {
+		time.sleep(2 * time.Millisecond)
+	}
+	reap_finished_visualizers(&p)
+	testing.expect_value(t, len(p.vis_slots), 5)
+
+	reused := next_vis_name_locked(&p)
+	defer delete(reused)
+	testing.expect_value(t, reused, "Bram")
+
+	stop_vis_agents(&p)
+	testing.expect_value(t, len(p.vis_slots), 0)
+}
+
+@(test)
+test_claim_next_vis_exclusive_per_block :: proc(t: ^testing.T) {
+	root, err := os.make_directory_temp("", "specify_vis_claim_test_", context.temp_allocator)
+	testing.expect_value(t, err, nil)
+	defer os.remove_all(root)
+
+	db, ok := vault.open(vault.state_db_path(root, context.temp_allocator))
+	testing.expect(t, ok)
+	defer vault.close(db)
+
+	page_text := "# Spec\n\n## Visualizations\n```vis\nFlow one\n```\n```vis\nFlow two\n```\n"
+	testing.expect(t, vault.write_page(root, "spec", page_text))
+	old_time := time.time_add(time.now(), -time.Duration(SETTLE_MS + 5_000) * time.Millisecond)
+	testing.expect(t, os.chtimes(vault.page_path(root, "spec", context.temp_allocator), old_time, old_time) == nil)
+
+	p := Pool{root = root}
+
+	t1, ok1 := claim_next_vis(&p, db, "Alma")
+	testing.expect(t, ok1)
+	defer free_vis_task(t1)
+	defer vault.release_claim(db, t1.claim_key)
+	testing.expect_value(t, t1.prompt, "Flow one")
+
+	// Second visualizer claims the second vis block, not the first.
+	t2, ok2 := claim_next_vis(&p, db, "Bram")
+	testing.expect(t, ok2)
+	defer free_vis_task(t2)
+	defer vault.release_claim(db, t2.claim_key)
+	testing.expect_value(t, t2.prompt, "Flow two")
+
+	// Third visualizer finds nothing left to claim while both blocks are active.
+	_, ok3 := claim_next_vis(&p, db, "Cora")
+	testing.expect(t, !ok3)
 }
