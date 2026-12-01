@@ -14,8 +14,8 @@ import sdl "vendor:sdl3"
 import vault "specify:vault"
 
 // A pool of named spec agents. Each spec agent loops over the spec work the vault needs,
-// in priority order: answer comment replies, triage raw reports, answer ask blocks, review
-// settled sections, draw vis diagrams, and audit project repos for undocumented features.
+// in priority order: answer comment replies, triage raw reports, review settled sections,
+// draw vis diagrams, and audit project repos for undocumented features.
 // Queued work jobs are dispatched to separate work-agent threads spawned by spec agents,
 // so spec agents are never blocked by pending work.
 
@@ -360,7 +360,6 @@ agent_main :: proc(slot: ^Agent_Slot) {
 		for !sync.atomic_load(&slot.stop_flag) && spawn_next_job(p, db) {}
 		did := reply_to_comment(slot, db) ||
 			triage_report(slot, db) ||
-			answer_next_ask(slot, db) ||
 			review_next_section(slot, db) ||
 			draw_next_vis(slot, db) ||
 			audit_next_repo(slot, db)

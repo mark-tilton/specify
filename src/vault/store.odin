@@ -500,17 +500,6 @@ list_comments_awaiting_agent :: proc(db: ^DB, allocator := context.allocator) ->
 }
 
 // Comments the human dismissed on a section, so reviewers don't raise them again.
-// Whether any comment of `kind`, in any status, is anchored on `quote`.
-has_comment_on :: proc(db: ^DB, page, kind, quote: string) -> bool {
-	stmt := prepare(db, "SELECT 1 FROM comments WHERE page = ?1 AND kind = ?2 AND quote = ?3 LIMIT 1;")
-	if stmt == nil do return false
-	defer sqlite3_finalize(stmt)
-	bind_str(stmt, 1, page)
-	bind_str(stmt, 2, kind)
-	bind_str(stmt, 3, quote)
-	return sqlite3_step(stmt) == SQLITE_ROW
-}
-
 list_dismissed_comments :: proc(db: ^DB, page, section: string, limit := 20, allocator := context.allocator) -> [dynamic]Comment {
 	out := make([dynamic]Comment, 0, 4, allocator)
 	stmt := prepare(db, "SELECT " + COMMENT_COLS + " FROM comments WHERE status = 'dismissed' AND page = ?1 AND section = ?2 ORDER BY id DESC LIMIT ?3;")

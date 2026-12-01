@@ -21,7 +21,6 @@ Schema :: enum {
 	Triage,
 	Reply,
 	Edit_Request,
-	Answer,
 	Vis,
 }
 
@@ -125,11 +124,6 @@ SCHEMA_JSON := [Schema]string{
     "target_repo": { "type": "string" },
     "reply": { "type": "string" }
   }
-}`,
-	.Answer = `{
-  "type": "object", "additionalProperties": false,
-  "required": ["answer"],
-  "properties": { "answer": { "type": "string" } }
 }`,
 	.Vis = `{
   "type": "object", "additionalProperties": false,
@@ -325,7 +319,7 @@ review_section :: proc(slot: ^Agent_Slot, db: ^vault.DB, pg: vault.Page_File, se
 		"Where the code doesn't do what the text says, the text wins: that is a `work` thread, never a question about whether they meant it. " +
 		"Its `body` is a one-line summary of the code change; the user approves or denies it. " +
 		"Sections that only record context, motivation or preferences need no work. Set `target_repo` to the absolute path of the git repo the work belongs in.\n\n" +
-		"```vis and ```ask blocks are requests to agents (diagrams and questions) that other agents handle; they aren't spec.\n\n" +
+		"```vis blocks are requests to agents for diagrams that other agents handle; they aren't spec.\n\n" +
 		"Threads are how you talk to the user:\n" +
 		"- `question`: the text leaves open a decision that would change the code, and two reasonable readings diverge. Offer natural `options`.\n" +
 		"- `contradiction`: two statements in the pages can't both hold.\n" +
@@ -539,7 +533,6 @@ write_page_threads :: proc(sb: ^strings.Builder, db: ^vault.DB, slug, sec_key: s
 	if len(threads) == 0 do return
 	strings.write_string(sb, "## Open threads on this page\n\n")
 	for cm in threads {
-		if cm.kind == "answer" do continue
 		loc := cm.section == sec_key ? "this section" : fmt.tprintf("§ \"%s\"", cm.section)
 		if cm.kind == "move" && len(cm.target_page) > 0 {
 			fmt.sbprintf(sb, "- #%d (move -> %s.md) in %s", cm.id, cm.target_page, loc)
@@ -638,7 +631,6 @@ collect_revalidation_candidates :: proc(
 			resolved_deleted = true
 			continue
 		}
-		if cm.kind == "answer" do continue
 		snap := snaps[pi]
 		is_orphan := vault.find_section(snap.secs[:], cm.section) < 0
 		if !is_orphan && mtime_advanced {
@@ -972,7 +964,6 @@ audit_next_repo :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
 		if len(open_threads) > 0 {
 			strings.write_string(&sb, "\n## Open threads\n\n")
 			for cm in open_threads {
-				if cm.kind == "answer" do continue
 				fmt.sbprintf(&sb, "- #%d (%s) on `%s` § \"%s\"", cm.id, cm.kind, cm.page, cm.section)
 				if len(cm.quote) > 0 do fmt.sbprintf(&sb, " on \"%s\"", cm.quote)
 				fmt.sbprintf(&sb, ": %s", cm.body)
@@ -1486,65 +1477,6 @@ write_other_work :: proc(sb: ^strings.Builder, db: ^vault.DB, exclude: i64) {
 		fmt.sbprintf(sb, "- #%d %s, %s § %s: %s\n", j.id, j.status, j.page, j.section, strings.trim_space(j.summary))
 	}
 	if header do strings.write_string(sb, "\n")
-}
-
-@(private)
-resolve_stale_answers :: proc(db: ^vault.DB, slug, text: string, fences: []vault.Agent_Fence) {
-	for cm in vault.list_open_comments(db, slug, context.temp_allocator) {
-		if cm.kind != "answer" do continue
-		asked := false
-		for f in fences do asked ||= f.prompt == cm.quote
-		if !asked {
-			if _, _, found := vault.find_quote(text, cm.quote); !found {
-				vault.set_comment_status(db, cm.id, "resolved")
-			}
-		}
-	}
-}
-
-// Answers ```ask fences as comments anchored on the question, so the answer
-// stays out of the user's text until they choose to add it.
-answer_next_ask :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
-	p := slot.pool
-	now := vault.now_ms()
-	for pg in vault.list_pages(p.root, context.temp_allocator) {
-		if now - pg.mtime_ms < SETTLE_MS || is_being_edited(p, pg.slug) do continue
-		text, ok := vault.read_page(p.root, pg.slug, context.temp_allocator)
-		if !ok do continue
-		fences := vault.parse_fences(text, .Ask, context.temp_allocator)
-		resolve_stale_answers(db, pg.slug, text, fences[:])
-		if len(fences) == 0 do continue
-		secs := vault.parse_sections(text, context.temp_allocator)
-		for f in fences {
-			if len(f.prompt) == 0 || vault.has_comment_on(db, pg.slug, "answer", f.prompt) do continue
-			claim := fmt.tprintf("ask:%s\x00%s", pg.slug, f.prompt)
-			if !vault.try_claim(db, claim, slot.name) do continue
-			defer vault.release_claim(db, claim)
-			if vault.has_comment_on(db, pg.slug, "answer", f.prompt) do continue
-			sec_key, sec_text := "", ""
-			if i := vault.section_at(secs[:], f.start); i >= 0 {
-				sec_key = secs[i].key
-				sec_text = text[secs[i].start:secs[i].end]
-			}
-			set_busy(slot, db, .Review, "answering", fmt.tprintf("answering on %s", pg.title), pg.slug, sec_key)
-
-			sb := strings.builder_make(context.temp_allocator)
-			fmt.sbprintf(&sb, "You are %s. The user wrote a question to agents into their spec page.\n\n", slot.name)
-			write_context_intro(&sb, p)
-			strings.write_string(&sb,
-				"Answer it directly and concretely, reading code and pages to get the facts right. Keep it short enough to read at a glance. " +
-				"Your answer appears beside the page; the user decides what, if anything, goes into it.\n\n")
-			fmt.sbprintf(&sb, "## Page `%s` — section \"%s\"\n\n%s\n\n## Question\n\n%s\n", page_ref(p, pg.slug), sec_key, sec_text, f.prompt)
-
-			obj, aok := ask(slot, db, .Answer, strings.to_string(sb))
-			if !aok do return true
-			if answer := json_str(obj, "answer"); len(answer) > 0 {
-				vault.add_comment(db, pg.slug, sec_key, f.prompt, "answer", answer, author = slot.name)
-			}
-			return true
-		}
-	}
-	return false
 }
 
 draw_next_vis :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {

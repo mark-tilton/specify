@@ -51,14 +51,9 @@ ranges_overlap :: proc(a0, a1, b0, b1: int) -> bool {
 }
 
 // The open thread on the page that the range would overlap, if any.
-// Answers to ```ask fences sit on the fence, outside the spec text, and never conflict.
 find_overlap :: proc(db: ^DB, text: string, secs: []Section, page: string, start, end: int, exclude: i64 = 0, allocator := context.allocator) -> (other: Comment, found: bool) {
-	asks := parse_fences(text, .Ask, context.temp_allocator)
-	outer: for cm in list_open_comments(db, page, context.temp_allocator) {
+	for cm in list_open_comments(db, page, context.temp_allocator) {
 		if cm.id == exclude do continue
-		if cm.kind == "answer" {
-			for f in asks do if f.prompt == cm.quote do continue outer
-		}
 		s, e, ok := thread_range(text, secs, cm.section, cm.quote)
 		if !ok do continue
 		if ranges_overlap(start, end, s, e) {

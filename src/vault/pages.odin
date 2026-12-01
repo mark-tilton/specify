@@ -26,7 +26,7 @@ Section :: struct {
 	end:     int, // exclusive
 }
 
-// A fenced block addressed to agents: ```vis asks for a diagram, ```ask for an answer.
+// A fenced block addressed to agents: ```vis asks for a diagram.
 Agent_Fence :: struct {
 	kind:         Fence_Kind,
 	start:        int, // byte offset of the opening ``` line
@@ -45,7 +45,6 @@ Line_Kind :: enum u8 {
 Fence_Kind :: enum u8 {
 	Code,
 	Vis,
-	Ask,
 }
 
 Line_Info :: struct {
@@ -118,7 +117,6 @@ scan_lines :: proc(text: string, allocator := context.allocator) -> [dynamic]Lin
 				in_fence = true
 				switch strings.trim_space(trimmed[3:]) {
 				case "vis": fence_kind = .Vis
-				case "ask": fence_kind = .Ask
 				case:       fence_kind = .Code
 				}
 			} else {

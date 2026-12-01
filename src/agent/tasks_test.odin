@@ -90,12 +90,17 @@ test_collect_revalidation_candidates :: proc(t: ^testing.T) {
 	cm_del, _ := vault.get_comment(db, c_deleted_page, context.temp_allocator)
 	testing.expect_value(t, cm_del.status, "resolved")
 
-	// Candidates should contain c_other_sec (not orphan) and c_orphan (orphan),
-	// skipping c_answer and c_just_reviewed.
-	testing.expect_value(t, len(cands), 2)
+	// Candidates should contain c_answer, c_other_sec (not orphan) and c_orphan (orphan),
+	// skipping c_just_reviewed.
+	testing.expect_value(t, len(cands), 3)
+	found_answer := false
 	found_other := false
 	found_orphan := false
 	for c in cands {
+		if c.cm.id == c_answer {
+			found_answer = true
+			testing.expect(t, !c.orphan)
+		}
 		if c.cm.id == c_other_sec {
 			found_other = true
 			testing.expect(t, !c.orphan)
@@ -104,17 +109,17 @@ test_collect_revalidation_candidates :: proc(t: ^testing.T) {
 			found_orphan = true
 			testing.expect(t, c.orphan)
 		}
-		testing.expect(t, c.cm.id != c_answer)
 		testing.expect(t, c.cm.id != c_just_reviewed)
 	}
+	testing.expect(t, found_answer)
 	testing.expect(t, found_other)
 	testing.expect(t, found_orphan)
 
 	// Case 2: page deleted without advancing max_mtime (prev_validated_at >= max_mtime)
-	// All open non-answer comments (including c_just_reviewed) should be candidates.
+	// All open comments (including c_just_reviewed) should be candidates.
 	cands2, resolved_deleted2 := collect_revalidation_candidates(db, snaps[:], page_idx, max_mtime, max_mtime)
 	testing.expect(t, !resolved_deleted2)
-	testing.expect_value(t, len(cands2), 3)
+	testing.expect_value(t, len(cands2), 4)
 }
 
 @(test)

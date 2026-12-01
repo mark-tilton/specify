@@ -2610,7 +2610,6 @@ line_color :: proc(vl: editor.Visual_Line) -> ui.Color {
 fence_color :: proc(kind: vault.Fence_Kind, alpha: f32, code: ui.Color) -> ui.Color {
 	switch kind {
 	case .Vis:  return ui.with_alpha(ui.COL_WAVE_AQUA, alpha)
-	case .Ask:  return ui.with_alpha(ui.COL_CARP_YELLOW, alpha)
 	case .Code: return code
 	}
 	return code
@@ -3714,7 +3713,6 @@ render_help_float :: proc(r: ^ui.Renderer, host: ^shared.Host_API) {
 		{"c{w e b 0 $ l c iw aw} C D x", "change / delete"},
 		{"dd  yy  p P  u  Ctrl+r", "line delete / yank / put, undo / redo"},
 		{"```vis + a description", "ask agents for a diagram of it"},
-		{"```ask + a question", "an agent answers it in the panel"},
 		{"]c / [c", "next / previous comment"},
 		{"Tab  or  <Space>t / <Space>T", "threads panel: focus / toggle"},
 		{"panel: y / n / 1-9 / a / r / x", "approve / reject / option / answer / reply / dismiss"},

@@ -60,11 +60,13 @@ test_code_fence_hides_headings :: proc(t: ^testing.T) {
 @(test)
 test_agent_fences :: proc(t: ^testing.T) {
 	text := "```ask\nWhy?\n```\n```vis\nflow\n```\n"
-	asks := parse_fences(text, .Ask, context.temp_allocator)
-	testing.expect_value(t, len(asks), 1)
-	testing.expect_value(t, asks[0].prompt, "Why?")
-	testing.expect_value(t, len(parse_fences(text, .Vis, context.temp_allocator)), 1)
-	testing.expect_value(t, len(parse_fences("```\ncode\n```\n", .Ask, context.temp_allocator)), 0)
+	vis := parse_fences(text, .Vis, context.temp_allocator)
+	testing.expect_value(t, len(vis), 1)
+	testing.expect_value(t, vis[0].prompt, "flow")
+	lines := scan_lines(text, context.temp_allocator)
+	testing.expect_value(t, lines[0].fence, Fence_Kind.Code)
+	testing.expect_value(t, lines[1].fence, Fence_Kind.Code)
+	testing.expect_value(t, len(parse_fences("```\ncode\n```\n", .Vis, context.temp_allocator)), 0)
 }
 
 @(test)
