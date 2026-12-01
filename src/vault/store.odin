@@ -644,7 +644,7 @@ mark_worked :: proc(db: ^DB, page, section, text: string) {
 
 // Forgets review progress so every section is reviewed again.
 reset_reviews :: proc(db: ^DB) {
-	_ = exec_sql(db, "UPDATE sections SET reviewed_text = '', reviewed_at = 0; DELETE FROM kv WHERE key IN ('comments_validated_hash', 'comments_validated_at');")
+	_ = exec_sql(db, "UPDATE sections SET reviewed_text = '', reviewed_at = 0; DELETE FROM kv WHERE key IN ('comments_validated_hash', 'comments_validated_at') OR key LIKE 'code_audit:%';")
 }
 
 // --- jobs ---

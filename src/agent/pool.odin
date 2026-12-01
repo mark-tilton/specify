@@ -15,8 +15,9 @@ import vault "specify:vault"
 
 // A pool of named spec agents. Each spec agent loops over the spec work the vault needs,
 // in priority order: answer comment replies, triage raw reports, answer ask blocks, review
-// settled sections, and draw vis diagrams. Queued work jobs are dispatched to separate
-// work-agent threads spawned by spec agents, so spec agents are never blocked by pending work.
+// settled sections, draw vis diagrams, and audit project repos for undocumented features.
+// Queued work jobs are dispatched to separate work-agent threads spawned by spec agents,
+// so spec agents are never blocked by pending work.
 
 MAX_AGENTS  :: 8
 AGENT_MODEL :: "gemini-4-neon-medium"
@@ -312,7 +313,8 @@ agent_main :: proc(slot: ^Agent_Slot) {
 			triage_report(slot, db) ||
 			answer_next_ask(slot, db) ||
 			review_next_section(slot, db) ||
-			draw_next_vis(slot, db)
+			draw_next_vis(slot, db) ||
+			audit_next_repo(slot, db)
 		if did {
 			set_idle(slot, db)
 			push_ui_wakeup()

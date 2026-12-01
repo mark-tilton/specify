@@ -1,8 +1,10 @@
 package specify_agent
 
+import "base:runtime"
 import "core:encoding/json"
 import "core:fmt"
 import "core:os"
+import "core:path/filepath"
 import "core:slice"
 import "core:strconv"
 import "core:strings"
@@ -14,6 +16,7 @@ import vault "specify:vault"
 Schema :: enum {
 	Review,
 	Revalidate,
+	Code_Audit,
 	Triage,
 	Reply,
 	Edit_Request,
@@ -61,6 +64,24 @@ SCHEMA_JSON := [Schema]string{
       "properties": {
         "id": { "type": "integer" },
         "section": { "type": "string" }
+      } } }
+  }
+}`,
+	.Code_Audit = `{
+  "type": "object", "additionalProperties": false,
+  "required": ["findings"],
+  "properties": {
+    "findings": { "type": "array", "items": {
+      "type": "object", "additionalProperties": false,
+      "required": ["thread", "page", "section", "quote", "kind", "body", "options"],
+      "properties": {
+        "thread": { "type": "integer" },
+        "page": { "type": "string" },
+        "section": { "type": "string" },
+        "quote": { "type": "string" },
+        "kind": { "type": "string", "enum": ["note", "edit", "question"] },
+        "body": { "type": "string" },
+        "options": { "type": "array", "items": { "type": "string" } }
       } } }
   }
 }`,
@@ -350,6 +371,9 @@ review_section :: proc(slot: ^Agent_Slot, db: ^vault.DB, pg: vault.Page_File, se
 	vault.mark_reviewed(db, pg.slug, sec.key, sec_text)
 
 	repo := json_str(obj, "target_repo")
+	if r, rok := resolve_repo(repo); rok {
+		vault.kv_set(db, fmt.tprintf("page_repo:%s", pg.slug), r)
+	}
 	items, _ := obj["threads"].(json.Array)
 	conflicts := apply_threads(db, p.root, pg.slug, sec.key, st.worked_text, repo, slot.name, items, obj["notes"])
 	if len(conflicts) == 0 do return
@@ -743,6 +767,247 @@ revalidate_comments :: proc(slot: ^Agent_Slot, db: ^vault.DB, pages: []vault.Pag
 	vault.kv_set(db, "comments_validated_hash", spec_hash)
 	vault.kv_set(db, "comments_validated_at", fmt.tprintf("%d", max_mtime))
 	return true
+}
+
+// --- code audit ---
+
+@(private)
+default_repos_dir :: proc(allocator := context.temp_allocator) -> string {
+	home := os.get_env("HOME", context.temp_allocator)
+	if len(home) == 0 do return ""
+	return fmt.aprintf("%s/repos", clean_dir_path(home), allocator = allocator)
+}
+
+@(private)
+repo_head_rev :: proc(repo: string, stop_flag: ^bool, allocator := context.temp_allocator) -> (rev: string, cancelled: bool, ok: bool) {
+	out, _, code, was_cancelled, ran := run_cmd_cancelable(repo, stop_flag, []string{"git", "rev-parse", "HEAD"}, context.temp_allocator)
+	if was_cancelled do return "", true, false
+	if !ran || code != 0 do return "", false, false
+	trimmed := strings.trim_space(out)
+	if len(trimmed) == 0 do return "", false, false
+	return strings.clone(trimmed, allocator), false, true
+}
+
+// Collects distinct git repositories associated with the vault's spec pages.
+@(private)
+collect_audit_repos :: proc(p: ^Pool, db: ^vault.DB, pages: []vault.Page_File, repos_dir := "", allocator := context.temp_allocator) -> [dynamic]string {
+	repos := make([dynamic]string, 0, 4, allocator)
+	seen := make(map[string]bool, 8, context.temp_allocator)
+
+	add_repo :: proc(repos: ^[dynamic]string, seen: ^map[string]bool, cand: string, allocator: runtime.Allocator) {
+		r, ok := resolve_repo(cand)
+		if !ok || seen[r] do return
+		seen[r] = true
+		append(repos, strings.clone(r, allocator))
+	}
+
+	add_repo(&repos, &seen, p.repo_root, allocator)
+	for j in vault.list_jobs(db, 200, context.temp_allocator) {
+		add_repo(&repos, &seen, j.target_repo, allocator)
+	}
+	for pg in pages {
+		if r, found := vault.kv_get(db, fmt.tprintf("page_repo:%s", pg.slug), context.temp_allocator); found {
+			add_repo(&repos, &seen, r, allocator)
+		}
+		if len(repos_dir) > 0 {
+			add_repo(&repos, &seen, fmt.tprintf("%s/%s", clean_dir_path(repos_dir), pg.slug), allocator)
+		}
+	}
+	slice.sort(repos[:])
+	return repos
+}
+
+// Opens or merges code-audit findings as threads anchored to the spec section/quote where each feature belongs.
+@(private)
+apply_code_audit_result :: proc(db: ^vault.DB, root: string, author: string, obj: json.Object) -> int {
+	items, is_arr := obj["findings"].(json.Array)
+	if !is_arr do return 0
+	applied := 0
+	for v in items {
+		f, is_obj := v.(json.Object)
+		if !is_obj do continue
+		slug := json_str(f, "page")
+		sec_key := json_str(f, "section")
+		quote := json_str(f, "quote")
+		kind := json_str(f, "kind")
+		body := json_str(f, "body")
+		if len(slug) == 0 || len(body) == 0 do continue
+		if kind != "note" && kind != "edit" && kind != "question" do continue
+
+		text, ok := vault.read_page(root, slug, context.temp_allocator)
+		if !ok do continue
+		secs := vault.parse_sections(text, context.temp_allocator)
+		si := vault.find_section(secs[:], sec_key)
+		if len(quote) > 0 {
+			if si >= 0 && strings.contains(text[secs[si].start:secs[si].end], quote) {
+				// Anchor matches the named section directly.
+			} else if pos, _, found := vault.find_quote(text, quote); found {
+				if ni := vault.section_at(secs[:], pos); ni >= 0 {
+					sec_key = secs[ni].key
+					si = ni
+				}
+			} else if si >= 0 {
+				quote = ""
+			} else {
+				continue
+			}
+		} else if si < 0 {
+			continue
+		}
+
+		opts := json_strs(f, "options")
+		if kind == "edit" {
+			first := ""
+			if arr, arr_ok := f["options"].(json.Array); arr_ok && len(arr) > 0 {
+				first = strings.trim_space(arr[0].(json.String) or_else "")
+			}
+			if len(first) == 0 || (len(quote) > 0 && first == strings.trim_space(quote)) {
+				kind = "note"
+				opts = ""
+			} else {
+				opts = first
+			}
+		}
+
+		t := vault.Thread{
+			page    = slug,
+			section = sec_key,
+			quote   = quote,
+			kind    = kind,
+			body    = body,
+			options = opts,
+			author  = author,
+		}
+
+		if id, id_ok := json_int(f["thread"]); id_ok && id > 0 {
+			if cur, cur_ok := vault.get_comment(db, id, context.temp_allocator); cur_ok && cur.status == "open" && cur.page == slug && cur.section == sec_key {
+				if cur.awaiting_agent || vault.is_locked(cur) || cur.kind == "work" {
+					reply_body := len(opts) > 0 ? fmt.tprintf("%s\n%s", body, opts) : body
+					vault.add_reply(db, cur.id, author, "agent", reply_body)
+				} else {
+					conflict, _ := vault.update_thread(db, text, secs[:], cur.id, t, context.temp_allocator)
+					if conflict != .None {
+						reply_body := len(opts) > 0 ? fmt.tprintf("%s\n%s", body, opts) : body
+						vault.add_reply(db, cur.id, author, "agent", reply_body)
+					}
+				}
+				applied += 1
+				continue
+			}
+		}
+
+		if cid, _, _ := post_or_join(db, text, secs[:], t); cid > 0 {
+			applied += 1
+		}
+	}
+	return applied
+}
+
+// Inspects project repositories for implemented features missing from the spec and flags
+// the spec section/quote where each feature belongs.
+audit_next_repo :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
+	p := slot.pool
+	now := vault.now_ms()
+	pages := vault.list_pages(p.root, context.temp_allocator)
+	if len(pages) == 0 do return false
+	for pg in pages {
+		if now - pg.mtime_ms < SETTLE_MS || is_being_edited(p, pg.slug) do return false
+	}
+
+	repos := collect_audit_repos(p, db, pages[:], default_repos_dir())
+	for repo in repos {
+		head_rev, cancelled, head_ok := repo_head_rev(repo, &slot.stop_flag)
+		if cancelled do return false
+		if !head_ok || len(head_rev) == 0 do continue
+
+		audit_key := fmt.tprintf("code_audit:%s", repo)
+		prev_rev, _ := vault.kv_get(db, audit_key, context.temp_allocator)
+		if prev_rev == head_rev do continue
+
+		claim := fmt.tprintf("audit:%s", repo)
+		if !vault.try_claim(db, claim, slot.name) do continue
+		defer vault.release_claim(db, claim)
+
+		prev_rev, _ = vault.kv_get(db, audit_key, context.temp_allocator)
+		if prev_rev == head_rev do continue
+
+		snaps, _, _, _, snap_ok := build_spec_snapshots(p.root, pages[:])
+		if !snap_ok do return false
+
+		set_busy(slot, db, .Review, "auditing", fmt.tprintf("auditing %s", filepath.base(repo)))
+
+		sb := strings.builder_make(context.temp_allocator)
+		fmt.sbprintf(&sb, "You are %s, auditing a project repository to find implemented features that are not yet documented in the user's spec pages.\n\n", slot.name)
+		write_context_intro(&sb, p)
+		strings.write_string(&sb,
+			"Inspect the repository below and compare its user-facing features and behaviors against the spec pages.\n" +
+			"- Flag meaningful features that exist in the code but aren't documented in the spec yet, anchoring each finding to the page, section, and quote where it belongs.\n" +
+			"- Ignore internal implementation details, low-level helpers, test scaffolding, build plumbing, or anything already covered by the spec, open threads, dismissed threads, or \"Other work\" below.\n" +
+			"- For each finding:\n" +
+			"  - Set `page` to the page slug and `section` to an exact section key from the list below.\n" +
+			"  - Set `quote` to an exact verbatim substring from that section where the feature fits nearby (or \"\" to anchor to the section as a whole).\n" +
+			"  - Choose `kind`:\n" +
+			"    - `edit`: propose a concise, natural spec addition or update in `options` (one replacement string for `quote`, or text to append to the section when `quote` is empty) so the user can approve with y/n.\n" +
+			"    - `note`: flag where the undocumented feature belongs and briefly explain what the code does, letting the user decide how to write it (leave `options` as []).\n" +
+			"    - `question`: when it's unclear whether the undocumented feature should be documented or removed/changed (include `options` when helpful).\n" +
+			"  - Write a concise `body` describing the feature in the code and why it belongs there.\n" +
+			"- Combine similar notes into a single thread: before opening a new thread, check the open threads below and ask \"Is there a thread related to this already?\" " +
+			"If a related unlocked thread already exists in that section, set `thread` to its id and write the merged `body` instead of opening a new one; otherwise set `thread` to 0.\n" +
+			"- If everything meaningful in the repo is already documented (or this repo has no matching spec pages), return `{\"findings\": []}`.\n\n")
+		fmt.sbprintf(&sb, "## Repository to audit\n\n`%s` (HEAD `%s`)\n", repo, head_rev)
+		if len(prev_rev) > 0 {
+			fmt.sbprintf(&sb, "Previously audited at `%s`; focus on newly added or still-undocumented features.\n", prev_rev)
+		}
+		strings.write_string(&sb, "\n## Spec pages and sections\n\n")
+		for s in snaps {
+			fmt.sbprintf(&sb, "- `%s` (`%s`): ", s.pg.slug, page_ref(p, s.pg.slug))
+			for sec, i in s.secs {
+				if i > 0 do strings.write_string(&sb, ", ")
+				fmt.sbprintf(&sb, "\"%s\"", sec.key)
+			}
+			strings.write_byte(&sb, '\n')
+		}
+		open_threads := vault.list_open_comments(db, "", context.temp_allocator)
+		if len(open_threads) > 0 {
+			strings.write_string(&sb, "\n## Open threads\n\n")
+			for cm in open_threads {
+				if cm.kind == "answer" do continue
+				fmt.sbprintf(&sb, "- #%d (%s) on `%s` § \"%s\"", cm.id, cm.kind, cm.page, cm.section)
+				if len(cm.quote) > 0 do fmt.sbprintf(&sb, " on \"%s\"", cm.quote)
+				fmt.sbprintf(&sb, ": %s", cm.body)
+				if vault.is_locked(cm) || cm.awaiting_agent {
+					strings.write_string(&sb, " [locked]")
+				}
+				strings.write_byte(&sb, '\n')
+			}
+		}
+		strings.write_byte(&sb, '\n')
+		write_other_work(&sb, db, 0)
+
+		dismissed_count := 0
+		for s in snaps {
+			if dismissed_count >= 30 do break
+			for sec in s.secs {
+				if dismissed_count >= 30 do break
+				for cm in vault.list_dismissed_comments(db, s.pg.slug, sec.key, 5, context.temp_allocator) {
+					if dismissed_count == 0 {
+						strings.write_string(&sb, "## Threads the user dismissed or denied (don't raise these again)\n\n")
+					}
+					fmt.sbprintf(&sb, "- (%s) `%s` § \"%s\": %s\n", cm.kind, cm.page, cm.section, cm.body)
+					dismissed_count += 1
+					if dismissed_count >= 30 do break
+				}
+			}
+		}
+
+		obj, ok := ask(slot, db, .Code_Audit, strings.to_string(sb))
+		if !ok do return false
+
+		apply_code_audit_result(db, p.root, slot.name, obj)
+		vault.kv_set(db, audit_key, head_rev)
+		return true
+	}
+	return false
 }
 
 // --- replies & comment answers ---

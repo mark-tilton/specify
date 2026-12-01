@@ -805,3 +805,218 @@ test_apply_work_decisions_as_edit_requests :: proc(t: ^testing.T) {
 	testing.expect_value(t, fb_cms[0].body, "Fallback without replacement field.")
 	testing.expect_value(t, fb_cms[0].options, "Fallback without replacement field.")
 }
+
+@(test)
+test_collect_audit_repos :: proc(t: ^testing.T) {
+	root := test_temp_root(t)
+	defer os.remove_all(root)
+
+	db, ok := vault.open(vault.state_db_path(root, context.temp_allocator))
+	testing.expect(t, ok)
+	defer vault.close(db)
+
+	repos_dir := fmt.tprintf("%s/repos", root)
+	repo_self := fmt.tprintf("%s/specify", repos_dir)
+	repo_job := fmt.tprintf("%s/from_job", root)
+	repo_kv := fmt.tprintf("%s/from_kv", root)
+	repo_slug := fmt.tprintf("%s/alpha", repos_dir)
+	not_a_repo := fmt.tprintf("%s/beta", repos_dir)
+
+	_ = os.make_directory_all(fmt.tprintf("%s/.git", repo_self))
+	_ = os.make_directory_all(fmt.tprintf("%s/.git", repo_job))
+	_ = os.make_directory_all(fmt.tprintf("%s/.git", repo_kv))
+	_ = os.make_directory_all(fmt.tprintf("%s/.git", repo_slug))
+	_ = os.make_directory_all(not_a_repo)
+
+	testing.expect(t, vault.write_page(root, "alpha", "# Alpha\n\n## Intro\nHello.\n"))
+	testing.expect(t, vault.write_page(root, "beta", "# Beta\n\n## Intro\nWorld.\n"))
+	_ = vault.enqueue_job(db, "alpha", "Alpha > Intro", "Hello.", "", "do work", repo_job, status = "proposed")
+	// Duplicate entry in jobs should be deduplicated.
+	_ = vault.enqueue_job(db, "alpha", "Alpha > Intro", "Hello.", "", "do more", repo_self, status = "proposed")
+	vault.kv_set(db, "page_repo:beta", repo_kv)
+
+	p := Pool{root = root, repo_root = repo_self}
+	pages := vault.list_pages(root, context.temp_allocator)
+	got := collect_audit_repos(&p, db, pages[:], repos_dir, context.temp_allocator)
+	testing.expect_value(t, len(got), 4)
+
+	has_self, has_job, has_kv, has_slug := false, false, false, false
+	for r in got {
+		switch r {
+		case repo_self: has_self = true
+		case repo_job:  has_job = true
+		case repo_kv:   has_kv = true
+		case repo_slug: has_slug = true
+		}
+	}
+	testing.expect(t, has_self)
+	testing.expect(t, has_job)
+	testing.expect(t, has_kv)
+	testing.expect(t, has_slug)
+}
+
+@(test)
+test_apply_code_audit_result :: proc(t: ^testing.T) {
+	root := test_temp_root(t)
+	defer os.remove_all(root)
+
+	db, ok := vault.open(vault.state_db_path(root, context.temp_allocator))
+	testing.expect(t, ok)
+	defer vault.close(db)
+
+	testing.expect(t, vault.write_page(root, "spec",
+		"# Spec\n\n## Editor\nNormal mode supports basic motions.\nSearch highlights matches.\n\n## Threads\nComments appear in the sidebar.\nExisting note line.\nWork line.\n"))
+
+	// Existing unlocked note to merge into, and existing running work thread to protect.
+	existing_id := vault.add_comment(db, "spec", "Spec > Threads", "Existing note line.", "note", "Initial note")
+	j_id := vault.enqueue_job(db, "spec", "Spec > Threads", "", "", "implement work", "/tmp/repo", status = "running")
+	work_id := vault.add_comment(db, "spec", "Spec > Threads", "Work line.", "work", "implement work", job_id = j_id)
+
+	raw := fmt.tprintf(`{{
+		"findings": [
+			{{
+				"thread": 0,
+				"page": "spec",
+				"section": "Spec > Editor",
+				"quote": "Normal mode supports basic motions.",
+				"kind": "edit",
+				"body": "Code also implements visual mode (v/V).",
+				"options": ["Normal mode supports basic motions, and visual mode (v/V) supports selections."]
+			}},
+			{{
+				"thread": 0,
+				"page": "spec",
+				"section": "Spec > Threads",
+				"quote": "Search highlights matches.",
+				"kind": "note",
+				"body": "Search also supports n/N cycling.",
+				"options": []
+			}},
+			{{
+				"thread": 0,
+				"page": "spec",
+				"section": "Spec > Threads",
+				"quote": "Quote not in section",
+				"kind": "question",
+				"body": "Should debug overlay stay?",
+				"options": ["Keep and document", "Remove"]
+			}},
+			{{
+				"thread": 0,
+				"page": "spec",
+				"section": "Spec > Editor",
+				"quote": "Normal mode supports basic motions.",
+				"kind": "note",
+				"body": "Overlaps the edit above and joins as a reply.",
+				"options": []
+			}},
+			{{
+				"thread": 0,
+				"page": "spec",
+				"section": "Spec > Threads",
+				"quote": "Comments appear in the sidebar.",
+				"kind": "edit",
+				"body": "Edit with empty options degrades to note.",
+				"options": []
+			}},
+			{{
+				"thread": %d,
+				"page": "spec",
+				"section": "Spec > Threads",
+				"quote": "Existing note line.",
+				"kind": "note",
+				"body": "Merged note with undocumented code feature.",
+				"options": []
+			}},
+			{{
+				"thread": %d,
+				"page": "spec",
+				"section": "Spec > Threads",
+				"quote": "Work line.",
+				"kind": "note",
+				"body": "Related undocumented helper.",
+				"options": []
+			}},
+			{{
+				"thread": 0,
+				"page": "missing_page",
+				"section": "Spec > Editor",
+				"quote": "",
+				"kind": "note",
+				"body": "Should be ignored.",
+				"options": []
+			}},
+			{{
+				"thread": 0,
+				"page": "spec",
+				"section": "Spec > Missing",
+				"quote": "",
+				"kind": "note",
+				"body": "Should also be ignored.",
+				"options": []
+			}}
+		]
+	}}`, existing_id, work_id)
+
+	parsed, perr := json.parse_string(raw, allocator = context.temp_allocator)
+	testing.expect(t, perr == .None)
+
+	applied := apply_code_audit_result(db, root, "Clara", parsed.(json.Object))
+	testing.expect_value(t, applied, 7)
+
+	// 1. Editor section should have the edit thread (with the overlapping note joined as a reply)
+	//    and the auto-reanchored note on "Search highlights matches.".
+	ed_cms := vault.list_section_comments(db, "spec", "Spec > Editor", context.temp_allocator)
+	testing.expect_value(t, len(ed_cms), 2)
+	saw_edit, saw_reanchored := false, false
+	for cm in ed_cms {
+		if cm.quote == "Normal mode supports basic motions." {
+			saw_edit = true
+			testing.expect_value(t, cm.kind, "edit")
+			testing.expect_value(t, cm.options, "Normal mode supports basic motions, and visual mode (v/V) supports selections.")
+			replies := vault.list_replies(db, cm.id, context.temp_allocator)
+			testing.expect_value(t, len(replies), 1)
+			testing.expect_value(t, replies[0].body, "Overlaps the edit above and joins as a reply.")
+		} else if cm.quote == "Search highlights matches." {
+			saw_reanchored = true
+			testing.expect_value(t, cm.kind, "note")
+		}
+	}
+	testing.expect(t, saw_edit && saw_reanchored)
+
+	// 2. Existing unlocked note was merged in place.
+	merged, _ := vault.get_comment(db, existing_id, context.temp_allocator)
+	testing.expect_value(t, merged.body, "Merged note with undocumented code feature.")
+
+	// 3. Running work thread was NOT overwritten; finding was added as a reply.
+	wcm, _ := vault.get_comment(db, work_id, context.temp_allocator)
+	testing.expect_value(t, wcm.kind, "work")
+	testing.expect_value(t, wcm.body, "implement work")
+	wreplies := vault.list_replies(db, work_id, context.temp_allocator)
+	testing.expect_value(t, len(wreplies), 1)
+	testing.expect_value(t, wreplies[0].body, "Related undocumented helper.")
+
+	// 4. Threads section has: existing_id, work_id, section-level question (fallback from missing quote),
+	//    and degraded note (edit with empty options).
+	th_cms := vault.list_section_comments(db, "spec", "Spec > Threads", context.temp_allocator)
+	testing.expect_value(t, len(th_cms), 4)
+	saw_question, saw_degraded := false, false
+	for cm in th_cms {
+		if cm.kind == "question" && cm.quote == "" {
+			saw_question = true
+			testing.expect_value(t, cm.options, "Keep and document\nRemove")
+		}
+		if cm.quote == "Comments appear in the sidebar." {
+			saw_degraded = true
+			testing.expect_value(t, cm.kind, "note")
+			testing.expect_value(t, cm.options, "")
+		}
+	}
+	testing.expect(t, saw_question && saw_degraded)
+
+	// 5. reset_reviews clears code_audit:* kv entries.
+	vault.kv_set(db, "code_audit:/tmp/repo", "abc123")
+	vault.reset_reviews(db)
+	_, still_set := vault.kv_get(db, "code_audit:/tmp/repo", context.temp_allocator)
+	testing.expect(t, !still_set)
+}
