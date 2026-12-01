@@ -699,8 +699,9 @@ run_job :: proc(slot: ^Work_Slot, db: ^vault.DB, job: vault.Job) {
 
 	msg := fmt.tprintf("%s: %s\n\n%s\n\nSpec: %s § %s", title, len(job.section) > 0 ? job.section : "intro", summary, page_ref(p, job.page), job.section)
 	// Other work may land first. When this branch no longer merges or builds on top of
-	// it, the agent integrates the new code in its worktree and the landing is retried.
-	for attempt := 0; ; attempt += 1 {
+	// it, the agent integrates the new code in its worktree and the landing is retried,
+	// until it lands, the agent can't integrate, or the user stops it.
+	for {
 		result, detail := land_work_worktree(p, slot.name, &slot.stop_flag, job.target_repo, is_specify, wt, branch, msg)
 		switch result {
 		case .Landed:
@@ -713,10 +714,6 @@ run_job :: proc(slot: ^Work_Slot, db: ^vault.DB, job: vault.Job) {
 			return
 		case .Conflict, .Build_Failed:
 			preserve = true
-			if attempt == 2 {
-				fail_job(db, job, slot.name, fmt.tprintf("still couldn't land after integrating newer code twice; branch `%s` kept", branch))
-				return
-			}
 			if ok, why := integrate_and_fix(slot, db, job, wt, msg, result, detail); !ok {
 				if why == "cancelled" {
 					preserve = !stop_or_requeue_job(slot, db, job)
