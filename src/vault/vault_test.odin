@@ -583,3 +583,60 @@ test_agent_comment_id_and_migration :: proc(t: ^testing.T) {
 	agents = list_agents(db, context.temp_allocator)
 	testing.expect_value(t, agents[0].comment_id, i64(0))
 }
+
+@(test)
+test_finish_and_abandon_vis :: proc(t: ^testing.T) {
+	root := temp_root(t)
+	defer os.remove_all(root)
+	db, ok := open(state_db_path(root, context.temp_allocator))
+	testing.expect(t, ok)
+	defer close(db)
+
+	key := vis_key("p", "flow", "sec", context.temp_allocator)
+	testing.expect(t, claim_vis(db, key, "p", "flow"))
+	v0, ok0 := get_vis(db, key, context.temp_allocator)
+	testing.expect(t, ok0)
+	claim1 := v0.updated_at
+
+	// Matching claim_ts finishes the pending draw.
+	testing.expect(t, finish_vis(db, key, "A -> B", "ready", claim1))
+	v1, _ := get_vis(db, key, context.temp_allocator)
+	testing.expect_value(t, v1.status, "ready")
+	testing.expect_value(t, v1.source, "A -> B")
+	testing.expect(t, v1.updated_at > claim1)
+
+	// A stale finish with the old claim_ts cannot overwrite a ready render.
+	testing.expect(t, !finish_vis(db, key, "OLD -> RENDER", "ready", claim1))
+	v1_after, _ := get_vis(db, key, context.temp_allocator)
+	testing.expect_value(t, v1_after.source, "A -> B")
+
+	// Mark stale and re-claim; claim_stale_vis advances updated_at monotonically.
+	mark_page_vis_stale(db, "p")
+	testing.expect(t, claim_stale_vis(db, key))
+	v2, _ := get_vis(db, key, context.temp_allocator)
+	claim2 := v2.updated_at
+	testing.expect(t, claim2 > v1.updated_at)
+
+	// Stale claim1 cannot finish or abandon claim2.
+	testing.expect(t, !finish_vis(db, key, "STALE", "ready", claim1))
+	abandon_vis(db, key, claim1)
+	v2_check, _ := get_vis(db, key, context.temp_allocator)
+	testing.expect_value(t, v2_check.status, "pending")
+	testing.expect_value(t, v2_check.source, "A -> B")
+
+	// Abandoning a redrawing row with matching claim_ts reverts it to stale without clearing source.
+	abandon_vis(db, key, claim2)
+	v3, _ := get_vis(db, key, context.temp_allocator)
+	testing.expect_value(t, v3.status, "stale")
+	testing.expect_value(t, v3.source, "A -> B")
+	testing.expect_value(t, v3.updated_at, claim2)
+
+	// Abandoning an empty pending row deletes it so a future draw can claim it.
+	key2 := vis_key("p", "flow2", "sec", context.temp_allocator)
+	testing.expect(t, claim_vis(db, key2, "p", "flow2"))
+	v4, ok4 := get_vis(db, key2, context.temp_allocator)
+	testing.expect(t, ok4)
+	abandon_vis(db, key2, v4.updated_at)
+	_, still_exists := get_vis(db, key2, context.temp_allocator)
+	testing.expect(t, !still_exists)
+}

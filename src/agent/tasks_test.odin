@@ -4,6 +4,7 @@ import "core:encoding/json"
 import "core:fmt"
 import "core:os"
 import "core:testing"
+import "core:time"
 
 import vault "specify:vault"
 
@@ -1049,4 +1050,88 @@ test_edit_does_not_fold_work :: proc(t: ^testing.T) {
 	work, _ := vault.get_comment(db, wid, context.temp_allocator)
 	testing.expect_value(t, work.status, "open")
 	testing.expect_value(t, work.job_status, "queued")
+}
+
+@(test)
+test_draw_next_vis_settle_and_claim_lock :: proc(t: ^testing.T) {
+	root := test_temp_root(t)
+	defer os.remove_all(root)
+	db, ok := vault.open(vault.state_db_path(root, context.temp_allocator))
+	testing.expect(t, ok)
+	defer vault.close(db)
+
+	page_text := "# Spec\n\n## Visualizations\nDraw this:\n```vis\nA flowchart\n```\n"
+	testing.expect(t, vault.write_page(root, "spec", page_text))
+
+	p := Pool{root = root}
+	slot := Agent_Slot{pool = &p, name = "Marco"}
+
+	// 1. Freshly edited page has not settled (< SETTLE_MS) -> draw_next_vis skips it.
+	testing.expect(t, !draw_next_vis(&slot, db))
+	secs := vault.parse_sections(page_text, context.temp_allocator)
+	si := vault.find_section(secs[:], "Spec > Visualizations")
+	testing.expect(t, si >= 0)
+	sec_text := page_text[secs[si].start:secs[si].end]
+	key := vault.vis_key("spec", "A flowchart", sec_text, context.temp_allocator)
+	_, has_unsettled := vault.get_vis(db, key, context.temp_allocator)
+	testing.expect(t, !has_unsettled)
+
+	// 2. Backdate mtime past SETTLE_MS, but hold the per-vis claim lock as another agent.
+	old_time := time.time_add(time.now(), -time.Duration(SETTLE_MS + 5_000) * time.Millisecond)
+	testing.expect(t, os.chtimes(vault.page_path(root, "spec", context.temp_allocator), old_time, old_time) == nil)
+
+	claim := vis_claim_key("spec", "Spec > Visualizations", 0, context.temp_allocator)
+	testing.expect(t, vault.try_claim(db, claim, "Clara"))
+	defer vault.release_claim(db, claim)
+
+	// Marco must skip the claimed vis block without inserting a pending vis row.
+	testing.expect(t, !draw_next_vis(&slot, db))
+	_, has_claimed := vault.get_vis(db, key, context.temp_allocator)
+	testing.expect(t, !has_claimed)
+}
+
+@(test)
+test_commit_vis_draw_guards_against_stale_overwrite :: proc(t: ^testing.T) {
+	root := test_temp_root(t)
+	defer os.remove_all(root)
+	db, ok := vault.open(vault.state_db_path(root, context.temp_allocator))
+	testing.expect(t, ok)
+	defer vault.close(db)
+
+	page_v1 := "# Spec\n\n## Visualizations\nVersion 1.\n```vis\nAgent flow\n```\n"
+	testing.expect(t, vault.write_page(root, "spec", page_v1))
+	secs1 := vault.parse_sections(page_v1, context.temp_allocator)
+	sec1 := page_v1[secs1[vault.find_section(secs1[:], "Spec > Visualizations")].start:secs1[vault.find_section(secs1[:], "Spec > Visualizations")].end]
+	key1 := vault.vis_key("spec", "Agent flow", sec1, context.temp_allocator)
+
+	testing.expect(t, vault.claim_vis(db, key1, "spec", "Agent flow"))
+	v1_row, _ := vault.get_vis(db, key1, context.temp_allocator)
+	claim1 := v1_row.updated_at
+
+	// While key1 is in flight, the page is edited (key2) and a newer render for key2 completes.
+	page_v2 := "# Spec\n\n## Diagrams\nVersion 2.\n```vis\nAgent flow\n```\n"
+	testing.expect(t, vault.write_page(root, "spec", page_v2))
+	secs2 := vault.parse_sections(page_v2, context.temp_allocator)
+	sec2 := page_v2[secs2[vault.find_section(secs2[:], "Spec > Diagrams")].start:secs2[vault.find_section(secs2[:], "Spec > Diagrams")].end]
+	key2 := vault.vis_key("spec", "Agent flow", sec2, context.temp_allocator)
+
+	testing.expect(t, vault.claim_vis(db, key2, "spec", "Agent flow"))
+	v2_row, _ := vault.get_vis(db, key2, context.temp_allocator)
+	testing.expect(t, commit_vis_draw(db, root, "spec", key2, "New -> Flow", "ready", v2_row.updated_at))
+
+	// Now the stale in-flight draw for key1 finishes: it must be discarded and must not
+	// supersede key2 as the latest render for the prompt.
+	testing.expect(t, !commit_vis_draw(db, root, "spec", key1, "Stale -> Flow", "ready", claim1))
+	_, key1_exists := vault.get_vis(db, key1, context.temp_allocator)
+	testing.expect(t, !key1_exists)
+
+	latest, lok := vault.get_latest_vis_for_prompt(db, "spec", "Agent flow", context.temp_allocator)
+	testing.expect(t, lok)
+	testing.expect_value(t, latest.key, key2)
+	testing.expect_value(t, latest.source, "New -> Flow")
+
+	// Even for the current key2, a second stale commit with the old claim_ts must not overwrite.
+	testing.expect(t, !commit_vis_draw(db, root, "spec", key2, "Overwritten -> Flow", "ready", v2_row.updated_at))
+	v2_after, _ := vault.get_vis(db, key2, context.temp_allocator)
+	testing.expect_value(t, v2_after.source, "New -> Flow")
 }

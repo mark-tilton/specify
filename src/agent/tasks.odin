@@ -1488,25 +1488,71 @@ write_other_work :: proc(sb: ^strings.Builder, db: ^vault.DB, exclude: i64) {
 	if header do strings.write_string(sb, "\n")
 }
 
+@(private)
+vis_claim_key :: proc(page, sec_key: string, fence_idx: int, allocator := context.temp_allocator) -> string {
+	return fmt.aprintf("vis:%s:%d:%s", page, fence_idx, sec_key, allocator = allocator)
+}
+
+@(private)
+vis_key_still_current :: proc(root, slug, key: string) -> bool {
+	text, ok := vault.read_page(root, slug, context.temp_allocator)
+	if !ok do return false
+	fences := vault.parse_fences(text, .Vis, context.temp_allocator)
+	if len(fences) == 0 do return false
+	secs := vault.parse_sections(text, context.temp_allocator)
+	for f in fences {
+		if len(f.prompt) == 0 do continue
+		sec_text := ""
+		if i := vault.section_at(secs[:], f.start); i >= 0 {
+			sec_text = text[secs[i].start:secs[i].end]
+		}
+		if vault.vis_key(slug, f.prompt, sec_text, context.temp_allocator) == key {
+			return true
+		}
+	}
+	return false
+}
+
+@(private)
+commit_vis_draw :: proc(db: ^vault.DB, root, slug, key, source, status: string, claim_ts: i64) -> bool {
+	if !vis_key_still_current(root, slug, key) {
+		vault.abandon_vis(db, key, claim_ts)
+		return false
+	}
+	return vault.finish_vis(db, key, source, status, claim_ts)
+}
+
 draw_next_vis :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
 	p := slot.pool
+	now := vault.now_ms()
 	for pg in vault.list_pages(p.root, context.temp_allocator) {
-		if is_being_edited(p, pg.slug) do continue
+		if now - pg.mtime_ms < SETTLE_MS || is_being_edited(p, pg.slug) do continue
 		text, ok := vault.read_page(p.root, pg.slug, context.temp_allocator)
 		if !ok do continue
 		fences := vault.parse_fences(text, .Vis, context.temp_allocator)
 		if len(fences) == 0 do continue
 		secs := vault.parse_sections(text, context.temp_allocator)
+		sec_fence_counts := make(map[string]int, 4, context.temp_allocator)
 		for f in fences {
-			if len(f.prompt) == 0 do continue
 			sec_key := ""
 			sec_text := ""
 			if i := vault.section_at(secs[:], f.start); i >= 0 {
 				sec_key = secs[i].key
 				sec_text = text[secs[i].start:secs[i].end]
 			}
+			fence_idx := sec_fence_counts[sec_key]
+			sec_fence_counts[sec_key] = fence_idx + 1
+			if len(f.prompt) == 0 do continue
+
 			key := vault.vis_key(pg.slug, f.prompt, sec_text, context.temp_allocator)
 			existing, has := vault.get_vis(db, key, context.temp_allocator)
+			if has && existing.status != "stale" do continue
+
+			claim := vis_claim_key(pg.slug, sec_key, fence_idx, context.temp_allocator)
+			if !vault.try_claim(db, claim, slot.name) do continue
+			defer vault.release_claim(db, claim)
+
+			existing, has = vault.get_vis(db, key, context.temp_allocator)
 			claimed := false
 			if !has {
 				claimed = vault.claim_vis(db, key, pg.slug, f.prompt)
@@ -1514,7 +1560,9 @@ draw_next_vis :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
 				claimed = vault.claim_stale_vis(db, key)
 			}
 			if !claimed do continue
-			draw_vis(slot, db, pg, sec_key, sec_text, f.prompt, key)
+			row, row_ok := vault.get_vis(db, key, context.temp_allocator)
+			claim_ts := row_ok ? row.updated_at : 0
+			draw_vis(slot, db, pg, sec_key, sec_text, f.prompt, key, claim_ts)
 			return true
 		}
 	}
@@ -1648,7 +1696,7 @@ format_media_vis_source :: proc(kind, path, url, caption: string) -> string {
 }
 
 @(private)
-draw_vis :: proc(slot: ^Agent_Slot, db: ^vault.DB, pg: vault.Page_File, sec_key, sec_text, prompt, key: string) {
+draw_vis :: proc(slot: ^Agent_Slot, db: ^vault.DB, pg: vault.Page_File, sec_key, sec_text, prompt, key: string, claim_ts: i64) {
 	p := slot.pool
 	set_busy(slot, db, .Review, "drawing", fmt.tprintf("drawing for %s", pg.title), pg.slug, sec_key)
 	sb := strings.builder_make(context.temp_allocator)
@@ -1688,7 +1736,11 @@ draw_vis :: proc(slot: ^Agent_Slot, db: ^vault.DB, pg: vault.Page_File, sec_key,
 
 	obj, ok := ask(slot, db, .Vis, strings.to_string(sb))
 	if !ok {
-		vault.put_vis(db, key, pg.slug, prompt, "", "failed")
+		if sync.atomic_load(&slot.stop_flag) {
+			vault.abandon_vis(db, key, claim_ts)
+		} else {
+			_ = commit_vis_draw(db, p.root, pg.slug, key, "", "failed", claim_ts)
+		}
 		return
 	}
 
@@ -1697,25 +1749,33 @@ draw_vis :: proc(slot: ^Agent_Slot, db: ^vault.DB, pg: vault.Page_File, sec_key,
 	caption := json_str(obj, "caption")
 
 	if kind == "screenshot" || kind == "video" {
+		if !vis_key_still_current(p.root, pg.slug, key) {
+			vault.abandon_vis(db, key, claim_ts)
+			return
+		}
 		capture_cmd := json_str(obj, "capture_cmd")
 		capture_workdir := json_str(obj, "capture_workdir")
 		artifact_url := json_str(obj, "artifact_url")
 		artifact_path := json_str(obj, "artifact_path")
 		media_path, mok := materialize_vis_media(slot, p, key, kind, capture_cmd, capture_workdir, artifact_url, artifact_path)
 		if !mok {
-			vault.put_vis(db, key, pg.slug, prompt, "", "failed")
+			if sync.atomic_load(&slot.stop_flag) {
+				vault.abandon_vis(db, key, claim_ts)
+			} else {
+				_ = commit_vis_draw(db, p.root, pg.slug, key, "", "failed", claim_ts)
+			}
 			return
 		}
-		vault.put_vis(db, key, pg.slug, prompt, format_media_vis_source(kind, media_path, artifact_url, caption), "ready")
+		_ = commit_vis_draw(db, p.root, pg.slug, key, format_media_vis_source(kind, media_path, artifact_url, caption), "ready", claim_ts)
 		return
 	}
 
 	src := normalize_vis_source(kind, json_str(obj, "source"))
 	if len(src) == 0 {
-		vault.put_vis(db, key, pg.slug, prompt, "", "failed")
+		_ = commit_vis_draw(db, p.root, pg.slug, key, "", "failed", claim_ts)
 		return
 	}
-	vault.put_vis(db, key, pg.slug, prompt, src, "ready")
+	_ = commit_vis_draw(db, p.root, pg.slug, key, src, "ready", claim_ts)
 }
 
 // --- work ---
