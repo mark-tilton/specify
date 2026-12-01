@@ -529,6 +529,18 @@ set_card_state :: proc(db: ^DB, id: i64, state: string) {
 	_ = exec_args(db, "UPDATE cards SET state = ?2, updated_at = ?3 WHERE id = ?1;", id, state, now_ms())
 }
 
+// Settles an edit or move card (accepted/rejected), storing any context the user
+// attached and waking the thread's agent so it sees the context, including on accept.
+settle_text_card :: proc(db: ^DB, c: Card, state, context_note: string) {
+	if len(context_note) > 0 {
+		_ = exec_args(db, "UPDATE cards SET state = ?2, answer = ?3, updated_at = ?4 WHERE id = ?1;", c.id, state, context_note, now_ms())
+		set_thread_awaiting(db, c.thread_id, true)
+	} else {
+		set_card_state(db, c.id, state)
+		card_settled(db, c)
+	}
+}
+
 set_card_job :: proc(db: ^DB, id, job_id: i64) {
 	_ = exec_args(db, "UPDATE cards SET job_id = ?2, updated_at = ?3 WHERE id = ?1;", id, job_id, now_ms())
 }

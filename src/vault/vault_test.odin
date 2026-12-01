@@ -473,3 +473,51 @@ test_answer_suggestion_with_options :: proc(t: ^testing.T) {
 	testing.expect_value(t, v.needs_you, 0)
 	testing.expect(t, v.awaiting_agent)
 }
+
+@(test)
+test_settle_text_card_with_context :: proc(t: ^testing.T) {
+	root := temp_root(t)
+	defer os.remove_all(root)
+	db, ok := open(state_db_path(root, context.temp_allocator))
+	testing.expect(t, ok)
+	defer close(db)
+
+	tid := open_thread(db, "Edit context", "Clara")
+	e1 := add_card(db, Card{thread_id = tid, kind = "edit", author = "Clara", body = "tighten wording", page = "p", section = "S", quote = "old", options = "new", wave = 1})
+	m1 := add_card(db, Card{thread_id = tid, kind = "move", author = "Clara", body = "split out", page = "p", section = "S", quote = "sec", target_page = "other", target_content = "# Other\nsec", wave = 1})
+	q1 := add_card(db, Card{thread_id = tid, kind = "question", author = "Clara", body = "still open", page = "p", section = "S", wave = 1})
+	_ = q1
+
+	// Accepting an edit with context stores the note and wakes the agent even though the wave still has open cards.
+	c1, _ := get_card(db, e1, context.temp_allocator)
+	settle_text_card(db, c1, "accepted", "Also update the second paragraph")
+	c1, _ = get_card(db, e1, context.temp_allocator)
+	testing.expect_value(t, c1.state, "accepted")
+	testing.expect_value(t, c1.answer, "Also update the second paragraph")
+	v, _ := get_thread_view(db, tid, context.temp_allocator)
+	testing.expect(t, v.awaiting_agent)
+	testing.expect_value(t, v.needs_you, 2)
+
+	// Rejecting a move with context stores the note and wakes the agent.
+	set_thread_awaiting(db, tid, false)
+	c2, _ := get_card(db, m1, context.temp_allocator)
+	settle_text_card(db, c2, "rejected", "Keep it on this page for now")
+	c2, _ = get_card(db, m1, context.temp_allocator)
+	testing.expect_value(t, c2.state, "rejected")
+	testing.expect_value(t, c2.answer, "Keep it on this page for now")
+	v, _ = get_thread_view(db, tid, context.temp_allocator)
+	testing.expect(t, v.awaiting_agent)
+	testing.expect_value(t, v.needs_you, 1)
+
+	// Without context, settling doesn't wake the agent until the wave finishes.
+	tid2 := open_thread(db, "No context", "Clara")
+	e2 := add_card(db, Card{thread_id = tid2, kind = "edit", author = "Clara", body = "fix typo", page = "p", section = "S", quote = "a", options = "b", wave = 1})
+	_ = add_card(db, Card{thread_id = tid2, kind = "question", author = "Clara", body = "open", page = "p", section = "S", wave = 1})
+	c3, _ := get_card(db, e2, context.temp_allocator)
+	settle_text_card(db, c3, "accepted", "")
+	c3, _ = get_card(db, e2, context.temp_allocator)
+	testing.expect_value(t, c3.state, "accepted")
+	testing.expect_value(t, c3.answer, "")
+	v2, _ := get_thread_view(db, tid2, context.temp_allocator)
+	testing.expect(t, !v2.awaiting_agent)
+}

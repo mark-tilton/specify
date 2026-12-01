@@ -87,7 +87,10 @@ card_line :: proc(sb: ^strings.Builder, c: vault.Card, base: int) {
 	case "question", "suggestion", "disagreement", "contradiction":
 		if len(c.options) > 0 do fmt.sbprintf(sb, "    options: %s\n", strings.join(strings.split_lines(c.options, context.temp_allocator), " | ", context.temp_allocator))
 	}
-	if len(c.answer) > 0 do fmt.sbprintf(sb, "    user's answer: %s\n", c.answer)
+	if len(c.answer) > 0 {
+		label := (c.kind == "edit" || c.kind == "move") ? "user's note" : "user's answer"
+		fmt.sbprintf(sb, "    %s: %s\n", label, c.answer)
+	}
 }
 
 // A thread with its links and cards; the last `max_cards` cards when it is long.
