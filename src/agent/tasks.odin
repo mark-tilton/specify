@@ -317,6 +317,8 @@ review_section :: proc(slot: ^Agent_Slot, db: ^vault.DB, pg: vault.Page_File, se
 		"- `edit`: a concrete rewrite for the user to approve with y/n: `options` holds exactly one replacement for `quote` and `body` says in one sentence what changes.\n" +
 		"- `move`: move a self-contained section to a new or existing page. Set `quote` to the exact section text to remove, `options` to `[]` (accepting removes the section without leaving a link), `target_page` to the destination page slug (new or existing), `target_content` to the full Markdown content the target page will have after the move, and `body` to a one-sentence summary. Leave `target_page` and `target_content` empty for all other kinds.\n\n" +
 		"Each span of the user's text carries at most one open thread, so agents never talk over each other. " +
+		"Combine similar notes into a single thread: before opening a new thread, check the open threads below and ask \"Is there a thread related to this already?\" " +
+		"If a related unlocked thread already exists in this section, merge your note into it instead of opening a new one; likewise, group similar new notes into one thread. " +
 		"To add to, correct or change the kind of a thread in this section, return it with `thread` set to its id and write the merged result: " +
 		"one body that keeps what still matters from the old one. To start a thread, set `thread` to 0 and quote text that no open thread covers; " +
 		"an empty `quote` means the whole section. `quote` must be an exact substring of this section. " +
