@@ -28,6 +28,7 @@ Visual_Line :: struct {
 	first_in_hard: bool,
 	hard_start:    int,  // byte offset of the hard line this visual line belongs to
 	replaced:      bool, // true when this line's text is replaced by an inline visualization
+	collapsed:     bool, // true when this line is hidden inside a collapsed inline diff
 }
 
 // Vertical space reserved below a hard line (used for pending vis cards and diff previews).
@@ -42,6 +43,15 @@ Replaced_Block :: struct {
 	start_line: int, // byte offset of the opening fence line
 	end_line:   int, // byte offset of the closing fence line
 	height:     f32, // minimum vertical space occupied by the visualization card
+}
+
+// A range of hard lines replaced by a collapsed inline diff whose total height
+// may be shorter than the original lines.
+Collapsed_Block :: struct {
+	active:     bool,
+	start_line: int,
+	end_line:   int,
+	height:     f32,
 }
 
 Undo_State :: struct {
@@ -74,6 +84,7 @@ Doc_Buffer :: struct {
 	lines:           [dynamic]Visual_Line,
 	gaps:            [dynamic]Gap,
 	replaced_blocks: [dynamic]Replaced_Block,
+	collapsed_block: Collapsed_Block,
 }
 
 PAD_TOP :: f32(16.0)
@@ -211,21 +222,71 @@ buffer_relayout :: proc(b: ^Doc_Buffer, r: ^ui.Renderer, pane_w: f32) {
 	text_x := ui.GUTTER_TOTAL_W
 	active_rb_idx := -1
 	active_rb_start_y := f32(0)
+	cb := b.collapsed_block
+	cb_started := false
+	cb_start_y := f32(0)
 	for li in hard {
 		style := ui.Font_Style.Regular
 		if li.kind == .Heading do style = heading_style(li.level)
 		m := r.atlas.metrics[style]
-		if li.kind == .Heading && li.start > 0 do y += m.line_height * 0.45
+		in_cb := cb.active && li.start >= cb.start_line && li.start <= cb.end_line
+		if li.kind == .Heading && li.start > 0 && (!in_cb || !cb_started) do y += m.line_height * 0.45
 
 		rb_idx := -1
-		for rb, i in b.replaced_blocks {
-			if li.start >= rb.start_line && li.start <= rb.end_line {
-				rb_idx = i
-				break
+		if !in_cb {
+			for rb, i in b.replaced_blocks {
+				if li.start >= rb.start_line && li.start <= rb.end_line {
+					rb_idx = i
+					break
+				}
 			}
 		}
 
-		if rb_idx >= 0 {
+		if in_cb {
+			active_rb_idx = -1
+			if !cb_started {
+				cb_started = true
+				cb_start_y = y
+				append(&b.lines, Visual_Line{
+					byte_start    = li.start,
+					byte_end      = li.end,
+					y             = cb_start_y,
+					h             = m.line_height,
+					text_x        = text_x,
+					style         = style,
+					kind          = li.kind,
+					level         = li.level,
+					fence         = li.fence,
+					first_in_hard = true,
+					hard_start    = li.start,
+				})
+				if li.start == cb.end_line {
+					y = cb_start_y + max(cb.height, m.line_height)
+					cb_started = false
+				}
+			} else {
+				is_end := li.start == cb.end_line
+				end_y := cb_start_y + max(cb.height, m.line_height)
+				append(&b.lines, Visual_Line{
+					byte_start    = li.start,
+					byte_end      = li.end,
+					y             = is_end ? end_y : cb_start_y,
+					h             = 0,
+					text_x        = text_x,
+					style         = style,
+					kind          = li.kind,
+					level         = li.level,
+					fence         = li.fence,
+					first_in_hard = true,
+					hard_start    = li.start,
+					collapsed     = true,
+				})
+				if is_end {
+					y = end_y
+					cb_started = false
+				}
+			}
+		} else if rb_idx >= 0 {
 			if active_rb_idx != rb_idx {
 				active_rb_idx = rb_idx
 				active_rb_start_y = y
@@ -290,7 +351,7 @@ buffer_relayout :: proc(b: ^Doc_Buffer, r: ^ui.Renderer, pane_w: f32) {
 				if pos >= li.end do break
 			}
 		}
-		if li.kind == .Heading do y += m.line_height * 0.2
+		if li.kind == .Heading && !in_cb do y += m.line_height * 0.2
 		for g in b.gaps {
 			if g.line_start == li.start do y += g.height
 		}

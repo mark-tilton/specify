@@ -13,7 +13,10 @@ Inline_Diff_Kind :: enum u8 {
 	Removed,
 	Added,
 	Badge,
+	Collapsed,
 }
+
+DIFF_COLLAPSE_CONTEXT :: 1
 
 Diff_Span :: struct {
 	old_start: int,
@@ -35,11 +38,12 @@ Inline_Diff_Line :: struct {
 }
 
 Inline_Diff_Layout :: struct {
-	lines:          [dynamic]Inline_Diff_Line,
-	line_h:         f32,
-	total_h:        f32,
-	opt_count:      int,
-	insertion_only: bool,
+	lines:           [dynamic]Inline_Diff_Line,
+	line_h:          f32,
+	total_h:         f32,
+	opt_count:       int,
+	insertion_only:  bool,
+	collapsed_lines: int,
 }
 
 @(private)
@@ -262,8 +266,219 @@ wrap_inline_runs :: proc(
 	return cur_y
 }
 
+@(private)
+Line_Diff_Op :: enum u8 {
+	Equal,
+	Delete,
+	Insert,
+}
+
+@(private)
+Line_Diff_Item :: struct {
+	op:   Line_Diff_Op,
+	text: string,
+}
+
+@(private)
+Hard_Diff_Line :: struct {
+	vis_start: int,
+	vis_end:   int,
+	changed:   bool,
+}
+
+@(private)
+lcs_diff_lines :: proc(old_lines, new_lines: []string, allocator := context.temp_allocator) -> [dynamic]Line_Diff_Item {
+	items := make([dynamic]Line_Diff_Item, 0, len(old_lines) + len(new_lines), allocator)
+
+	pref := 0
+	for pref < len(old_lines) && pref < len(new_lines) && old_lines[pref] == new_lines[pref] {
+		pref += 1
+	}
+	suf := 0
+	for suf < len(old_lines) - pref && suf < len(new_lines) - pref &&
+	    old_lines[len(old_lines) - 1 - suf] == new_lines[len(new_lines) - 1 - suf] {
+		suf += 1
+	}
+
+	for i in 0 ..< pref {
+		append(&items, Line_Diff_Item{op = .Equal, text = old_lines[i]})
+	}
+
+	mo := old_lines[pref : len(old_lines) - suf]
+	mn := new_lines[pref : len(new_lines) - suf]
+
+	if len(mo) == 0 {
+		for s in mn do append(&items, Line_Diff_Item{op = .Insert, text = s})
+	} else if len(mn) == 0 {
+		for s in mo do append(&items, Line_Diff_Item{op = .Delete, text = s})
+	} else if len(mo) * len(mn) > 250_000 {
+		for s in mo do append(&items, Line_Diff_Item{op = .Delete, text = s})
+		for s in mn do append(&items, Line_Diff_Item{op = .Insert, text = s})
+	} else {
+		cols := len(mn) + 1
+		dp := make([]u32, (len(mo) + 1) * cols, context.temp_allocator)
+		for i := len(mo) - 1; i >= 0; i -= 1 {
+			for j := len(mn) - 1; j >= 0; j -= 1 {
+				if mo[i] == mn[j] {
+					dp[i * cols + j] = dp[(i + 1) * cols + (j + 1)] + 1
+				} else {
+					dp[i * cols + j] = max(dp[(i + 1) * cols + j], dp[i * cols + (j + 1)])
+				}
+			}
+		}
+		i, j := 0, 0
+		for i < len(mo) && j < len(mn) {
+			if mo[i] == mn[j] {
+				append(&items, Line_Diff_Item{op = .Equal, text = mo[i]})
+				i += 1
+				j += 1
+			} else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
+				append(&items, Line_Diff_Item{op = .Delete, text = mo[i]})
+				i += 1
+			} else {
+				append(&items, Line_Diff_Item{op = .Insert, text = mn[j]})
+				j += 1
+			}
+		}
+		for ; i < len(mo); i += 1 {
+			append(&items, Line_Diff_Item{op = .Delete, text = mo[i]})
+		}
+		for ; j < len(mn); j += 1 {
+			append(&items, Line_Diff_Item{op = .Insert, text = mn[j]})
+		}
+	}
+
+	for i in len(old_lines) - suf ..< len(old_lines) {
+		append(&items, Line_Diff_Item{op = .Equal, text = old_lines[i]})
+	}
+	return items
+}
+
+@(private)
+emit_hard_line_runs :: proc(
+	all_vis: ^[dynamic]Inline_Diff_Line,
+	hard_lines: ^[dynamic]Hard_Diff_Line,
+	line_runs: []Inline_Run,
+	changed: bool,
+	max_cols: int,
+	line_h: f32,
+	cur_y: ^f32,
+	allocator := context.temp_allocator,
+) {
+	vis_start := len(all_vis)
+	flush_inline_hard_line(all_vis, line_runs, max_cols, line_h, cur_y, allocator)
+	append(hard_lines, Hard_Diff_Line{
+		vis_start = vis_start,
+		vis_end   = len(all_vis),
+		changed   = changed,
+	})
+}
+
+@(private)
+collapse_unchanged_between_chunks :: proc(
+	out: ^Inline_Diff_Layout,
+	all_vis: []Inline_Diff_Line,
+	hard_lines: []Hard_Diff_Line,
+	max_h: f32,
+	line_h: f32,
+	allocator := context.temp_allocator,
+) {
+	full_h := f32(len(all_vis)) * line_h
+	if max_h <= 0 || full_h <= max_h {
+		y := f32(0)
+		for dl in all_vis {
+			item := dl
+			item.y = y
+			append(&out.lines, item)
+			y += line_h
+		}
+		out.total_h = y
+		return
+	}
+
+	first_changed := -1
+	last_changed := -1
+	for hl, idx in hard_lines {
+		if hl.changed {
+			if first_changed < 0 do first_changed = idx
+			last_changed = idx
+		}
+	}
+	if first_changed < 0 || first_changed == last_changed {
+		y := f32(0)
+		for dl in all_vis {
+			item := dl
+			item.y = y
+			append(&out.lines, item)
+			y += line_h
+		}
+		out.total_h = y
+		return
+	}
+
+	y := f32(0)
+	emit_range := proc(out: ^Inline_Diff_Layout, all_vis: []Inline_Diff_Line, hard_lines: []Hard_Diff_Line, from, to: int, y: ^f32, line_h: f32) {
+		for k in from ..< to {
+			hl := hard_lines[k]
+			for vi in hl.vis_start ..< hl.vis_end {
+				item := all_vis[vi]
+				item.y = y^
+				append(&out.lines, item)
+				y^ += line_h
+			}
+		}
+	}
+
+	i := 0
+	for i < len(hard_lines) {
+		if i > first_changed && i < last_changed && !hard_lines[i].changed {
+			run_start := i
+			run_end := i
+			for run_end < last_changed && !hard_lines[run_end].changed {
+				run_end += 1
+			}
+			hide_start := run_start + DIFF_COLLAPSE_CONTEXT
+			hide_end := run_end - DIFF_COLLAPSE_CONTEXT
+			hidden := hide_end - hide_start
+			hidden_vis := 0
+			if hidden > 0 {
+				for k in hide_start ..< hide_end {
+					hidden_vis += hard_lines[k].vis_end - hard_lines[k].vis_start
+				}
+			}
+			if hidden > 0 && hidden_vis > 1 {
+				emit_range(out, all_vis, hard_lines, run_start, hide_start, &y, line_h)
+				label := hidden == 1 ? fmt.aprintf("… 1 unchanged line", allocator = allocator) : fmt.aprintf("… %d unchanged lines", hidden, allocator = allocator)
+				segs := make([dynamic]Inline_Diff_Seg, 0, 1, allocator)
+				append(&segs, Inline_Diff_Seg{
+					kind = .Collapsed,
+					text = label,
+					col  = 0,
+					cols = count_runes(label),
+				})
+				append(&out.lines, Inline_Diff_Line{
+					segs = segs,
+					y    = y,
+				})
+				y += line_h
+				out.collapsed_lines += hidden
+				emit_range(out, all_vis, hard_lines, hide_end, run_end, &y, line_h)
+			} else {
+				emit_range(out, all_vis, hard_lines, run_start, run_end, &y, line_h)
+			}
+			i = run_end
+		} else {
+			emit_range(out, all_vis, hard_lines, i, i + 1, &y, line_h)
+			i += 1
+		}
+	}
+	out.total_h = y
+}
+
 // Lays out a purely inline diff for a suggestion, grammar, or edit-request comment,
 // wrapped to the editor's text width with no card box or header.
+// When `max_h > 0` and the full diff exceeds `max_h`, unchanged areas between edited
+// chunks are collapsed into placeholder lines.
 layout_inline_diff :: proc(
 	prefix: string,
 	original: string,
@@ -272,6 +487,7 @@ layout_inline_diff :: proc(
 	max_w: f32,
 	m_text: ui.Font_Metrics,
 	allocator := context.temp_allocator,
+	max_h: f32 = 0,
 ) -> Inline_Diff_Layout {
 	shown_opts := min(len(options), 9)
 	line_h := m_text.line_height
@@ -297,6 +513,84 @@ layout_inline_diff :: proc(
 			append(&runs, Inline_Run{kind = .Added, text = options[i]})
 		}
 		out.total_h = wrap_inline_runs(&out.lines, runs[:], max_cols, line_h, allocator)
+		return out
+	}
+
+	// For single-option multi-line edits, diff at the line level first so unchanged
+	// areas between edited chunks stay intact (and can be collapsed when taller than max_h).
+	if shown_opts == 1 && strings.contains_rune(original, '\n') && strings.contains_rune(options[0], '\n') {
+		old_lines := strings.split(original, "\n", context.temp_allocator)
+		new_lines := strings.split(options[0], "\n", context.temp_allocator)
+		items := lcs_diff_lines(old_lines, new_lines, context.temp_allocator)
+
+		all_vis := make([dynamic]Inline_Diff_Line, 0, len(items), allocator)
+		hard_lines := make([dynamic]Hard_Diff_Line, 0, len(items), context.temp_allocator)
+		line_runs := make([dynamic]Inline_Run, 0, 6, context.temp_allocator)
+		cur_y := f32(0)
+
+		idx := 0
+		for idx < len(items) {
+			if items[idx].op == .Equal {
+				is_first := len(hard_lines) == 0
+				is_last := idx == len(items) - 1
+				clear(&line_runs)
+				if is_first && len(prefix) > 0 do append(&line_runs, Inline_Run{kind = .Normal, text = prefix})
+				if len(items[idx].text) > 0 do append(&line_runs, Inline_Run{kind = .Normal, text = items[idx].text})
+				if is_last && len(suffix) > 0 do append(&line_runs, Inline_Run{kind = .Normal, text = suffix})
+				emit_hard_line_runs(&all_vis, &hard_lines, line_runs[:], false, max_cols, line_h, &cur_y, allocator)
+				idx += 1
+				continue
+			}
+
+			// Collect a contiguous hunk of Delete/Insert items.
+			dels := make([dynamic]string, 0, 4, context.temp_allocator)
+			inss := make([dynamic]string, 0, 4, context.temp_allocator)
+			for idx < len(items) && items[idx].op != .Equal {
+				if items[idx].op == .Delete do append(&dels, items[idx].text)
+				else do append(&inss, items[idx].text)
+				idx += 1
+			}
+			hunk_at_end := idx == len(items)
+
+			if len(dels) == len(inss) {
+				for k in 0 ..< len(dels) {
+					is_first := len(hard_lines) == 0
+					is_last := hunk_at_end && k == len(dels) - 1
+					ol := dels[k]
+					nl := inss[k]
+					sp := compute_diff_span(ol, nl)
+					clear(&line_runs)
+					if is_first && len(prefix) > 0 do append(&line_runs, Inline_Run{kind = .Normal, text = prefix})
+					if sp.old_start > 0 do append(&line_runs, Inline_Run{kind = .Normal, text = ol[:sp.old_start]})
+					if sp.old_end > sp.old_start do append(&line_runs, Inline_Run{kind = .Removed, text = ol[sp.old_start:sp.old_end]})
+					if sp.new_end > sp.new_start do append(&line_runs, Inline_Run{kind = .Added, text = nl[sp.new_start:sp.new_end]})
+					if sp.old_end < len(ol) do append(&line_runs, Inline_Run{kind = .Normal, text = ol[sp.old_end:]})
+					if is_last && len(suffix) > 0 do append(&line_runs, Inline_Run{kind = .Normal, text = suffix})
+					emit_hard_line_runs(&all_vis, &hard_lines, line_runs[:], true, max_cols, line_h, &cur_y, allocator)
+				}
+			} else {
+				for ol, k in dels {
+					is_first := len(hard_lines) == 0
+					is_last := hunk_at_end && len(inss) == 0 && k == len(dels) - 1
+					clear(&line_runs)
+					if is_first && len(prefix) > 0 do append(&line_runs, Inline_Run{kind = .Normal, text = prefix})
+					if len(ol) > 0 do append(&line_runs, Inline_Run{kind = .Removed, text = ol})
+					if is_last && len(suffix) > 0 do append(&line_runs, Inline_Run{kind = .Normal, text = suffix})
+					emit_hard_line_runs(&all_vis, &hard_lines, line_runs[:], true, max_cols, line_h, &cur_y, allocator)
+				}
+				for nl, k in inss {
+					is_first := len(hard_lines) == 0
+					is_last := hunk_at_end && k == len(inss) - 1
+					clear(&line_runs)
+					if is_first && len(prefix) > 0 do append(&line_runs, Inline_Run{kind = .Normal, text = prefix})
+					if len(nl) > 0 do append(&line_runs, Inline_Run{kind = .Added, text = nl})
+					if is_last && len(suffix) > 0 do append(&line_runs, Inline_Run{kind = .Normal, text = suffix})
+					emit_hard_line_runs(&all_vis, &hard_lines, line_runs[:], true, max_cols, line_h, &cur_y, allocator)
+				}
+			}
+		}
+
+		collapse_unchanged_between_chunks(&out, all_vis[:], hard_lines[:], max_h, line_h, allocator)
 		return out
 	}
 

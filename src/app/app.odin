@@ -164,6 +164,7 @@ App_State :: struct {
 	diff_gap_active:          bool,
 	diff_gap_line:            int,
 	diff_gap_h:               f32,
+	diff_collapse:            editor.Collapsed_Block,
 	videos:                   Video_Manager,
 	vis_card_hits:            [dynamic]Vis_Card_Hit,
 	video_controls:           [dynamic]Video_Control_Hit,
@@ -689,19 +690,28 @@ refresh_vis :: proc(app: ^App_State, pane_w: f32) {
 			append(&app.vis_gaps, editor.Gap{line_start = f.closing_line, height = v.card_h + 12.0})
 		}
 	}
-	sync_buffer_gaps(app, app.diff_gap_active, app.diff_gap_line, app.diff_gap_h, force = true)
+	sync_buffer_gaps(app, app.diff_gap_active, app.diff_gap_line, app.diff_gap_h, app.diff_collapse, force = true)
 }
 
 @(private)
-sync_buffer_gaps :: proc(app: ^App_State, has_diff: bool, diff_line: int, diff_h: f32, force := false) {
+sync_buffer_gaps :: proc(
+	app: ^App_State,
+	has_diff: bool,
+	diff_line: int,
+	diff_h: f32,
+	diff_collapse: editor.Collapsed_Block = {},
+	force := false,
+) {
 	if !force &&
 	   app.diff_gap_active == has_diff &&
+	   app.diff_collapse == diff_collapse &&
 	   (!has_diff || (app.diff_gap_line == diff_line && app.diff_gap_h == diff_h)) {
 		return
 	}
 	app.diff_gap_active = has_diff
 	app.diff_gap_line = has_diff ? diff_line : 0
 	app.diff_gap_h = has_diff ? diff_h : 0
+	app.diff_collapse = diff_collapse
 	clear(&app.buf.gaps)
 	for g in app.vis_gaps do append(&app.buf.gaps, g)
 	if has_diff && diff_h > 0 {
@@ -709,6 +719,7 @@ sync_buffer_gaps :: proc(app: ^App_State, has_diff: bool, diff_line: int, diff_h
 	}
 	clear(&app.buf.replaced_blocks)
 	for rb in app.vis_replaced do append(&app.buf.replaced_blocks, rb)
+	app.buf.collapsed_block = diff_collapse
 	app.buf.layout_width = -1
 }
 
@@ -788,7 +799,7 @@ comment_option_for :: proc(cm: vault.Comment, opt_idx: int) -> (string, bool) {
 }
 
 @(private)
-active_diff_preview :: proc(app: ^App_State, r: ^ui.Renderer, pane_w: f32, text: string, anchors: []Anchor) -> (Active_Diff_Preview, bool) {
+active_diff_preview :: proc(app: ^App_State, r: ^ui.Renderer, pane_w, pane_h: f32, text: string, anchors: []Anchor) -> (Active_Diff_Preview, bool) {
 	if !app.panel_open || (app.focus != .Panel && app.focus != .Compose) do return {}, false
 	cm, _, ok := comment_by_id(app, app.selected_comment)
 	if !ok || !is_text_suggestion(cm.kind) do return {}, false
@@ -854,6 +865,7 @@ active_diff_preview :: proc(app: ^App_State, r: ^ui.Renderer, pane_w: f32, text:
 	}
 
 	avail_w := max(pane_w - ui.GUTTER_TOTAL_W - editor.PAD_RIGHT, 120.0)
+	max_diff_h := max(pane_h - editor.PAD_TOP * 2.0, r.atlas.metrics[style].line_height * 4.0)
 	layout := editor.layout_inline_diff(
 		prefix,
 		original,
@@ -862,6 +874,7 @@ active_diff_preview :: proc(app: ^App_State, r: ^ui.Renderer, pane_w: f32, text:
 		avail_w,
 		r.atlas.metrics[style],
 		context.temp_allocator,
+		max_h = max_diff_h,
 	)
 	has_page_card := false
 	page_card: editor.New_Page_Card_Layout
@@ -895,8 +908,21 @@ active_diff_preview :: proc(app: ^App_State, r: ^ui.Renderer, pane_w: f32, text:
 }
 
 @(private)
+diff_collapsed_block :: proc(diff: Active_Diff_Preview, has_diff: bool) -> editor.Collapsed_Block {
+	if !has_diff || diff.layout.insertion_only || diff.layout.collapsed_lines == 0 do return {}
+	card_extra := diff.has_page_card ? (PAGE_CARD_GAP_TOP + diff.page_card.total_h + PAGE_CARD_GAP_BOTTOM) : 0
+	return editor.Collapsed_Block{
+		active     = true,
+		start_line = diff.anchor_first_line,
+		end_line   = diff.anchor_last_line,
+		height     = diff.layout.total_h + card_extra,
+	}
+}
+
+@(private)
 diff_extra_height :: proc(b: ^editor.Doc_Buffer, diff: Active_Diff_Preview, has_diff: bool) -> f32 {
 	if !has_diff do return 0
+	if !diff.layout.insertion_only && diff.layout.collapsed_lines > 0 do return 0
 	card_extra := diff.has_page_card ? (PAGE_CARD_GAP_TOP + diff.page_card.total_h + PAGE_CARD_GAP_BOTTOM) : 0
 	if diff.layout.insertion_only {
 		return diff.layout.total_h + 6.0 + card_extra
@@ -1096,9 +1122,10 @@ select_anchor :: proc(app: ^App_State, host: ^shared.Host_API, a: Anchor) {
 	text := editor.buffer_text(&app.buf)
 	anchors := [1]Anchor{a}
 	if editor.buffer_needs_layout(&app.buf, pw) do editor.buffer_relayout(&app.buf, &app.renderer, pw)
-	diff, has_diff := active_diff_preview(app, &app.renderer, pw, text, anchors[:])
+	diff, has_diff := active_diff_preview(app, &app.renderer, pw, ph, text, anchors[:])
+	diff_collapse := diff_collapsed_block(diff, has_diff)
 	diff_gap_h := diff_extra_height(&app.buf, diff, has_diff)
-	sync_buffer_gaps(app, has_diff, diff.anchor_last_line, diff_gap_h)
+	sync_buffer_gaps(app, has_diff, diff.anchor_last_line, diff_gap_h, diff_collapse)
 	if editor.buffer_needs_layout(&app.buf, pw) do editor.buffer_relayout(&app.buf, &app.renderer, pw)
 	editor.buffer_ensure_range_visible(&app.buf, a.start, a.end, ph, extra_bottom = diff_gap_h)
 }
@@ -1620,6 +1647,26 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 				step_selection(app, host, 1)
 				refresh_caches(app)
 			}
+		case sdl.K_D:
+			if ctrl {
+				_, _, pw, ph := editor_pane_bounds(app, host)
+				if editor.buffer_needs_layout(b, pw) do editor.buffer_relayout(b, &app.renderer, pw)
+				b.scroll_y = clamp(b.scroll_y + ph * 0.5, 0, max(b.total_height - ph, 0))
+			}
+		case sdl.K_U:
+			if ctrl {
+				_, _, pw, ph := editor_pane_bounds(app, host)
+				if editor.buffer_needs_layout(b, pw) do editor.buffer_relayout(b, &app.renderer, pw)
+				b.scroll_y = max(b.scroll_y - ph * 0.5, 0)
+			}
+		case sdl.K_PAGEDOWN:
+			_, _, pw, ph := editor_pane_bounds(app, host)
+			if editor.buffer_needs_layout(b, pw) do editor.buffer_relayout(b, &app.renderer, pw)
+			b.scroll_y = clamp(b.scroll_y + ph * 0.8, 0, max(b.total_height - ph, 0))
+		case sdl.K_PAGEUP:
+			_, _, pw, ph := editor_pane_bounds(app, host)
+			if editor.buffer_needs_layout(b, pw) do editor.buffer_relayout(b, &app.renderer, pw)
+			b.scroll_y = max(b.scroll_y - ph * 0.8, 0)
 		case sdl.K_SPACE:
 			app.focus = .Editor
 			app.pending_key = .Leader
@@ -2343,9 +2390,10 @@ app_step :: proc "c" (state: rawptr, host: ^shared.Host_API) {
 	}
 
 	if editor.buffer_needs_layout(&app.buf, pw) do editor.buffer_relayout(&app.buf, r, pw)
-	diff_preview, has_diff := active_diff_preview(app, r, pw, text, anchors[:])
+	diff_preview, has_diff := active_diff_preview(app, r, pw, ph, text, anchors[:])
+	diff_collapse := diff_collapsed_block(diff_preview, has_diff)
 	diff_gap_h := diff_extra_height(&app.buf, diff_preview, has_diff)
-	sync_buffer_gaps(app, has_diff, diff_preview.anchor_last_line, diff_gap_h)
+	sync_buffer_gaps(app, has_diff, diff_preview.anchor_last_line, diff_gap_h, diff_collapse)
 	if editor.buffer_needs_layout(&app.buf, pw) do editor.buffer_relayout(&app.buf, r, pw)
 	if app.search_active && app.search_len > 0 do refresh_search_matches(app)
 
@@ -2458,6 +2506,7 @@ render_page :: proc(
 	hard_no := 0
 	for vl, vi in b.lines {
 		if vl.first_in_hard do hard_no += 1
+		if vl.collapsed do continue
 		sy := py + vl.y - scroll
 		if sy + vl.h < py || sy > py + ph do continue
 		m := r.atlas.metrics[vl.style]
@@ -2669,6 +2718,9 @@ render_inline_diff :: proc(app: ^App_State, r: ^ui.Renderer, px, py, ph: f32, di
 			case .Badge:
 				ui.draw_rect(r, sx, ry + 1, sw, layout.line_h - 2, ui.COL_SPRING_GREEN)
 				ui.draw_text(r, sx, ry, seg.text, ui.COL_SUMI0, .Bold)
+			case .Collapsed:
+				ui.draw_rect(r, tx, ry + 1, sw + 12, layout.line_h - 2, ui.with_alpha(ui.COL_SUMI4, 0.35))
+				ui.draw_text(r, sx + 6, ry, seg.text, ui.COL_FUJI_GRAY, diff.style)
 			}
 		}
 	}
@@ -3457,6 +3509,7 @@ render_help_float :: proc(r: ^ui.Renderer, host: ^shared.Host_API) {
 		{"]c / [c", "next / previous comment"},
 		{"Tab  or  <Space>t / <Space>T", "threads panel: focus / toggle"},
 		{"panel: y / n / 1-9 / a / r / x", "approve / reject / option / answer / reply / dismiss"},
+		{"panel: Ctrl+d / Ctrl+u", "scroll editor while in threads panel"},
 		{"<Space>c", "report a problem"},
 		{"<Space><Space>", "jump to a page or heading"},
 		{"<Space>e / <Space>E  <Space>u", "explorer (toggle / focus), provider usage"},
