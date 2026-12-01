@@ -3,6 +3,7 @@ package specify_agent
 import "core:encoding/json"
 import "core:fmt"
 import "core:os"
+import "core:strings"
 import "core:testing"
 import "core:time"
 
@@ -243,4 +244,65 @@ test_commit_vis_draw_guards_against_stale_overwrite :: proc(t: ^testing.T) {
 	testing.expect(t, !commit_vis_draw(db, root, "spec", key2, "Overwritten -> Flow", "ready", v2_row.updated_at))
 	v2_after, _ := vault.get_vis(db, key2, context.temp_allocator)
 	testing.expect_value(t, v2_after.source, "New -> Flow")
+}
+
+@(test)
+test_apply_blocker_check_and_fingerprint :: proc(t: ^testing.T) {
+	root := test_temp_root(t)
+	defer os.remove_all(root)
+	db, ok := vault.open(vault.state_db_path(root, context.temp_allocator))
+	testing.expect(t, ok)
+	defer vault.close(db)
+
+	testing.expect(t, vault.write_page(root, "spec", "# Spec\n\n## Core\nInitial spec.\n"))
+	old_time := time.time_add(time.now(), -time.Duration(SETTLE_MS + 5_000) * time.Millisecond)
+	testing.expect(t, os.chtimes(vault.page_path(root, "spec", context.temp_allocator), old_time, old_time) == nil)
+
+	enc1, _ := vault.make_unmet_blockers({"Vault is ready", "Spec settles keybinds"}, context.temp_allocator)
+	enc2, _ := vault.make_unmet_blockers({"Vault is ready"}, context.temp_allocator)
+	j1 := vault.enqueue_job(db, "spec", "Spec > Core", "sec", "", "Do A", root, status = "queued", title = "Do A", blockers = enc1)
+	j2 := vault.enqueue_job(db, "spec", "Spec > Core", "sec", "", "Do B", root, status = "queued", title = "Do B", blockers = enc2)
+
+	p := Pool{root = root}
+	waiting := vault.list_blocked_jobs(db, context.temp_allocator)
+	testing.expect_value(t, len(waiting), 2)
+
+	fp1, settled1 := blockers_fingerprint(&p, db, waiting[:])
+	testing.expect(t, settled1)
+	testing.expect(t, len(fp1) > 0)
+
+	// Apply a blocker check: "Vault is ready" holds, "Spec settles keybinds" does not.
+	resp := strings.concatenate({
+		`{"jobs": [{"job_id": `, fmt.tprintf("%d", j1),
+		`, "blockers": [{"statement": "Vault is ready", "met": true}, {"statement": "Spec settles keybinds", "met": false}]}, {"job_id": `,
+		fmt.tprintf("%d", j2),
+		`, "blockers": [{"statement": "Vault is ready", "met": true}]}]}`,
+	}, context.temp_allocator)
+	val, err := json.parse_string(resp, allocator = context.temp_allocator)
+	testing.expect_value(t, err, json.Error.None)
+	obj, is_obj := val.(json.Object)
+	testing.expect(t, is_obj)
+
+	updated := apply_blocker_check(db, waiting[:], obj)
+	testing.expect_value(t, updated, 2)
+
+	// j2 is now unblocked and claimable; j1 is still blocked.
+	claimed, cok := vault.claim_job(db, "Iris", context.temp_allocator)
+	testing.expect(t, cok)
+	testing.expect_value(t, claimed.id, j2)
+	_, cok2 := vault.claim_job(db, "Owen", context.temp_allocator)
+	testing.expect(t, !cok2)
+
+	// Still-waiting j1 has one met and one unmet blocker; changing the spec changes the fingerprint.
+	waiting2 := vault.list_blocked_jobs(db, context.temp_allocator)
+	testing.expect_value(t, len(waiting2), 1)
+	testing.expect_value(t, waiting2[0].id, j1)
+	fp2, settled2 := blockers_fingerprint(&p, db, waiting2[:])
+	testing.expect(t, settled2)
+
+	testing.expect(t, vault.write_page(root, "spec", "# Spec\n\n## Core\nUpdated spec.\n"))
+	testing.expect(t, os.chtimes(vault.page_path(root, "spec", context.temp_allocator), old_time, old_time) == nil)
+	fp3, settled3 := blockers_fingerprint(&p, db, waiting2[:])
+	testing.expect(t, settled3)
+	testing.expect(t, fp3 != fp2)
 }

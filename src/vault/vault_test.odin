@@ -704,3 +704,64 @@ test_card_options_with_edits :: proc(t: ^testing.T) {
 	testing.expect(t, found3)
 	testing.expect(t, !c3.edit_applied)
 }
+
+@(test)
+test_job_blockers_gating_and_updates :: proc(t: ^testing.T) {
+	root := temp_root(t)
+	defer os.remove_all(root)
+	db, ok := open(state_db_path(root, context.temp_allocator))
+	testing.expect(t, ok)
+	defer close(db)
+
+	enc, all_met := make_unmet_blockers({"The vault is written in Rust", "The spec decides keybind overlap"}, context.temp_allocator)
+	testing.expect(t, !all_met)
+
+	// Older job is queued but blocked; newer job has no blockers.
+	blocked_id := enqueue_job(db, "specify", "Specify", "sec", "", "Port editor", "/repo", status = "queued", title = "Port editor", blockers = enc)
+	unblocked_id := enqueue_job(db, "specify", "Specify", "sec", "", "Port vault", "/repo", status = "queued", title = "Port vault")
+	proposed_id := enqueue_job(db, "specify", "Specify", "sec", "", "Later work", "/repo", status = "proposed", title = "Later work", blockers = enc)
+	_ = proposed_id
+
+	// list_blocked_jobs only lists queued jobs with unmet blockers.
+	waiting := list_blocked_jobs(db, context.temp_allocator)
+	testing.expect_value(t, len(waiting), 1)
+	testing.expect_value(t, waiting[0].id, blocked_id)
+	testing.expect(t, !waiting[0].blockers_met)
+
+	// claim_job skips the blocked job and claims the unblocked job.
+	j1, ok1 := claim_job(db, "Iris", context.temp_allocator)
+	testing.expect(t, ok1)
+	testing.expect_value(t, j1.id, unblocked_id)
+
+	_, ok2 := claim_job(db, "Owen", context.temp_allocator)
+	testing.expect(t, !ok2)
+
+	// Card reflects job_blockers and job_blockers_met.
+	tid := open_thread(db, "Rust rewrite", "Clara")
+	cid := add_card(db, Card{thread_id = tid, kind = "work", author = "Clara", body = "Port editor", page = "specify", section = "Specify", job_id = blocked_id, wave = 1})
+	c, cok := get_card(db, cid, context.temp_allocator)
+	testing.expect(t, cok)
+	testing.expect(t, !c.job_blockers_met)
+	parsed := parse_job_blockers(c.job_blockers, context.temp_allocator)
+	testing.expect_value(t, len(parsed), 2)
+	testing.expect_value(t, parsed[0].statement, "The vault is written in Rust")
+	testing.expect(t, !parsed[0].met)
+
+	// Marking only one blocker met keeps the job blocked.
+	parsed[0].met = true
+	testing.expect(t, update_job_blockers(db, blocked_id, parsed[:]))
+	_, ok3 := claim_job(db, "Owen", context.temp_allocator)
+	testing.expect(t, !ok3)
+
+	// Marking all blockers met unlocks the job for claiming.
+	parsed[1].met = true
+	testing.expect(t, update_job_blockers(db, blocked_id, parsed[:]))
+	testing.expect_value(t, len(list_blocked_jobs(db, context.temp_allocator)), 0)
+	j3, ok4 := claim_job(db, "Owen", context.temp_allocator)
+	testing.expect(t, ok4)
+	testing.expect_value(t, j3.id, blocked_id)
+	testing.expect(t, j3.blockers_met)
+
+	c2, _ := get_card(db, cid, context.temp_allocator)
+	testing.expect(t, c2.job_blockers_met)
+}

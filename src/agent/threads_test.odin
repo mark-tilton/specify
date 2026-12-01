@@ -526,3 +526,60 @@ test_same_page_move_post_and_accept :: proc(t: ^testing.T) {
 	v, _ := vault.get_thread_view(db, tid, context.temp_allocator)
 	testing.expect(t, v.awaiting_agent)
 }
+
+@(test)
+test_work_card_blockers_post_revise_and_render :: proc(t: ^testing.T) {
+	root, db := threads_fixture(t)
+	defer os.remove_all(root)
+	defer vault.close(db)
+
+	repo := test_temp_root(t)
+	defer os.remove_all(repo)
+	testing.expect(t, os.make_directory(fmt.tprintf("%s/.git", repo)) == nil)
+
+	testing.expect(t, strings.contains(CARD_GUIDE, "blockers"))
+
+	tid := vault.open_thread(db, "Large transition", "Clara")
+	id, reason := post_card(db, Post_Context{root = root, author = "Clara", target_repo = repo}, tid, "spec", "Spec > Work",
+		Card_Post{
+			kind     = "work",
+			title    = "Port app layer",
+			body     = "Port the app layer after the vault is ready.",
+			blockers = {"The vault is written in Rust", "The editor is written in Rust"},
+		})
+	testing.expect(t, id > 0)
+	testing.expect_value(t, reason, "")
+
+	c, found := vault.get_card(db, id, context.temp_allocator)
+	testing.expect(t, found)
+	testing.expect(t, !c.job_blockers_met)
+	blks := vault.parse_job_blockers(c.job_blockers, context.temp_allocator)
+	testing.expect_value(t, len(blks), 2)
+	testing.expect_value(t, blks[0].statement, "The vault is written in Rust")
+	testing.expect(t, !blks[0].met)
+
+	// Mark the first blocker met and verify card_line shows both met and unmet.
+	blks[0].met = true
+	testing.expect(t, vault.update_job_blockers(db, c.job_id, blks[:]))
+	c, _ = vault.get_card(db, id, context.temp_allocator)
+	sb := strings.builder_make(context.temp_allocator)
+	card_line(&sb, c, 1)
+	rendered := strings.to_string(sb)
+	testing.expect(t, strings.contains(rendered, "[met] The vault is written in Rust"))
+	testing.expect(t, strings.contains(rendered, "[unmet] The editor is written in Rust"))
+
+	// Revising blockers preserves met status for unchanged statements.
+	rev_json := strings.concatenate({`[{"card": `, fmt.tprintf("%d", id), `, "round": 1, "title": "", "quote": "", "body": "", "options": [], "blockers": ["The vault is written in Rust", "The UI uses iced"]}]`}, context.temp_allocator)
+	val, err := json.parse_string(rev_json, allocator = context.temp_allocator)
+	testing.expect_value(t, err, json.Error.None)
+	p := Pool{root = root}
+	apply_revisions(&p, db, tid, 1, val)
+
+	c2, _ := vault.get_card(db, id, context.temp_allocator)
+	blks2 := vault.parse_job_blockers(c2.job_blockers, context.temp_allocator)
+	testing.expect_value(t, len(blks2), 2)
+	testing.expect_value(t, blks2[0].statement, "The vault is written in Rust")
+	testing.expect(t, blks2[0].met)
+	testing.expect_value(t, blks2[1].statement, "The UI uses iced")
+	testing.expect(t, !blks2[1].met)
+}

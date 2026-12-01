@@ -52,9 +52,10 @@ Role_Backend :: struct {
 }
 
 Spec_Task :: enum {
-	Scout,  // reads everything and opens or adopts a thread
-	Turn,   // takes one turn on its thread
-	Triage, // turns a report into a thread
+	Scout,    // reads everything and opens or adopts a thread
+	Turn,     // takes one turn on its thread
+	Triage,   // turns a report into a thread
+	Blockers, // re-checks waiting jobs' blockers against the code and spec
 }
 
 Agent_Slot :: struct {
@@ -122,8 +123,9 @@ Pool :: struct {
 	vis_slots:     [dynamic]^Vis_Slot,
 	work_paused:   bool,
 	spec_paused:   bool,
-	scout_retry_at: i64, // after a failed scout, when to try again
-	followed_at:   i64,
+	scout_retry_at:    i64, // after a failed scout, when to try again
+	blockers_retry_at: i64, // after a failed blocker check, when to try again
+	followed_at:       i64,
 	tmp_seq:       int,
 
 	land_mu:       sync.Mutex,
@@ -432,6 +434,7 @@ dispatch_spec_agents :: proc(p: ^Pool, db: ^vault.DB, check_scout: bool) {
 	}
 
 	if !check_scout do return
+	dispatch_blocker_check(p, db)
 	sync.mutex_lock(&p.mu)
 	waiting := vault.now_ms() < p.scout_retry_at
 	sync.mutex_unlock(&p.mu)
@@ -440,6 +443,20 @@ dispatch_spec_agents :: proc(p: ^Pool, db: ^vault.DB, check_scout: bool) {
 	if !settled do return
 	if idle, _ := vault.kv_get(db, "scout_idle", context.temp_allocator); idle == fp do return
 	start_spec_agent(p, .Scout, fresh_agent_name(p, db), 0, fp)
+}
+
+@(private)
+dispatch_blocker_check :: proc(p: ^Pool, db: ^vault.DB) {
+	jobs := vault.list_blocked_jobs(db, context.temp_allocator)
+	if len(jobs) == 0 do return
+	sync.mutex_lock(&p.mu)
+	waiting := vault.now_ms() < p.blockers_retry_at
+	sync.mutex_unlock(&p.mu)
+	if waiting || spec_task_running(p, .Blockers) do return
+	fp, settled := blockers_fingerprint(p, db, jobs[:])
+	if !settled do return
+	if checked, _ := vault.kv_get(db, "blockers_checked", context.temp_allocator); checked == fp do return
+	start_spec_agent(p, .Blockers, fresh_agent_name(p, db), 0, fp)
 }
 
 // Whether a spec agent is running that task (for a turn: on that thread or under that name).
@@ -526,6 +543,12 @@ spec_agent_main :: proc(slot: ^Agent_Slot) {
 			p.scout_retry_at = vault.now_ms() + 60_000
 			sync.mutex_unlock(&p.mu)
 		}
+	case .Blockers:
+		if !check_waiting_blockers(slot, db) && !sync.atomic_load(&slot.stop_flag) {
+			sync.mutex_lock(&p.mu)
+			p.blockers_retry_at = vault.now_ms() + 60_000
+			sync.mutex_unlock(&p.mu)
+		}
 	}
 }
 
@@ -570,11 +593,14 @@ free_job :: proc(job: vault.Job) {
 	delete(job.section)
 	delete(job.section_text)
 	delete(job.base_text)
+	delete(job.title)
 	delete(job.summary)
 	delete(job.target_repo)
+	delete(job.request_quote)
 	delete(job.status)
 	delete(job.agent)
 	delete(job.result)
+	delete(job.blockers)
 }
 
 @(private)

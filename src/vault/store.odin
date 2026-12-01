@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:c"
 import "core:crypto/hash"
 import "core:encoding/hex"
+import "core:encoding/json"
 import "core:fmt"
 import "core:os"
 import "core:path/filepath"
@@ -45,6 +46,8 @@ CREATE TABLE IF NOT EXISTS jobs (
 	status        TEXT NOT NULL DEFAULT 'queued',
 	agent         TEXT NOT NULL DEFAULT '',
 	result        TEXT NOT NULL DEFAULT '',
+	blockers      TEXT NOT NULL DEFAULT '',
+	blockers_met  INTEGER NOT NULL DEFAULT 1,
 	created_at    INTEGER NOT NULL,
 	updated_at    INTEGER NOT NULL
 );
@@ -102,6 +105,11 @@ Section_State :: struct {
 	worked_at:     i64,
 }
 
+Job_Blocker :: struct {
+	statement: string,
+	met:       bool,
+}
+
 Job :: struct {
 	id:            i64,
 	page:          string,
@@ -116,6 +124,8 @@ Job :: struct {
 	status:        string, // queued | running | landed | failed
 	agent:         string,
 	result:        string,
+	blockers:      string,
+	blockers_met:  bool,
 	created_at:    i64,
 	updated_at:    i64,
 }
@@ -203,6 +213,8 @@ open :: proc(path: string) -> (^DB, bool) {
 	if column_exists(db, "agents", "comment_id") do _ = exec_sql(db, "ALTER TABLE agents RENAME COLUMN comment_id TO thread_id;")
 	if !ensure_column(db, "jobs", "title", "TEXT NOT NULL DEFAULT ''") ||
 	   !ensure_column(db, "jobs", "request_quote", "TEXT NOT NULL DEFAULT ''") ||
+	   !ensure_column(db, "jobs", "blockers", "TEXT NOT NULL DEFAULT ''") ||
+	   !ensure_column(db, "jobs", "blockers_met", "INTEGER NOT NULL DEFAULT 1") ||
 	   !ensure_column(db, "agents", "thread_id", "INTEGER NOT NULL DEFAULT 0") ||
 	   !ensure_column(db, "threads", "merged_into", "INTEGER NOT NULL DEFAULT 0") ||
 	   !ensure_column(db, "cards", "wave", "INTEGER NOT NULL DEFAULT 1") ||
@@ -383,7 +395,67 @@ reset_scouting :: proc(db: ^DB) {
 
 // --- jobs ---
 
-JOB_COLS :: "id, page, section, section_text, base_text, title, summary, target_repo, request_quote, report_id, status, agent, result, created_at, updated_at"
+JOB_COLS :: "id, page, section, section_text, base_text, title, summary, target_repo, request_quote, report_id, status, agent, result, created_at, updated_at, blockers, blockers_met"
+
+encode_job_blockers :: proc(blockers: []Job_Blocker, allocator := context.temp_allocator) -> (encoded: string, all_met: bool) {
+	clean := make([dynamic]Job_Blocker, 0, len(blockers), context.temp_allocator)
+	seen := make(map[string]bool, len(blockers), context.temp_allocator)
+	all_met = true
+	for b in blockers {
+		stmt := strings.trim_space(b.statement)
+		if len(stmt) == 0 || seen[stmt] do continue
+		seen[stmt] = true
+		if !b.met do all_met = false
+		append(&clean, Job_Blocker{statement = stmt, met = b.met})
+	}
+	if len(clean) == 0 do return "", true
+	data, err := json.marshal(clean[:], {}, allocator)
+	if err != nil do return "", true
+	return string(data), all_met
+}
+
+make_unmet_blockers :: proc(statements: []string, allocator := context.temp_allocator) -> (encoded: string, all_met: bool) {
+	items := make([dynamic]Job_Blocker, 0, len(statements), context.temp_allocator)
+	for s in statements {
+		trimmed := strings.trim_space(s)
+		if len(trimmed) > 0 do append(&items, Job_Blocker{statement = trimmed, met = false})
+	}
+	return encode_job_blockers(items[:], allocator)
+}
+
+parse_job_blockers :: proc(raw: string, allocator := context.temp_allocator) -> [dynamic]Job_Blocker {
+	out := make([dynamic]Job_Blocker, 0, 4, allocator)
+	trimmed := strings.trim_space(raw)
+	if len(trimmed) == 0 do return out
+	if strings.has_prefix(trimmed, "[") {
+		if val, err := json.parse_string(trimmed, allocator = context.temp_allocator); err == .None {
+			if arr, ok := val.(json.Array); ok {
+				for item in arr {
+					switch v in item {
+					case json.Object:
+						stmt := ""
+						if s, sok := v["statement"].(json.String); sok do stmt = strings.trim_space(s)
+						if len(stmt) == 0 do continue
+						met, _ := v["met"].(json.Boolean)
+						append(&out, Job_Blocker{statement = strings.clone(stmt, allocator), met = met})
+					case json.String:
+						stmt := strings.trim_space(v)
+						if len(stmt) == 0 do continue
+						append(&out, Job_Blocker{statement = strings.clone(stmt, allocator), met = false})
+					case json.Null, json.Integer, json.Float, json.Boolean, json.Array:
+					}
+				}
+				return out
+			}
+		}
+	}
+	for line in strings.split_lines(raw, context.temp_allocator) {
+		stmt := strings.trim_space(line)
+		if len(stmt) == 0 do continue
+		append(&out, Job_Blocker{statement = strings.clone(stmt, allocator), met = false})
+	}
+	return out
+}
 
 // Returns the first sentence of s (up to '.', '!' or '?' followed by whitespace or end, or first newline).
 first_sentence :: proc(s: string) -> string {
@@ -427,26 +499,32 @@ read_job :: proc(stmt: ^Stmt, allocator: runtime.Allocator) -> Job {
 		result        = col_str(stmt, 12, allocator),
 		created_at    = col_i64(stmt, 13),
 		updated_at    = col_i64(stmt, 14),
+		blockers      = col_str(stmt, 15, allocator),
+		blockers_met  = col_i64(stmt, 16) != 0,
 	}
 }
 
 // `status` is 'queued' to start right away or 'proposed' to wait for the user's approval.
-enqueue_job :: proc(db: ^DB, page, section, section_text, base_text, summary, target_repo: string, report_id: i64 = 0, status := "queued", request_quote := "", title := "") -> i64 {
+enqueue_job :: proc(db: ^DB, page, section, section_text, base_text, summary, target_repo: string, report_id: i64 = 0, status := "queued", request_quote := "", title := "", blockers := "") -> i64 {
 	now := now_ms()
+	parsed := parse_job_blockers(blockers, context.temp_allocator)
+	encoded_blockers, all_met := encode_job_blockers(parsed[:], context.temp_allocator)
 	if !exec_args(db,
-		"INSERT INTO jobs (page, section, section_text, base_text, title, summary, target_repo, request_quote, report_id, status, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11);",
-		page, section, section_text, base_text, strings.trim_space(title), summary, target_repo, request_quote, report_id, status, now) {
+		"INSERT INTO jobs (page, section, section_text, base_text, title, summary, target_repo, request_quote, report_id, status, blockers, blockers_met, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13);",
+		page, section, section_text, base_text, strings.trim_space(title), summary, target_repo, request_quote, report_id, status, encoded_blockers, all_met, now) {
 		return 0
 	}
 	return sqlite3_last_insert_rowid(db)
 }
 
 // Atomically claims the oldest queued job for an agent, once every earlier wave in its
-// thread is resolved. Jobs run concurrently; each lands on top of whatever landed first.
+// thread is resolved and all of its blockers hold. Jobs run concurrently; each lands on
+// top of whatever landed first.
 claim_job :: proc(db: ^DB, agent: string, allocator := context.allocator) -> (job: Job, ok: bool) {
 	stmt := prepare(db,
 		`UPDATE jobs SET status = 'running', agent = ?1, updated_at = ?2
 		 WHERE id = (SELECT id FROM jobs j WHERE status = 'queued'
+		   AND j.blockers_met != 0
 		   AND NOT EXISTS (
 		     SELECT 1 FROM cards w JOIN cards c ON c.thread_id = w.thread_id AND c.wave < w.wave
 		     WHERE w.job_id = j.id AND w.kind = 'work' AND ` + UNRESOLVED_SQL + `
@@ -459,6 +537,25 @@ claim_job :: proc(db: ^DB, agent: string, allocator := context.allocator) -> (jo
 	sqlite3_bind_int64(stmt, 2, now_ms())
 	if sqlite3_step(stmt) == SQLITE_ROW do return read_job(stmt, allocator), true
 	return {}, false
+}
+
+// Queued jobs still waiting on at least one unmet blocker, oldest first.
+list_blocked_jobs :: proc(db: ^DB, allocator := context.allocator) -> [dynamic]Job {
+	out := make([dynamic]Job, 0, 8, allocator)
+	stmt := prepare(db, "SELECT " + JOB_COLS + " FROM jobs WHERE status = 'queued' AND blockers_met = 0 ORDER BY id;")
+	if stmt == nil do return out
+	defer sqlite3_finalize(stmt)
+	for sqlite3_step(stmt) == SQLITE_ROW do append(&out, read_job(stmt, allocator))
+	return out
+}
+
+// Updates a job's blocker list and whether all blockers now hold.
+update_job_blockers :: proc(db: ^DB, id: i64, blockers: []Job_Blocker) -> bool {
+	encoded, all_met := encode_job_blockers(blockers, context.temp_allocator)
+	if !exec_args(db, "UPDATE jobs SET blockers = ?2, blockers_met = ?3, updated_at = ?4 WHERE id = ?1 AND status IN ('proposed', 'queued', 'failed', 'stopped');", id, encoded, all_met, now_ms()) {
+		return false
+	}
+	return sqlite3_changes(db) > 0
 }
 
 finish_job :: proc(db: ^DB, id: i64, status: string, result: string) {

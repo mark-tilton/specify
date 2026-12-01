@@ -32,11 +32,12 @@ CARD_ITEM_PROPS :: `
         "quote": { "type": "string" },
         "body": { "type": "string" },
         "options": ` + OPTION_ITEMS_SCHEMA + `,
+        "blockers": { "type": "array", "items": { "type": "string" } },
         "from_request": { "type": "boolean" },
         "target_page": { "type": "string" },
         "target_content": { "type": "string" }`
 
-CARD_ITEM_REQUIRED :: `"round", "kind", "title", "quote", "body", "options", "from_request", "target_page", "target_content"`
+CARD_ITEM_REQUIRED :: `"round", "kind", "title", "quote", "body", "options", "blockers", "from_request", "target_page", "target_content"`
 
 POSTS_SCHEMA :: `"posts": { "type": "array", "items": {
       "type": "object", "additionalProperties": false,
@@ -68,6 +69,9 @@ CARD_GUIDE :: "Cards are what a thread is made of. Each has its own kind:\n" +
 	"`target_content` the full Markdown the target page will have (for a same-page move, the whole page with the text repositioned), `options` empty.\n" +
 	"- `work`: the code doesn't do what the text says. Give it a short human-readable `title` (a few plain words saying what the work will do, e.g. \"Rebind ]t/[t to jump between threads\") " +
 	"and a concise `body` of one or two sentences; leave implementation detail like file paths out of the card (the work agent reads the repo itself). " +
+	"Split large transitions (such as a major refactor or rewrite) into many smaller work cards in one round so the user can approve them all at once. " +
+	"Use `blockers` to list spec-style statements that must hold before a work card starts (e.g. \"The vault is written in Rust\" or \"The spec decides how overlapping keybinds are handled\"); " +
+	"independent work cards with no unmet blockers run in parallel, while blocked ones wait until their blockers hold against the code and spec. " +
 	"The user approves or denies it. The text wins: a mismatch is work, never a question about whether they meant it. Set `from_request` when the text is a request rather than a statement.\n" +
 	"- `contradiction`: two statements in the pages can't both hold.\n" +
 	"- `disagreement`: a change goes against the spirit of the spec or sacrifices elegance; explain the tradeoff.\n" +
@@ -109,6 +113,14 @@ card_line :: proc(sb: ^strings.Builder, c: vault.Card, base: int) {
 			strings.write_string(sb, "    within the same page\n")
 		} else {
 			fmt.sbprintf(sb, "    to page `%s`\n", c.target_page)
+		}
+	case "work":
+		blockers := vault.parse_job_blockers(c.job_blockers, context.temp_allocator)
+		if len(blockers) > 0 {
+			strings.write_string(sb, "    blockers:\n")
+			for b in blockers {
+				fmt.sbprintf(sb, "      - [%s] %s\n", b.met ? "met" : "unmet", b.statement)
+			}
 		}
 	case "question", "suggestion", "disagreement", "contradiction":
 		opts := vault.parse_card_options(c.options, context.temp_allocator)
@@ -205,8 +217,23 @@ Card_Post :: struct {
 	kind, title, quote, body, options, target_page, target_content: string,
 	first_option:                                                   string,
 	option_items:                                                   []vault.Card_Option,
+	blockers:                                                       []string,
 	from_request:                                                   bool,
 	round:                                                          int,
+}
+
+@(private)
+parse_string_array :: proc(val: json.Value, allocator := context.temp_allocator) -> []string {
+	arr, ok := val.(json.Array)
+	if !ok || len(arr) == 0 do return nil
+	out := make([dynamic]string, 0, len(arr), allocator)
+	for item in arr {
+		if s, is_s := item.(json.String); is_s {
+			trimmed := strings.trim_space(s)
+			if len(trimmed) > 0 do append(&out, trimmed)
+		}
+	}
+	return out[:]
 }
 
 @(private)
@@ -270,6 +297,7 @@ parse_card_post :: proc(c: json.Object) -> Card_Post {
 		options        = vault.encode_card_options(items, context.temp_allocator),
 		first_option   = first_edit_option(items),
 		option_items   = items,
+		blockers       = parse_string_array(c["blockers"], context.temp_allocator),
 		target_page    = json_str(c, "target_page"),
 		target_content = json_str(c, "target_content"),
 	}
@@ -346,8 +374,9 @@ post_card :: proc(db: ^vault.DB, ctx: Post_Context, thread_id: i64, slug, sec_ke
 			break
 		}
 		st, _ := vault.get_section_state(db, slug, sec_key, context.temp_allocator)
+		encoded_blockers, _ := vault.make_unmet_blockers(post.blockers, context.temp_allocator)
 		c.job_id = vault.enqueue_job(db, slug, sec_key, sec_text, st.worked_text, body, repo,
-			report_id = ctx.report_id, status = ctx.auto_start ? "queued" : "proposed", request_quote = post.from_request ? quote : "", title = title)
+			report_id = ctx.report_id, status = ctx.auto_start ? "queued" : "proposed", request_quote = post.from_request ? quote : "", title = title, blockers = encoded_blockers)
 	case:
 		if len(body) == 0 do return 0, fmt.tprintf("%s card requires a non-empty body", kind)
 		if len(post.option_items) > 0 {
@@ -437,7 +466,22 @@ apply_revisions :: proc(p: ^Pool, db: ^vault.DB, thread_id: i64, base: int, item
 		}
 		wave := 0
 		if round, has_round := json_int(r["round"]); has_round && round > 0 do wave = base + int(round) - 1
-		if !vault.revise_card(db, id, body, quote, options, wave, json_str(r, "title")) {
+		blockers_str := ""
+		update_blockers := false
+		if c.kind == "work" {
+			if new_stmts := parse_string_array(r["blockers"], context.temp_allocator); len(new_stmts) > 0 {
+				existing := vault.parse_job_blockers(c.job_blockers, context.temp_allocator)
+				met_map := make(map[string]bool, len(existing), context.temp_allocator)
+				for b in existing do met_map[b.statement] = b.met
+				merged := make([dynamic]vault.Job_Blocker, 0, len(new_stmts), context.temp_allocator)
+				for stmt in new_stmts {
+					append(&merged, vault.Job_Blocker{statement = stmt, met = met_map[stmt]})
+				}
+				blockers_str, _ = vault.encode_job_blockers(merged[:], context.temp_allocator)
+				update_blockers = true
+			}
+		}
+		if !vault.revise_card(db, id, body, quote, options, wave, json_str(r, "title"), blockers_str, update_blockers) {
 			if drops != nil {
 				st := len(c.job_status) > 0 ? c.job_status : c.state
 				append(drops, fmt.tprintf("revise card #%d (%s) dropped: card is no longer revisable (%s)", id, c.kind, st))
@@ -721,14 +765,15 @@ TURN_SCHEMA :: `{
     ` + POSTS_SCHEMA + `,
     "revise": { "type": "array", "items": {
       "type": "object", "additionalProperties": false,
-      "required": ["card", "round", "title", "quote", "body", "options"],
+      "required": ["card", "round", "title", "quote", "body", "options", "blockers"],
       "properties": {
         "card": { "type": "integer" },
         "round": { "type": "integer" },
         "title": { "type": "string" },
         "quote": { "type": "string" },
         "body": { "type": "string" },
-        "options": ` + OPTION_ITEMS_SCHEMA + `
+        "options": ` + OPTION_ITEMS_SCHEMA + `,
+        "blockers": { "type": "array", "items": { "type": "string" } }
       } } },
     "withdraw": { "type": "array", "items": { "type": "integer" } },
     "received": { "type": "array", "items": {

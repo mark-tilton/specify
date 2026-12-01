@@ -3314,7 +3314,7 @@ card_status :: proc(c: vault.Card) -> string {
 	case "work":
 		switch c.job_status {
 		case "proposed": return "awaiting approval"
-		case "queued":   return "queued"
+		case "queued":   return c.job_blockers_met ? "queued" : "waiting on blockers"
 		case "running":  return "in progress"
 		case "failed":   return "failed"
 		case "stopped":  return "stopped"
@@ -4202,9 +4202,16 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 	// Lay out every card first so the list anchors to the bottom above the agents strip and input box.
 	opt_indent := m.cell_w + 8
 	opt_wrap_w := max(inner - 24 - opt_indent, m.cell_w * 6)
+	blocker_indent := m.cell_w + 6
+	blocker_wrap_w := max(inner - 24 - blocker_indent, m.cell_w * 6)
+	Blocker_Layout :: struct {
+		met:   bool,
+		lines: []string,
+	}
 	Card_Layout :: struct {
 		heading:   []string, // work card short title
 		body:      []string,
+		blockers:  [dynamic]Blocker_Layout, // work card blockers and whether they hold
 		extra:     [dynamic]string, // replacement, target, options or answer lines
 		opts:      [dynamic][]string, // interactive answer options of the live question
 		ctx_lines: []string,
@@ -4282,6 +4289,18 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 			}
 		}
 		if len(lay.extra) > 0 do h += f32(len(lay.extra)) * m.line_height + 6
+		if c.kind == "work" && len(c.job_blockers) > 0 {
+			blks := vault.parse_job_blockers(c.job_blockers, context.temp_allocator)
+			if len(blks) > 0 {
+				lay.blockers = make([dynamic]Blocker_Layout, 0, len(blks), context.temp_allocator)
+				h += 6 + m_sm.line_height + 2
+				for b in blks {
+					wl := wrap_input_lines(r, b.statement, blocker_wrap_w, .Regular)
+					append(&lay.blockers, Blocker_Layout{met = b.met, lines = wl[:]})
+					h += f32(max(len(wl), 1)) * m.line_height + 2
+				}
+			}
+		}
 		if live_choice || live_text {
 			app.question_card_idx = ci
 			ctx_txt := shared.get_fixed_str(app.question_ctx_buf[:], app.question_ctx_len)
@@ -4406,6 +4425,30 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 				ly += m.line_height
 			}
 			ly += 6
+		}
+		if len(lay.blockers) > 0 {
+			ly += 6
+			ui.draw_text(r, x + pad + 10, ly, "Blockers", ui.COL_FUJI_GRAY, .Small)
+			ly += m_sm.line_height + 2
+			for bl in lay.blockers {
+				icon := bl.met ? "✓" : "○"
+				icon_col := bl.met ? ui.COL_SPRING_GREEN : ui.COL_SURIMI_ORANGE
+				txt_col := bl.met ? ui.COL_FUJI_GRAY : ui.COL_OLD_WHITE
+				if later {
+					icon_col = ui.with_alpha(icon_col, 0.6)
+					txt_col = ui.with_alpha(txt_col, 0.6)
+				}
+				ui.draw_text(r, x + pad + 12, ly, icon, icon_col, .Regular)
+				if len(bl.lines) == 0 {
+					ly += m.line_height + 2
+				} else {
+					for ln in bl.lines {
+						ui.draw_text(r, x + pad + 12 + blocker_indent, ly, ln, txt_col, .Regular)
+						ly += m.line_height
+					}
+					ly += 2
+				}
+			}
 		}
 		if ci == app.question_card_idx {
 			if len(lay.opts) > 0 {

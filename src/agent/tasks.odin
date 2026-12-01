@@ -20,7 +20,36 @@ Schema :: enum {
 	Triage,
 	Statement,
 	Vis,
+	Blockers,
 }
+
+BLOCKERS_SCHEMA :: `{
+  "type": "object", "additionalProperties": false,
+  "required": ["jobs"],
+  "properties": {
+    "jobs": {
+      "type": "array",
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["job_id", "blockers"],
+        "properties": {
+          "job_id": { "type": "integer" },
+          "blockers": {
+            "type": "array",
+            "items": {
+              "type": "object", "additionalProperties": false,
+              "required": ["statement", "met"],
+              "properties": {
+                "statement": { "type": "string" },
+                "met": { "type": "boolean" }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}`
 
 VIS_SCHEMA :: `{
   "type": "object", "additionalProperties": false,
@@ -49,7 +78,8 @@ SCHEMA_JSON := [Schema]string{
     "summary": { "type": "string" }
   }
 }`,
-	.Vis = VIS_SCHEMA,
+	.Vis      = VIS_SCHEMA,
+	.Blockers = BLOCKERS_SCHEMA,
 }
 
 @(private)
@@ -558,6 +588,125 @@ draw_vis_task :: proc(p: ^Pool, db: ^vault.DB, agent_name: string, stop_flag: ^b
 		return
 	}
 	_ = commit_vis_draw(db, p.root, task.slug, task.key, src, "ready", task.claim_ts)
+}
+
+// --- blockers ---
+
+// Fingerprint of waiting blocked jobs, the spec, and relevant repo heads.
+// Changes whenever a waiting job is added or revised, work lands in a repo, or a page changes.
+blockers_fingerprint :: proc(p: ^Pool, db: ^vault.DB, jobs: []vault.Job) -> (fp: string, settled: bool) {
+	if len(jobs) == 0 do return "", false
+	pages := vault.list_pages(p.root, context.temp_allocator)
+	now := vault.now_ms()
+	for pg in pages {
+		if now - pg.mtime_ms < SETTLE_MS || is_being_edited(p, pg.slug) do return "", false
+	}
+	_, _, spec_hash, _, ok := build_spec_snapshots(p.root, pages[:])
+	if !ok do return "", false
+	sb := strings.builder_make(context.temp_allocator)
+	strings.write_string(&sb, spec_hash)
+	for j in jobs {
+		fmt.sbprintf(&sb, "|j%d", j.id)
+		for b in vault.parse_job_blockers(j.blockers, context.temp_allocator) {
+			strings.write_byte(&sb, '\x1f')
+			strings.write_string(&sb, b.statement)
+		}
+	}
+	no_stop := false
+	for h in repo_heads(p, db, pages[:], &no_stop) do fmt.sbprintf(&sb, "|%s@%s", h.repo, h.head)
+	return vault.hash_text(strings.to_string(sb), context.temp_allocator), true
+}
+
+@(private)
+apply_blocker_check :: proc(db: ^vault.DB, jobs: []vault.Job, obj: json.Object) -> int {
+	arr, ok := obj["jobs"].(json.Array)
+	if !ok do return 0
+	by_id := make(map[i64]vault.Job, len(jobs), context.temp_allocator)
+	for j in jobs do by_id[j.id] = j
+	updated := 0
+	for item in arr {
+		entry, is_obj := item.(json.Object)
+		if !is_obj do continue
+		jid, jid_ok := json_int(entry["job_id"])
+		if !jid_ok do continue
+		job, found := by_id[jid]
+		if !found do continue
+		blks_arr, has_blks := entry["blockers"].(json.Array)
+		if !has_blks do continue
+		met_by_stmt := make(map[string]bool, len(blks_arr), context.temp_allocator)
+		seen_stmt := make(map[string]bool, len(blks_arr), context.temp_allocator)
+		for bitem in blks_arr {
+			bobj, bis_obj := bitem.(json.Object)
+			if !bis_obj do continue
+			stmt := json_str(bobj, "statement")
+			if len(stmt) == 0 do continue
+			met, _ := bobj["met"].(json.Boolean)
+			met_by_stmt[stmt] = met
+			seen_stmt[stmt] = true
+		}
+		existing := vault.parse_job_blockers(job.blockers, context.temp_allocator)
+		if len(existing) == 0 do continue
+		changed := false
+		for &b in existing {
+			if seen_stmt[b.statement] && b.met != met_by_stmt[b.statement] {
+				b.met = met_by_stmt[b.statement]
+				changed = true
+			}
+		}
+		if changed {
+			if vault.update_job_blockers(db, job.id, existing[:]) {
+				updated += 1
+			}
+		}
+	}
+	return updated
+}
+
+// Re-checks blockers of every waiting (queued & blocked) job against the code and spec.
+// Returns true when the check completed, false when the agent call failed.
+check_waiting_blockers :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
+	p := slot.pool
+	jobs := vault.list_blocked_jobs(db, context.temp_allocator)
+	if len(jobs) == 0 {
+		if len(slot.fingerprint) > 0 do vault.kv_set(db, "blockers_checked", slot.fingerprint)
+		return true
+	}
+	pages := vault.list_pages(p.root, context.temp_allocator)
+	snaps, _, _, _, ok := build_spec_snapshots(p.root, pages[:])
+	if !ok do return false
+	set_busy(slot, db, .Review, "checking", "checking work blockers")
+
+	sb := strings.builder_make(context.temp_allocator)
+	fmt.sbprintf(&sb, "You are %s, a Specify agent checking whether the blockers of waiting work jobs now hold.\n\n", slot.name)
+	write_context_intro(&sb, p)
+	strings.write_string(&sb,
+		"Each waiting job below lists one or more blocker statements written like spec statements. " +
+		"Check each blocker against the actual code in the job's repository and the current spec pages below — verify facts in the code rather than assuming them. " +
+		"Set `met` to `true` only when the statement holds right now; otherwise `false`. " +
+		"Return every waiting job with its exact `job_id` and every one of its blocker `statement` strings unchanged.\n\n")
+	strings.write_string(&sb, "## Waiting jobs\n\n")
+	for j in jobs {
+		label := vault.job_display_title(j.title, j.summary)
+		fmt.sbprintf(&sb, "- Job #%d (`%s` § \"%s\", repo `%s`): %s\n", j.id, j.page, j.section, j.target_repo, label)
+		if s := strings.trim_space(j.summary); len(s) > 0 && s != label {
+			fmt.sbprintf(&sb, "  summary: %s\n", s)
+		}
+		for b in vault.parse_job_blockers(j.blockers, context.temp_allocator) {
+			fmt.sbprintf(&sb, "  - [%s] %s\n", b.met ? "met" : "unmet", b.statement)
+		}
+	}
+	strings.write_string(&sb, "\n## The spec\n\n")
+	for s in snaps {
+		fmt.sbprintf(&sb, "### Page `%s` (`%s`)\n\n%s\n\n", s.pg.slug, page_ref(p, s.pg.slug), s.text)
+	}
+
+	obj, aok := ask(slot, db, .Blockers, strings.to_string(sb))
+	if !aok do return false
+	_ = apply_blocker_check(db, jobs[:], obj)
+	if len(slot.fingerprint) > 0 {
+		vault.kv_set(db, "blockers_checked", slot.fingerprint)
+	}
+	return true
 }
 
 // --- work ---
