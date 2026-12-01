@@ -682,12 +682,10 @@ vis_media_dims :: proc(app: ^App_State, kind: editor.Vis_Kind, source: string) -
 refresh_vis :: proc(app: ^App_State, pane_w: f32) {
 	text := editor.buffer_text(&app.buf)
 	cur_edit_fence := -1
-	if app.buf.mode == .Insert {
-		for v in app.vis_views {
-			if editor.cursor_in_fence(text, app.buf.cursor, v.fence) {
-				cur_edit_fence = v.fence.start
-				break
-			}
+	for v in app.vis_views {
+		if editor.cursor_in_fence(text, app.buf.cursor, v.fence) {
+			cur_edit_fence = v.fence.start
+			break
 		}
 	}
 	// Check if any media dimensions changed since last layout
@@ -740,9 +738,9 @@ refresh_vis :: proc(app: ^App_State, pane_w: f32) {
 		v.media_w, v.media_h = vis_media_dims(app, v.kind, v.source)
 		v.card_h, _, _ = editor.vis_card_layout(v.source, card_w, m_small, v.media_w, v.media_h)
 
-		editing_this := app.buf.mode == .Insert && editor.cursor_in_fence(text, app.buf.cursor, f)
+		editing_this := editor.cursor_in_fence(text, app.buf.cursor, f)
 		if editing_this do app.vis_edit_fence_start = f.start
-		v.replaced = editor.vis_block_should_replace(v.status, v.source, app.buf.mode, text, app.buf.cursor, f)
+		v.replaced = editor.vis_block_should_replace(v.status, v.source, text, app.buf.cursor, f)
 		append(&app.vis_views, v)
 
 		if v.replaced {
@@ -3348,7 +3346,7 @@ render_vis_cards :: proc(app: ^App_State, r: ^ui.Renderer, px, py, pw, ph: f32) 
 	clear(&app.vis_card_hits)
 	clear(&app.video_controls)
 	for v in app.vis_views {
-		editing_this := b.mode == .Insert && editor.cursor_in_fence(text, b.cursor, v.fence)
+		editing_this := editor.cursor_in_fence(text, b.cursor, v.fence)
 		if editing_this do continue
 
 		y := f32(-1)

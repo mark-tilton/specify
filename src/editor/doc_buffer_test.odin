@@ -416,34 +416,32 @@ test_visual_mode_transitions_and_swap :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_vis_replacement_and_insert_restore :: proc(t: ^testing.T) {
+test_vis_replacement_and_cursor_restore :: proc(t: ^testing.T) {
 	page := "intro\n```vis\nA flowchart showing the agent flow\n```\noutro"
 	fences := vault.parse_fences(page, .Vis, context.temp_allocator)
 	testing.expect_value(t, len(fences), 1)
 	f := fences[0]
 
-	// Ready vis with source replaces the block in Normal mode, even when cursor is on it.
-	testing.expect(t, vis_block_should_replace("ready", "A -> B", .Normal, page, f.start, f))
-	testing.expect(t, vis_block_should_replace("ready", "A -> B", .Visual, page, f.start + 8, f))
-	// Pending/failed/empty vis does not replace the block.
-	testing.expect(t, !vis_block_should_replace("pending", "", .Normal, page, 0, f))
-	testing.expect(t, !vis_block_should_replace("failed", "A -> B", .Normal, page, 0, f))
-	testing.expect(t, !vis_block_should_replace("none", "", .Normal, page, 0, f))
+	// Ready/stale/pending-with-source vis replaces the block when cursor is outside the fence.
+	testing.expect(t, vis_block_should_replace("ready", "A -> B", page, 0, f))
+	testing.expect(t, vis_block_should_replace("stale", "A -> B", page, 0, f))
+	testing.expect(t, vis_block_should_replace("pending", "A -> B", page, f.end, f))
+	// Pending-without-source/failed/none vis does not replace the block.
+	testing.expect(t, !vis_block_should_replace("pending", "", page, 0, f))
+	testing.expect(t, !vis_block_should_replace("failed", "A -> B", page, 0, f))
+	testing.expect(t, !vis_block_should_replace("none", "", page, 0, f))
 
-	// Entering Insert mode while cursor is anywhere on the vis fence restores the code block.
-	testing.expect(t, !vis_block_should_replace("ready", "A -> B", .Insert, page, f.start, f))
-	testing.expect(t, !vis_block_should_replace("ready", "A -> B", .Insert, page, f.start + 10, f))
-	testing.expect(t, !vis_block_should_replace("ready", "A -> B", .Insert, page, f.closing_line, f))
-	// Entering Insert mode outside the fence keeps the visualization replaced.
-	testing.expect(t, vis_block_should_replace("ready", "A -> B", .Insert, page, 0, f))
-	testing.expect(t, vis_block_should_replace("ready", "A -> B", .Insert, page, f.end, f))
+	// Cursor anywhere on the vis fence restores the code block (regardless of editor mode).
+	testing.expect(t, !vis_block_should_replace("ready", "A -> B", page, f.start, f))
+	testing.expect(t, !vis_block_should_replace("ready", "A -> B", page, f.start + 10, f))
+	testing.expect(t, !vis_block_should_replace("ready", "A -> B", page, f.closing_line, f))
 
 	// EOF fence with no trailing newline: cursor at len(text) (e.g. `A` on closing ```) still counts as on the fence.
 	eof_page := "```vis\nflow\n```"
 	eof_fences := vault.parse_fences(eof_page, .Vis, context.temp_allocator)
 	testing.expect_value(t, len(eof_fences), 1)
 	testing.expect(t, cursor_in_fence(eof_page, len(eof_page), eof_fences[0]))
-	testing.expect(t, !vis_block_should_replace("ready", "A -> B", .Insert, eof_page, len(eof_page), eof_fences[0]))
+	testing.expect(t, !vis_block_should_replace("ready", "A -> B", eof_page, len(eof_page), eof_fences[0]))
 }
 
 @(test)
