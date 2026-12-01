@@ -543,3 +543,164 @@ test_review_moves_schema_and_apply :: proc(t: ^testing.T) {
 	testing.expect_value(t, cms[1].target_page, "existing")
 	testing.expect_value(t, cms[1].target_content, "# Existing\n\nAlready here.\n\n## Cache\nCache details belong in existing.")
 }
+
+@(test)
+test_reply_and_answer_can_change_thread_kind :: proc(t: ^testing.T) {
+	// Verify schemas include kind and work-job fields.
+	r_schema, r_err := json.parse_string(SCHEMA_JSON[.Reply], allocator = context.temp_allocator)
+	testing.expect(t, r_err == .None)
+	r_props := r_schema.(json.Object)["properties"].(json.Object)
+	_, r_has_kind := r_props["kind"]
+	_, r_has_body := r_props["body"]
+	_, r_has_opts := r_props["options"]
+	_, r_has_repo := r_props["target_repo"]
+	testing.expect(t, r_has_kind && r_has_body && r_has_opts && r_has_repo)
+
+	e_schema, e_err := json.parse_string(SCHEMA_JSON[.Edit_Request], allocator = context.temp_allocator)
+	testing.expect(t, e_err == .None)
+	e_props := e_schema.(json.Object)["properties"].(json.Object)
+	_, e_has_kind := e_props["kind"]
+	_, e_has_opts := e_props["options"]
+	_, e_has_repo := e_props["target_repo"]
+	testing.expect(t, e_has_kind && e_has_opts && e_has_repo)
+
+	root := test_temp_root(t)
+	defer os.remove_all(root)
+	repo := fmt.tprintf("%s/repo", root)
+	_ = os.make_directory_all(fmt.tprintf("%s/.git", repo))
+	sec_text := "## Comments\nThreads can change kind.\nAnother sentence here.\nThird line locked.\n"
+	testing.expect(t, vault.write_page(root, "spec", fmt.tprintf("# Spec\n\n%s", sec_text)))
+
+	db, ok := vault.open(vault.state_db_path(root, context.temp_allocator))
+	testing.expect(t, ok)
+	defer vault.close(db)
+	p := Pool{root = root}
+
+	parse_obj :: proc(raw: string) -> json.Object {
+		v, _ := json.parse_string(raw, allocator = context.temp_allocator)
+		return v.(json.Object)
+	}
+
+	// 1. Reply turns a question into a work request, enqueues a proposed job, and reopens the section.
+	vault.mark_reviewed(db, "spec", "Spec > Comments", sec_text)
+	qid := vault.add_comment(db, "spec", "Spec > Comments", "Threads can change kind.", "question", "Should replies reclassify?", "Yes\nNo", "Clara")
+	_ = vault.add_reply(db, qid, "You", "human", "Yes, implement it now.")
+	cm, _ := vault.get_comment(db, qid, context.temp_allocator)
+	apply_reply_result(&p, db, cm, "Nadia", parse_obj(fmt.tprintf(`{{
+		"reply": "Turned this into a work request.",
+		"resolve": false,
+		"kind": "work",
+		"body": "Allow replies to change thread kind",
+		"options": [],
+		"target_repo": "%s"
+	}}`, repo)))
+	cm, _ = vault.get_comment(db, qid, context.temp_allocator)
+	testing.expect_value(t, cm.kind, "work")
+	testing.expect_value(t, cm.body, "Allow replies to change thread kind")
+	testing.expect_value(t, cm.options, "")
+	testing.expect(t, cm.job_id > 0)
+	testing.expect_value(t, cm.job_status, "proposed")
+	testing.expect(t, !cm.awaiting_agent)
+	st, _ := vault.get_section_state(db, "spec", "Spec > Comments", context.temp_allocator)
+	testing.expect_value(t, st.reviewed_text, "")
+	job1_id := cm.job_id
+
+	// 2. Reply revises the proposed work plan in place without creating a second job.
+	_ = vault.add_reply(db, qid, "You", "human", "Also cover answers.")
+	cm, _ = vault.get_comment(db, qid, context.temp_allocator)
+	apply_reply_result(&p, db, cm, "Nadia", parse_obj(`{
+		"reply": "Updated the work plan.",
+		"resolve": false,
+		"kind": "",
+		"body": "Allow replies and answers to change thread kind",
+		"options": [],
+		"target_repo": ""
+	}`))
+	cm, _ = vault.get_comment(db, qid, context.temp_allocator)
+	testing.expect_value(t, cm.kind, "work")
+	testing.expect_value(t, cm.job_id, job1_id)
+	testing.expect_value(t, cm.body, "Allow replies and answers to change thread kind")
+	jobs := vault.list_jobs(db, 10, context.temp_allocator)
+	testing.expect_value(t, len(jobs), 1)
+	testing.expect_value(t, jobs[0].summary, "Allow replies and answers to change thread kind")
+
+	// 3. Reply turns the proposed work thread into a contradiction, withdrawing the job.
+	_ = vault.add_reply(db, qid, "You", "human", "Wait, this conflicts with another section.")
+	cm, _ = vault.get_comment(db, qid, context.temp_allocator)
+	apply_reply_result(&p, db, cm, "Nadia", parse_obj(`{
+		"reply": "Withdrew the work request and marked as contradiction.",
+		"resolve": false,
+		"kind": "contradiction",
+		"body": "Conflicts with another section",
+		"options": [],
+		"target_repo": ""
+	}`))
+	cm, _ = vault.get_comment(db, qid, context.temp_allocator)
+	testing.expect_value(t, cm.kind, "contradiction")
+	testing.expect_value(t, cm.job_id, i64(0))
+	testing.expect_value(t, cm.job_status, "")
+	jobs = vault.list_jobs(db, 10, context.temp_allocator)
+	testing.expect_value(t, jobs[0].status, "withdrawn")
+
+	// 4. Answer turns a proposed work thread into an edit request and withdraws its job.
+	j2 := vault.enqueue_job(db, "spec", "Spec > Comments", sec_text, "", "Old work plan", repo, status = "proposed")
+	wid := vault.add_comment(db, "spec", "Spec > Comments", "Another sentence here.", "work", "Old work plan", author = "Clara", job_id = j2)
+	_ = vault.add_reply(db, wid, "You", "answer", "Change the spec wording instead.")
+	wcm, _ := vault.get_comment(db, wid, context.temp_allocator)
+	testing.expect(t, apply_edit_request_result(&p, db, wcm, "Nadia", parse_obj(`{
+		"kind": "edit",
+		"quote": "Another sentence here.",
+		"replacement": "Updated sentence here.",
+		"summary": "Update sentence instead of doing work",
+		"options": [],
+		"target_repo": ""
+	}`)))
+	wcm, _ = vault.get_comment(db, wid, context.temp_allocator)
+	testing.expect_value(t, wcm.kind, "edit")
+	testing.expect_value(t, wcm.options, "Updated sentence here.")
+	testing.expect_value(t, wcm.job_id, i64(0))
+	jobs = vault.list_jobs(db, 10, context.temp_allocator)
+	found_j2_withdrawn := false
+	for j in jobs {
+		if j.id == j2 && j.status == "withdrawn" do found_j2_withdrawn = true
+	}
+	testing.expect(t, found_j2_withdrawn)
+
+	// 5. Answer turns an edit thread into a work request, enqueueing a proposed job.
+	_ = vault.add_reply(db, wid, "You", "answer", "Actually keep the text and implement it.")
+	wcm, _ = vault.get_comment(db, wid, context.temp_allocator)
+	testing.expect(t, apply_edit_request_result(&p, db, wcm, "Nadia", parse_obj(fmt.tprintf(`{{
+		"kind": "work",
+		"quote": "",
+		"replacement": "",
+		"summary": "Implement another sentence behavior",
+		"options": [],
+		"target_repo": "%s"
+	}}`, repo))))
+	wcm, _ = vault.get_comment(db, wid, context.temp_allocator)
+	testing.expect_value(t, wcm.kind, "work")
+	testing.expect_value(t, wcm.quote, "Another sentence here.")
+	testing.expect(t, wcm.job_id > 0 && wcm.job_id != j2)
+	testing.expect_value(t, wcm.job_status, "proposed")
+
+	// 6. Locked (running) work thread cannot be reclassified by a reply.
+	j3 := vault.enqueue_job(db, "spec", "Spec > Comments", sec_text, "", "Running work", repo, status = "queued")
+	_, claimed := vault.claim_job(db, "Iris", context.temp_allocator)
+	testing.expect(t, claimed)
+	lid := vault.add_comment(db, "spec", "Spec > Comments", "Third line locked.", "work", "Running work", author = "Clara", job_id = j3)
+	_ = vault.add_reply(db, lid, "You", "human", "Make this a note instead.")
+	lcm, _ := vault.get_comment(db, lid, context.temp_allocator)
+	apply_reply_result(&p, db, lcm, "Nadia", parse_obj(`{
+		"reply": "Cannot change while running.",
+		"resolve": false,
+		"kind": "note",
+		"body": "Just a note",
+		"options": [],
+		"target_repo": ""
+	}`))
+	lcm, _ = vault.get_comment(db, lid, context.temp_allocator)
+	testing.expect_value(t, lcm.kind, "work")
+	testing.expect_value(t, lcm.job_id, j3)
+	testing.expect_value(t, lcm.job_status, "running")
+	testing.expect(t, !lcm.awaiting_agent)
+}

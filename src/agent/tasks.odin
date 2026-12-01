@@ -81,19 +81,26 @@ SCHEMA_JSON := [Schema]string{
 }`,
 	.Reply = `{
   "type": "object", "additionalProperties": false,
-  "required": ["reply", "resolve"],
+  "required": ["reply", "resolve", "kind", "body", "options", "target_repo"],
   "properties": {
     "reply": { "type": "string" },
-    "resolve": { "type": "boolean" }
+    "resolve": { "type": "boolean" },
+    "kind": { "type": "string", "enum": ["", "grammar", "structure", "suggestion", "note", "question", "answer", "edit", "duplicate", "contradiction", "work"] },
+    "body": { "type": "string" },
+    "options": { "type": "array", "items": { "type": "string" } },
+    "target_repo": { "type": "string" }
   }
 }`,
 	.Edit_Request = `{
   "type": "object", "additionalProperties": false,
-  "required": ["quote", "replacement", "summary"],
+  "required": ["kind", "quote", "replacement", "summary", "options", "target_repo"],
   "properties": {
+    "kind": { "type": "string", "enum": ["", "grammar", "structure", "suggestion", "note", "question", "answer", "edit", "duplicate", "contradiction", "work"] },
     "quote": { "type": "string" },
     "replacement": { "type": "string" },
-    "summary": { "type": "string" }
+    "summary": { "type": "string" },
+    "options": { "type": "array", "items": { "type": "string" } },
+    "target_repo": { "type": "string" }
   }
 }`,
 	.Answer = `{
@@ -737,39 +744,217 @@ is_comment_answer :: proc(replies: []vault.Reply) -> bool {
 }
 
 @(private)
-apply_edit_request_result :: proc(p: ^Pool, db: ^vault.DB, cm: vault.Comment, author: string, obj: json.Object) -> bool {
-	quote := strings.trim_space(json_str(obj, "quote"))
-	replacement := strings.trim_space(json_str(obj, "replacement"))
-	summary := strings.trim_space(json_str(obj, "summary"))
-	if len(replacement) == 0 {
-		vault.set_comment_awaiting(db, cm.id, false)
-		return false
+is_valid_reclassify_kind :: proc(kind: string) -> bool {
+	switch kind {
+	case "grammar", "structure", "suggestion", "note", "question", "answer", "edit", "duplicate", "contradiction", "work":
+		return true
 	}
-	if len(summary) == 0 do summary = "Proposed edit from your answer."
-	text, _ := vault.read_page(p.root, cm.page, context.temp_allocator)
+	return false
+}
+
+// Updates a thread's kind, text and options, reconciling any attached work job
+// (revising its plan, enqueueing a new proposed job, or withdrawing an old one).
+@(private)
+reclassify_thread :: proc(
+	p: ^Pool,
+	db: ^vault.DB,
+	cm: vault.Comment,
+	author: string,
+	new_kind: string,
+	quote: string,
+	body: string,
+	options: string,
+	target_repo: string,
+	fold_overlaps: bool,
+) -> (updated: bool, locked: bool) {
+	text, ok := vault.read_page(p.root, cm.page, context.temp_allocator)
+	if !ok do return false, false
 	secs := vault.parse_sections(text, context.temp_allocator)
-	t := vault.Thread{page = cm.page, section = cm.section, quote = quote, kind = "edit", body = summary, options = replacement, author = author}
+	sec_text := ""
+	if si := vault.find_section(secs[:], cm.section); si >= 0 {
+		sec_text = text[secs[si].start:secs[si].end]
+	}
+
+	kind := new_kind
+	new_body := strings.trim_space(body)
+	if len(new_body) == 0 do new_body = cm.body
+	opts := options
+	keep_proposed_job := kind == "work" && cm.kind == "work" && cm.job_id > 0 && cm.job_status == "proposed"
+	repo := ""
+	if kind == "work" && !keep_proposed_job {
+		r, repo_ok := resolve_repo(target_repo)
+		if !repo_ok {
+			kind = "question"
+			new_body = fmt.tprintf("This needs a code change (%s), but I couldn't tell which repository it belongs in. Where does it live?", new_body)
+			opts = ""
+		}
+		repo = r
+	}
+
+	t := vault.Thread{
+		page    = cm.page,
+		section = cm.section,
+		quote   = quote,
+		kind    = kind,
+		body    = new_body,
+		options = opts,
+		author  = author,
+		job_id  = keep_proposed_job ? cm.job_id : 0,
+	}
 	for _ in 0 ..< 4 {
 		conflict, other := vault.update_thread(db, text, secs[:], cm.id, t, context.temp_allocator)
 		switch conflict {
 		case .None:
-			return true
+			switch {
+			case keep_proposed_job:
+				vault.set_job_plan(db, cm.job_id, new_body, sec_text)
+			case kind == "work":
+				st, _ := vault.get_section_state(db, cm.page, cm.section, context.temp_allocator)
+				attach_job(db, cm.id, vault.enqueue_job(db, cm.page, cm.section, sec_text, st.worked_text, new_body, repo, status = "proposed"))
+			case cm.kind == "work" && cm.job_id > 0:
+				vault.withdraw_job(db, cm.job_id, "withdrawn")
+			}
+			if vault.is_blocking_kind(cm.kind) && !vault.is_blocking_kind(kind) && vault.count_blocking_comments(db, cm.page, cm.section) == 0 {
+				vault.mark_reviewed(db, cm.page, cm.section, "")
+			}
+			return true, false
 		case .Overlap:
+			if !fold_overlaps {
+				if t.quote != cm.quote {
+					t.quote = cm.quote
+					continue
+				}
+				return false, false
+			}
 			// The edit rewrites text another thread is about; fold that thread into this one.
 			vault.add_reply(db, cm.id, author, "agent", fmt.tprintf("Folded in #%d (%s): %s", other.id, other.kind, other.body))
 			vault.set_comment_status(db, other.id, "merged")
 			vault.resolve_reports_for_comment(db, other.id)
 			if other.kind == "work" && other.job_id > 0 do vault.withdraw_job(db, other.job_id, "withdrawn")
 		case .Unanchored:
+			if len(t.quote) == 0 do return false, false
 			t.quote = ""
-		case .Locked, .Closed:
+		case .Locked:
+			return false, true
+		case .Closed:
+			return false, false
+		}
+	}
+	return false, false
+}
+
+@(private)
+apply_edit_request_result :: proc(p: ^Pool, db: ^vault.DB, cm: vault.Comment, author: string, obj: json.Object) -> bool {
+	raw_kind := json_str(obj, "kind")
+	kind := len(raw_kind) > 0 ? raw_kind : "edit"
+	if !is_valid_reclassify_kind(kind) {
+		vault.set_comment_awaiting(db, cm.id, false)
+		return false
+	}
+
+	quote := strings.trim_space(json_str(obj, "quote"))
+	replacement := strings.trim_space(json_str(obj, "replacement"))
+	summary := strings.trim_space(json_str(obj, "summary"))
+
+	if kind == "edit" {
+		if len(replacement) == 0 {
+			vault.set_comment_awaiting(db, cm.id, false)
+			return false
+		}
+		if len(summary) == 0 do summary = "Proposed edit from your answer."
+		updated, locked := reclassify_thread(p, db, cm, author, "edit", quote, summary, replacement, "", fold_overlaps = true)
+		if locked {
 			vault.add_reply(db, cm.id, author, "agent", "That text is being implemented right now; answer again once the work lands and I'll draft the edit.")
 			vault.set_comment_awaiting(db, cm.id, false)
 			return false
 		}
+		if !updated {
+			vault.set_comment_awaiting(db, cm.id, false)
+			return false
+		}
+		return true
 	}
-	vault.set_comment_awaiting(db, cm.id, false)
-	return false
+
+	if len(quote) == 0 do quote = cm.quote
+	opts := json_strs(obj, "options")
+	if (kind == "suggestion" || kind == "grammar") && len(opts) == 0 && len(replacement) > 0 {
+		opts = replacement
+	}
+	target_repo := json_str(obj, "target_repo")
+	updated, locked := reclassify_thread(p, db, cm, author, kind, quote, summary, opts, target_repo, fold_overlaps = false)
+	if locked {
+		vault.add_reply(db, cm.id, author, "agent", "That text is being implemented right now; answer again once the work lands.")
+		vault.set_comment_awaiting(db, cm.id, false)
+		return false
+	}
+	if !updated {
+		vault.set_comment_awaiting(db, cm.id, false)
+		return false
+	}
+	return true
+}
+
+@(private)
+apply_reply_result :: proc(p: ^Pool, db: ^vault.DB, cm: vault.Comment, author: string, obj: json.Object) {
+	reply := json_str(obj, "reply")
+	resolve, _ := obj["resolve"].(json.Boolean)
+	if resolve {
+		if len(reply) > 0 {
+			vault.add_reply(db, cm.id, author, "agent", reply)
+		} else {
+			vault.set_comment_awaiting(db, cm.id, false)
+		}
+		resolve_comment(db, cm, reopen_section = true)
+		return
+	}
+
+	raw_kind := json_str(obj, "kind")
+	body := json_str(obj, "body")
+	raw_opts := json_strs(obj, "options")
+	target_repo := json_str(obj, "target_repo")
+
+	target_kind := cm.kind
+	kind_changed := false
+	if len(raw_kind) > 0 && is_valid_reclassify_kind(raw_kind) {
+		target_kind = raw_kind
+		kind_changed = raw_kind != cm.kind
+	}
+
+	opts := raw_opts
+	if target_kind == "edit" {
+		if arr, ok := obj["options"].(json.Array); ok && len(arr) > 0 {
+			first := strings.trim_space(arr[0].(json.String) or_else "")
+			if len(first) > 0 && first != strings.trim_space(cm.quote) {
+				opts = first
+			} else {
+				target_kind = cm.kind
+				kind_changed = false
+				opts = cm.options
+			}
+		} else if kind_changed {
+			target_kind = cm.kind
+			kind_changed = false
+			opts = cm.options
+		} else {
+			opts = cm.options
+		}
+	} else if !kind_changed && len(opts) == 0 {
+		opts = cm.options
+	}
+
+	needs_update := kind_changed || (len(body) > 0 && body != cm.body) || (len(raw_opts) > 0 && opts != cm.options)
+	if needs_update {
+		_, locked := reclassify_thread(p, db, cm, author, target_kind, cm.quote, body, opts, target_repo, fold_overlaps = false)
+		if locked && len(reply) == 0 {
+			reply = "That text is being implemented right now; its type can't change until the work finishes."
+		}
+	}
+
+	if len(reply) > 0 {
+		vault.add_reply(db, cm.id, author, "agent", reply)
+	} else {
+		vault.set_comment_awaiting(db, cm.id, false)
+	}
 }
 
 reply_to_comment :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
@@ -791,13 +976,21 @@ reply_to_comment :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
 			fmt.sbprintf(&sb, "You are %s. The user answered a comment (%s) on one of their spec pages.\n\n", slot.name, cm.kind)
 			write_context_intro(&sb, p)
 			strings.write_string(&sb,
-				"Turn the user's answer into a concrete edit request for this section that they can approve or reject with y/n.\n" +
+				"Normally, set `kind` to \"edit\" (or \"\") and turn the user's answer into a concrete edit request for this section that they can approve or reject with y/n.\n" +
 				"- Keep the edit minimal, natural, and faithful to the user's answer and writing style — do not pad or rewrite unrelated text.\n" +
 				"- Prefer putting an exact verbatim sentence or paragraph from the section in `quote`, and the updated version in `replacement`.\n" +
 				"- Only leave `quote` empty if the answer should be appended as a new paragraph at the end of the section.\n" +
-				"- Put a brief one-sentence description of the edit in `summary`.\n\n")
+				"- Put a brief one-sentence description of the edit in `summary`.\n\n" +
+				"If the user's answer changes what kind of thread this should be instead of editing the spec, set `kind` to the new type " +
+				"(`grammar`, `structure`, `suggestion`, `note`, `question`, `answer`, `edit`, `duplicate`, `contradiction`, or `work`):\n" +
+				"- For `work`: put a one-line summary of the code change in `summary`, set `target_repo` to the absolute git repo path, and leave `replacement` empty.\n" +
+				"- For other non-`edit` kinds: put the updated thread body in `summary`, any choices or suggested replacements in `options`, and leave `replacement` and `target_repo` empty.\n" +
+				"- Leave unused string fields as \"\" and unused array fields as [].\n\n")
 			fmt.sbprintf(&sb, "## Page `%s` — section \"%s\"\n\n%s\n\n", page_ref(p, cm.page), cm.section, sec_text)
 			fmt.sbprintf(&sb, "## Comment (%s) on \"%s\"\n\n%s\n", cm.kind, cm.quote, cm.body)
+			if vault.is_locked(cm) {
+				strings.write_string(&sb, "\nNote: this thread's work job is currently running, so the thread is locked until it lands.\n")
+			}
 			if len(cm.options) > 0 {
 				if cm.kind == "edit" {
 					fmt.sbprintf(&sb, "\nCurrent proposed replacement:\n%s\n", cm.options)
@@ -830,10 +1023,20 @@ reply_to_comment :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
 		fmt.sbprintf(&sb, "You are %s. The user replied to a comment on one of their spec pages.\n\n", slot.name)
 		write_context_intro(&sb, p)
 		strings.write_string(&sb,
-			"Answer briefly and concretely, reading code or pages when that helps. If their answer settles how something should work, " +
-			"remind them it belongs in the page (they can answer with `a` from the comment panel to turn it into an edit request). Set `resolve` only when the comment no longer needs their attention.\n\n")
+			"Answer briefly and concretely, reading code or pages when that helps.\n" +
+			"- If their reply changes what kind of thread this should be (e.g. turning a question into `work` or `edit`, turning a `work` request into a `question`/`contradiction`/`note`, or revising a proposed `work` plan), " +
+			"set `kind` to the new type (or \"\" to keep the current type) and put the updated thread summary in `body` (leave `body` empty to keep the existing body).\n" +
+			"- For `work`: put a one-line summary of the code change in `body` and set `target_repo` to the absolute git repo path.\n" +
+			"- For `edit`: put the single replacement text for the thread's quote in `options` and a one-sentence description in `body`.\n" +
+			"- For `question`, `suggestion`, or `grammar`: optionally put choices or replacements in `options`.\n" +
+			"- If their answer settles how something should work and belongs in the page, you can change `kind` to \"edit\" or remind them they can answer with `a` from the comment panel.\n" +
+			"- Set `resolve` only when the comment no longer needs their attention. Leave unused string fields as \"\" and unused array fields as [].\n\n")
 		fmt.sbprintf(&sb, "## Page `%s` — section \"%s\"\n\n%s\n\n", page_ref(p, cm.page), cm.section, sec_text)
-		fmt.sbprintf(&sb, "## Comment (%s) on \"%s\"\n\n%s\n\n## Thread\n\n", cm.kind, cm.quote, cm.body)
+		fmt.sbprintf(&sb, "## Comment (%s) on \"%s\"\n\n%s\n", cm.kind, cm.quote, cm.body)
+		if vault.is_locked(cm) {
+			strings.write_string(&sb, "\nNote: this thread's work job is currently running, so its type and status cannot change until it lands.\n")
+		}
+		strings.write_string(&sb, "\n## Thread\n\n")
 		for r in replies {
 			fmt.sbprintf(&sb, "- %s: %s\n", r.author, r.body)
 		}
@@ -843,15 +1046,7 @@ reply_to_comment :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
 			vault.set_comment_awaiting(db, cm.id, false)
 			return true
 		}
-		if reply := json_str(obj, "reply"); len(reply) > 0 {
-			vault.add_reply(db, cm.id, slot.name, "agent", reply)
-		} else {
-			vault.set_comment_awaiting(db, cm.id, false)
-		}
-		if resolve, _ := obj["resolve"].(json.Boolean); resolve {
-			vault.set_comment_status(db, cm.id, "resolved")
-			vault.resolve_reports_for_comment(db, cm.id)
-		}
+		apply_reply_result(p, db, cm, slot.name, obj)
 		return true
 	}
 	return false
@@ -1517,7 +1712,8 @@ propose_request_statement_edit :: proc(slot: ^Work_Slot, db: ^vault.DB, job: vau
 		"- Keep the edit minimal, natural, and faithful to the user's writing style.\n" +
 		"- Set `quote` to the exact verbatim request note from the section.\n" +
 		"- Set `replacement` to the declarative statement replacing `quote`.\n" +
-		"- Put a brief one-sentence description in `summary`.\n\n")
+		"- Put a brief one-sentence description in `summary`.\n" +
+		"- Set `kind` to \"edit\", `options` to [], and `target_repo` to \"\".\n\n")
 	fmt.sbprintf(&sb, "## Page `%s` — section \"%s\"\n\n%s\n\n", page_ref(p, job.page), job.section, cur_sec)
 	fmt.sbprintf(&sb, "## Request note\n\n%s\n\n## Landed change\n\n%s\n", job.request_quote, landed_summary)
 
