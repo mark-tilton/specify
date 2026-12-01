@@ -312,6 +312,40 @@ test_question_answer_edit_request_flow :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_comment_answered_state :: proc(t: ^testing.T) {
+	root := temp_root(t)
+	defer os.remove_all(root)
+	db, ok := open(state_db_path(root, context.temp_allocator))
+	testing.expect(t, ok)
+	defer close(db)
+
+	q := add_comment(db, "p", "S", "old text", "question", "Which behavior?", "", "Clara")
+	cm, got := get_comment(db, q, context.temp_allocator)
+	testing.expect(t, got)
+	testing.expect(t, !cm.answered)
+
+	// A regular human reply does not mark the question as answered.
+	_ = add_reply(db, q, "You", "human", "Not sure yet")
+	cm, _ = get_comment(db, q, context.temp_allocator)
+	testing.expect(t, !cm.answered)
+
+	// Submitting an answer marks the question as answered.
+	_ = add_reply(db, q, "You", "answer", "Option A")
+	cm, _ = get_comment(db, q, context.temp_allocator)
+	testing.expect(t, cm.answered)
+
+	// If the agent asks a follow-up, it is no longer answered.
+	_ = add_reply(db, q, "Clara", "agent", "Could you clarify?")
+	cm, _ = get_comment(db, q, context.temp_allocator)
+	testing.expect(t, !cm.answered)
+
+	// Status "answered" also marks answered = true.
+	set_comment_status(db, q, "answered")
+	cm, _ = get_comment(db, q, context.temp_allocator)
+	testing.expect(t, cm.answered)
+}
+
+@(test)
 test_job_request_quote_and_migration :: proc(t: ^testing.T) {
 	root := temp_root(t)
 	defer os.remove_all(root)

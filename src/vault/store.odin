@@ -151,6 +151,7 @@ Comment :: struct {
 	job_id:         i64,
 	job_status:     string, // status of the job doing this thread's work, if any
 	awaiting_agent: bool,
+	answered:       bool, // true when status is answered or the latest reply is a user answer
 	created_at:     i64,
 	updated_at:     i64,
 }
@@ -414,7 +415,8 @@ reset_transient_state :: proc(db: ^DB) {
 // --- comments ---
 
 COMMENT_COLS :: "id, page, section, quote, kind, body, options, target_page, target_content, status, author, job_id, awaiting_agent, created_at, updated_at, " +
-	"COALESCE((SELECT j.status FROM jobs j WHERE j.id = comments.job_id), '')"
+	"COALESCE((SELECT j.status FROM jobs j WHERE j.id = comments.job_id), ''), " +
+	"(CASE WHEN status = 'answered' OR COALESCE((SELECT r.role FROM replies r WHERE r.comment_id = comments.id ORDER BY r.id DESC LIMIT 1), '') = 'answer' THEN 1 ELSE 0 END)"
 
 @(private)
 read_comment :: proc(stmt: ^Stmt, allocator: runtime.Allocator) -> Comment {
@@ -435,6 +437,7 @@ read_comment :: proc(stmt: ^Stmt, allocator: runtime.Allocator) -> Comment {
 		created_at     = col_i64(stmt, 13),
 		updated_at     = col_i64(stmt, 14),
 		job_status     = col_str(stmt, 15, allocator),
+		answered       = col_i64(stmt, 16) != 0,
 	}
 }
 

@@ -2417,17 +2417,26 @@ app_step :: proc "c" (state: rawptr, host: ^shared.Host_API) {
 }
 
 @(private)
-kind_style :: proc(kind: string) -> (sign: string, col: ui.Color) {
-	switch kind {
-	case "grammar", "structure", "suggestion": return "~", ui.COL_SPRING_BLUE
-	case "edit":                               return "~", ui.COL_SPRING_BLUE
-	case "move":                               return "→", ui.COL_SPRING_GREEN
-	case "question":                           return "?", ui.COL_CARP_YELLOW
-	case "duplicate":                          return "=", ui.COL_ONI_VIOLET
-	case "disagreement":                       return "≠", ui.COL_ONI_VIOLET
-	case "work":                               return "+", ui.COL_SURIMI_ORANGE
-	case "answer":                             return "»", ui.COL_WAVE_AQUA
-	case "contradiction":                      return "!", ui.COL_PEACH_RED
+comment_style :: proc(cm: vault.Comment) -> (sign: string, col: ui.Color) {
+	switch cm.kind {
+	case "edit", "grammar", "structure": return "~", ui.COL_SPRING_BLUE
+	case "move":                         return "→", ui.COL_SPRING_BLUE
+	case "duplicate":                    return "=", ui.COL_SPRING_BLUE
+	case "note":                         return "·", ui.COL_SPRING_BLUE
+	case "answer":                       return "»", ui.COL_SPRING_BLUE
+	case "suggestion":                   return "~", ui.COL_ONI_VIOLET
+	case "disagreement":                 return "≠", ui.COL_ONI_VIOLET
+	case "question":
+		if cm.answered || cm.status == "answered" {
+			return "✓", ui.COL_WAVE_AQUA
+		}
+		return "?", ui.COL_CARP_YELLOW
+	case "work":
+		if cm.job_status == "running" {
+			return "▶", ui.COL_SPRING_GREEN
+		}
+		return "+", ui.COL_SURIMI_ORANGE
+	case "contradiction":                return "!", ui.COL_PEACH_RED
 	}
 	return "·", ui.COL_SPRING_BLUE
 }
@@ -2587,7 +2596,7 @@ render_page :: proc(
 		sign_drawn := false
 		for a in anchors {
 			cm := app.comments_cache[a.comment]
-			sign, col := kind_style(cm.kind)
+			sign, col := comment_style(cm)
 			selected := cm.id == app.selected_comment
 			if a.found && !in_diff_replace {
 				lo := max(a.start, vl.byte_start)
@@ -3093,7 +3102,7 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 	sel_y0, sel_y1: f32 = -1, -1
 	for a in ordered {
 		cm := app.comments_cache[a.comment]
-		sign, col := kind_style(cm.kind)
+		sign, col := comment_style(cm)
 		selected := cm.id == app.selected_comment
 		in_sec := has_sec && cm.section == sec.key
 		body_lines := wrap_input_lines(r, cm.body, inner - 16, .Small)
@@ -3147,6 +3156,9 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 		ui.draw_rect(r, x + pad, y, inner, card_h, selected ? ui.COL_SUMI3 : ui.COL_SUMI1)
 		ui.draw_rect(r, x + pad, y, selected ? 3 : 2, card_h, in_sec || selected ? col : ui.with_alpha(col, 0.4))
 		header := fmt.tprintf("%s %s", sign, cm.kind)
+		if cm.kind == "question" && (cm.answered || cm.status == "answered") {
+			header = fmt.tprintf("%s · answered", header)
+		}
 		switch cm.job_status {
 		case "proposed": header = fmt.tprintf("%s · awaiting approval", header)
 		case "queued":   header = fmt.tprintf("%s · queued", header)
