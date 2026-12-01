@@ -141,7 +141,7 @@ Comment :: struct {
 	page:           string,
 	section:        string,
 	quote:          string,
-	kind:           string, // grammar | structure | note | suggestion | edit | move | question | decision | duplicate | work | answer | contradiction | disagreement
+	kind:           string, // grammar | structure | note | suggestion | edit | move | question | duplicate | work | answer | contradiction | disagreement
 	body:           string,
 	options:        string, // newline-separated choices, or exact replacement text for edit
 	target_page:    string, // destination page slug for kind == "move"

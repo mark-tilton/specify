@@ -739,3 +739,69 @@ check_enums :: proc(t: ^testing.T, s: Schema, v: json.Value) {
 		for child in x do check_enums(t, s, child)
 	}
 }
+
+@(test)
+test_apply_work_decisions_as_edit_requests :: proc(t: ^testing.T) {
+	root := test_temp_root(t)
+	defer os.remove_all(root)
+	sec_text := "## Threads\nComments are sorted by position.\n\n## Fallback\nPlain section.\n"
+	testing.expect(t, vault.write_page(root, "spec", fmt.tprintf("# Spec\n\n%s", sec_text)))
+
+	db, ok := vault.open(vault.state_db_path(root, context.temp_allocator))
+	testing.expect(t, ok)
+	defer vault.close(db)
+
+	parsed, perr := json.parse_string(`[
+		{
+			"quote": "Comments are sorted by position.",
+			"replacement": "Comments are sorted by anchor offset, with ties broken by ID.",
+			"body": "Broke equal-offset ties by comment ID."
+		},
+		{
+			"quote": "",
+			"replacement": "Unanchored comments appear at the bottom of the list.",
+			"body": "Placed unanchored comments at the bottom."
+		},
+		{
+			"quote": "Comments are sorted by position.",
+			"replacement": "Comments are sorted by position.",
+			"body": "No-op edit should be skipped."
+		}
+	]`, allocator = context.temp_allocator)
+	testing.expect(t, perr == .None)
+
+	job := vault.Job{page = "spec", section = "Spec > Threads"}
+	apply_work_decisions(db, root, job, "Iris", parsed.(json.Array))
+
+	cms := vault.list_section_comments(db, "spec", "Spec > Threads", context.temp_allocator)
+	testing.expect_value(t, len(cms), 2)
+
+	saw_anchored, saw_append := false, false
+	for cm in cms {
+		testing.expect_value(t, cm.kind, "edit")
+		switch cm.body {
+		case "Broke equal-offset ties by comment ID.":
+			saw_anchored = true
+			testing.expect_value(t, cm.quote, "Comments are sorted by position.")
+			testing.expect_value(t, cm.options, "Comments are sorted by anchor offset, with ties broken by ID.")
+		case "Placed unanchored comments at the bottom.":
+			saw_append = true
+			testing.expect_value(t, cm.quote, "")
+			testing.expect_value(t, cm.options, "Unanchored comments appear at the bottom of the list.")
+		}
+	}
+	testing.expect(t, saw_anchored && saw_append)
+
+	// Fallback when a work agent omits replacement: surfaces as an appendable edit request.
+	fb_parsed, fberr := json.parse_string(`[
+		{"quote": "Plain section.", "body": "Fallback without replacement field."}
+	]`, allocator = context.temp_allocator)
+	testing.expect(t, fberr == .None)
+	apply_work_decisions(db, root, vault.Job{page = "spec", section = "Spec > Fallback"}, "Iris", fb_parsed.(json.Array))
+	fb_cms := vault.list_section_comments(db, "spec", "Spec > Fallback", context.temp_allocator)
+	testing.expect_value(t, len(fb_cms), 1)
+	testing.expect_value(t, fb_cms[0].kind, "edit")
+	testing.expect_value(t, fb_cms[0].quote, "")
+	testing.expect_value(t, fb_cms[0].body, "Fallback without replacement field.")
+	testing.expect_value(t, fb_cms[0].options, "Fallback without replacement field.")
+}

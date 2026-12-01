@@ -1600,16 +1600,16 @@ run_job :: proc(slot: ^Work_Slot, db: ^vault.DB, job: vault.Job) {
 	if len(job.request_quote) > 0 {
 		strings.write_string(&sb,
 			`{"summary": "what you changed, one or two sentences", ` +
-			`"decisions": [{"quote": "exact section text it relates to, or empty", "body": "the choice you made"}], ` +
+			`"decisions": [{"quote": "exact section text to replace, or empty to append to the section", "replacement": "proposed spec text recording the choice", "body": "brief note explaining the choice you made"}], ` +
 			`"statement_edit": {"quote": "exact request note text from the section", "replacement": "declarative statement describing the implemented behavior", "summary": "brief one-sentence description"}}.` + "\n" +
-			"`decisions` lists choices you made that the section doesn't settle, so the user can confirm or override them; leave it empty if there were none.\n" +
+			"`decisions` lists choices you made that the section doesn't settle, each as a rejectable edit request (`replacement` replaces `quote`, or appends to the section if `quote` is empty); leave it empty if there were none.\n" +
 			"`statement_edit` proposes converting the request note below into a concise declarative statement now that the work is done, keeping the user's writing style.\n\n")
 		fmt.sbprintf(&sb, "Request note to convert into a statement:\n> %s\n", job.request_quote)
 	} else {
 		strings.write_string(&sb,
 			`{"summary": "what you changed, one or two sentences", ` +
-			`"decisions": [{"quote": "exact section text it relates to, or empty", "body": "the choice you made"}]}.` + "\n" +
-			"`decisions` lists choices you made that the section doesn't settle, so the user can confirm or override them; leave it empty if there were none.\n")
+			`"decisions": [{"quote": "exact section text to replace, or empty to append to the section", "replacement": "proposed spec text recording the choice", "body": "brief note explaining the choice you made"}]}.` + "\n" +
+			"`decisions` lists choices you made that the section doesn't settle, each as a rejectable edit request (`replacement` replaces `quote`, or appends to the section if `quote` is empty); leave it empty if there were none.\n")
 	}
 
 	rb := pool_get_backend(p, .Work)
@@ -1677,20 +1677,43 @@ run_job :: proc(slot: ^Work_Slot, db: ^vault.DB, job: vault.Job) {
 	vault.mark_worked(db, job.page, job.section, section_text)
 	vault.mark_page_vis_stale(db, job.page)
 	if job.report_id > 0 do vault.set_report_status(db, job.report_id, "resolved")
-	for v in decisions {
-		d, is_obj := v.(json.Object)
-		if !is_obj do continue
-		if body := json_str(d, "body"); len(body) > 0 {
-			if text, ok := vault.read_page(p.root, job.page, context.temp_allocator); ok {
-				secs := vault.parse_sections(text, context.temp_allocator)
-				_, _, _ = post_or_join(db, text, secs[:], vault.Thread{page = job.page, section = job.section, quote = json_str(d, "quote"), kind = "decision", body = body, author = slot.name})
-			}
-		}
-	}
+	apply_work_decisions(db, p.root, job, slot.name, decisions)
 	if len(job.request_quote) > 0 {
 		propose_request_statement_edit(slot, db, job, summary, statement_edit, has_statement_edit)
 	}
 	vault.mark_reviewed(db, job.page, job.section, "")
+}
+
+@(private)
+apply_work_decisions :: proc(db: ^vault.DB, root: string, job: vault.Job, author: string, decisions: json.Array) {
+	if len(decisions) == 0 do return
+	text, ok := vault.read_page(root, job.page, context.temp_allocator)
+	if !ok do return
+	secs := vault.parse_sections(text, context.temp_allocator)
+	for v in decisions {
+		d, is_obj := v.(json.Object)
+		if !is_obj do continue
+		quote := json_str(d, "quote")
+		replacement := json_str(d, "replacement")
+		body := json_str(d, "body")
+		if len(replacement) == 0 {
+			if len(body) == 0 do continue
+			// Fallback when a work agent omits replacement: surface the decision as an appendable edit request.
+			quote = ""
+			replacement = body
+		}
+		if len(quote) > 0 && replacement == quote do continue
+		if len(body) == 0 do body = replacement
+		_, _, _ = post_or_join(db, text, secs[:], vault.Thread{
+			page    = job.page,
+			section = job.section,
+			quote   = quote,
+			kind    = "edit",
+			body    = body,
+			options = replacement,
+			author  = author,
+		})
+	}
 }
 
 @(private)

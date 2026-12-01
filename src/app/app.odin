@@ -1026,7 +1026,6 @@ dismiss_comment :: proc(app: ^App_State, cm: vault.Comment) {
 		vault.mark_reviewed(app.db, cm.page, cm.section, "")
 	}
 	switch cm.kind {
-	case "decision": set_toast(app, "decision accepted")
 	case "work":     set_toast(app, "work denied")
 	case "edit":     set_toast(app, "edit request rejected")
 	case "move":     set_toast(app, "page move rejected")
@@ -2376,7 +2375,6 @@ kind_style :: proc(kind: string) -> (sign: string, col: ui.Color) {
 	case "edit":                               return "~", ui.COL_SPRING_BLUE
 	case "move":                               return "→", ui.COL_SPRING_GREEN
 	case "question":                           return "?", ui.COL_CARP_YELLOW
-	case "decision":                           return "◆", ui.COL_CARP_YELLOW
 	case "duplicate":                          return "=", ui.COL_ONI_VIOLET
 	case "disagreement":                       return "≠", ui.COL_ONI_VIOLET
 	case "work":                               return "+", ui.COL_SURIMI_ORANGE
