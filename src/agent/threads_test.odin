@@ -322,6 +322,19 @@ test_question_option_edits :: proc(t: ^testing.T) {
 	testing.expect_value(t, opts2[0].label, "Updated")
 	testing.expect_value(t, opts2[0].quote, "Answers can change it.")
 	testing.expect_value(t, opts2[0].replacement, "Answers decide it.")
+
+	// Answering with edit_applied surfaces in the owner's turn prompt so the agent doesn't re-post the edit.
+	vault.answer_question(db, q.id, "Updated", edit_applied = true)
+	v2, _ := vault.get_thread_view(db, tid, context.temp_allocator)
+	prompt := build_turn_prompt(&p, db, "Clara", v2, {})
+	testing.expect(t, strings.contains(prompt, "user's answer: Updated (option's spec edit was already applied to the page)"))
+
+	// Answering without edit_applied omits the applied note.
+	vault.answer_question(db, q.id, "Updated\n\nWith extra context", edit_applied = false)
+	v3, _ := vault.get_thread_view(db, tid, context.temp_allocator)
+	prompt2 := build_turn_prompt(&p, db, "Clara", v3, {})
+	testing.expect(t, strings.contains(prompt2, "user's answer: Updated\n\nWith extra context\n"))
+	testing.expect(t, !strings.contains(prompt2, "option's spec edit was already applied"))
 }
 
 @(test)

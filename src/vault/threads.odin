@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS cards (
 	wave           INTEGER NOT NULL DEFAULT 1,
 	state          TEXT NOT NULL DEFAULT '',
 	answer         TEXT NOT NULL DEFAULT '',
+	edit_applied   INTEGER NOT NULL DEFAULT 0,
 	created_at     INTEGER NOT NULL,
 	updated_at     INTEGER NOT NULL
 );
@@ -205,6 +206,7 @@ Card :: struct {
 	wave:           int,
 	state:          string,
 	answer:         string,
+	edit_applied:   bool,
 	created_at:     i64,
 	updated_at:     i64,
 }
@@ -284,7 +286,7 @@ UNRESOLVED_SQL :: `((c.kind IN ('question', 'contradiction', 'disagreement', 'su
 	OR (c.kind = 'work' AND COALESCE((SELECT jj.status FROM jobs jj WHERE jj.id = c.job_id), '') IN ('proposed', 'queued', 'running', 'failed', 'stopped')))`
 
 THREAD_COLS :: "t.id, t.title, t.status, t.agent, t.awaiting_agent, t.created_at, t.updated_at, t.merged_into"
-CARD_COLS :: "c.id, c.thread_id, c.kind, c.author, c.role, c.body, c.page, c.section, c.quote, c.options, c.target_page, c.target_content, c.job_id, c.state, c.answer, c.created_at, c.updated_at, COALESCE((SELECT j.status FROM jobs j WHERE j.id = c.job_id), ''), c.wave"
+CARD_COLS :: "c.id, c.thread_id, c.kind, c.author, c.role, c.body, c.page, c.section, c.quote, c.options, c.target_page, c.target_content, c.job_id, c.state, c.answer, c.created_at, c.updated_at, COALESCE((SELECT j.status FROM jobs j WHERE j.id = c.job_id), ''), c.wave, c.edit_applied"
 
 @(private)
 read_thread :: proc(stmt: ^Stmt, allocator: runtime.Allocator) -> Thread {
@@ -322,6 +324,7 @@ read_card :: proc(stmt: ^Stmt, allocator: runtime.Allocator) -> Card {
 		updated_at     = col_i64(stmt, 16),
 		job_status     = col_str(stmt, 17, allocator),
 		wave           = int(col_i64(stmt, 18)),
+		edit_applied   = col_i64(stmt, 19) != 0,
 	}
 }
 
@@ -648,10 +651,11 @@ revise_card :: proc(db: ^DB, id: i64, body, quote, options: string, wave := 0) -
 }
 
 // Records the user's answer to a question or multi-option suggestion.
-answer_question :: proc(db: ^DB, id: i64, answer: string) {
+// edit_applied is set when the chosen option's spec edit was applied directly to the page.
+answer_question :: proc(db: ^DB, id: i64, answer: string, edit_applied := false) {
 	c, ok := get_card(db, id, context.temp_allocator)
 	if !ok do return
-	_ = exec_args(db, "UPDATE cards SET state = 'answered', answer = ?2, updated_at = ?3 WHERE id = ?1;", id, answer, now_ms())
+	_ = exec_args(db, "UPDATE cards SET state = 'answered', answer = ?2, edit_applied = ?3, updated_at = ?4 WHERE id = ?1;", id, answer, i64(edit_applied ? 1 : 0), now_ms())
 	card_settled(db, c)
 }
 

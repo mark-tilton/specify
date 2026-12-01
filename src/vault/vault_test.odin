@@ -580,4 +580,28 @@ test_card_options_with_edits :: proc(t: ^testing.T) {
 	testing.expect_value(t, opts[2].label, "Keep as is")
 	testing.expect_value(t, opts[2].quote, "")
 	testing.expect_value(t, opts[2].replacement, "")
+
+	// Answering records whether the option's edit was applied directly.
+	answer_question(db, qid, "Cards have types", edit_applied = true)
+	c2, found2 := get_card(db, qid, context.temp_allocator)
+	testing.expect(t, found2)
+	testing.expect_value(t, c2.state, "answered")
+	testing.expect_value(t, c2.answer, "Cards have types")
+	testing.expect(t, c2.edit_applied)
+
+	// Ordinary answers default edit_applied to false.
+	qid2 := add_card(db, Card{
+		thread_id = tid,
+		kind      = "question",
+		author    = "Clara",
+		body      = "Another question?",
+		options   = encoded,
+		page      = "spec",
+		section   = "Spec > Threads",
+		wave      = 1,
+	})
+	answer_question(db, qid2, "Cards have types\n\nAlso mention moves")
+	c3, found3 := get_card(db, qid2, context.temp_allocator)
+	testing.expect(t, found3)
+	testing.expect(t, !c3.edit_applied)
 }

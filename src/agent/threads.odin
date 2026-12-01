@@ -58,7 +58,7 @@ CARD_GUIDE :: "Cards are what a thread is made of. Each has its own kind:\n" +
 	"- `message`: something worth saying that asks nothing of the user: an answer to their question, context, a duplicate elsewhere.\n" +
 	"- `question`: the text leaves open a decision that would change the code, and reasonable readings diverge. Offer natural `options`: each has a short `label`, " +
 	"and when the choice corresponds to a spec edit, its own `quote` (exact text replaced, or \"\" to append to the section) and `replacement` so hovering it previews the diff " +
-	"(leave `quote` and `replacement` \"\" when the option has no edit).\n" +
+	"and picking it with no added context applies that edit right away (leave `quote` and `replacement` \"\" when the option has no edit).\n" +
 	"- `edit`: a concrete rewrite or deletion of the user's text for them to accept or reject: `quote` is the exact text replaced (empty appends to the section), " +
 	"`options` holds one item with `replacement` set to the new text (`label` and `quote` \"\"; empty `replacement` or empty `options` deletes `quote`), `body` says in one sentence what changes. Use it for typos, inconsistent punctuation, clearer wording, " +
 	"removing obsolete notes, and recording a settled answer as a statement.\n" +
@@ -118,7 +118,11 @@ card_line :: proc(sb: ^strings.Builder, c: vault.Card, base: int) {
 	}
 	if len(c.answer) > 0 {
 		label := (c.kind == "edit" || c.kind == "move") ? "user's note" : "user's answer"
-		fmt.sbprintf(sb, "    %s: %s\n", label, c.answer)
+		if c.edit_applied {
+			fmt.sbprintf(sb, "    %s: %s (option's spec edit was already applied to the page)\n", label, c.answer)
+		} else {
+			fmt.sbprintf(sb, "    %s: %s\n", label, c.answer)
+		}
 	}
 }
 

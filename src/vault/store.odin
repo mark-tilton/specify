@@ -200,7 +200,8 @@ open :: proc(path: string) -> (^DB, bool) {
 	if !ensure_column(db, "jobs", "request_quote", "TEXT NOT NULL DEFAULT ''") ||
 	   !ensure_column(db, "agents", "thread_id", "INTEGER NOT NULL DEFAULT 0") ||
 	   !ensure_column(db, "threads", "merged_into", "INTEGER NOT NULL DEFAULT 0") ||
-	   !ensure_column(db, "cards", "wave", "INTEGER NOT NULL DEFAULT 1") {
+	   !ensure_column(db, "cards", "wave", "INTEGER NOT NULL DEFAULT 1") ||
+	   !ensure_column(db, "cards", "edit_applied", "INTEGER NOT NULL DEFAULT 0") {
 		sqlite3_close(db)
 		return nil, false
 	}

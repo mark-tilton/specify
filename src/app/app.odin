@@ -1037,6 +1037,43 @@ card_ctx_note :: proc(app: ^App_State) -> string {
 }
 
 @(private)
+apply_text_edit :: proc(app: ^App_State, page, section, quote, replacement: string) -> bool {
+	if page != app.buf.slug {
+		set_toast(app, fmt.tprintf("open %s.md to apply this", page))
+		return false
+	}
+	text := editor.buffer_text(&app.buf)
+	secs := vault.parse_sections(text, context.temp_allocator)
+	ss, se := 0, len(text)
+	if si := vault.find_section(secs[:], section); si >= 0 do ss, se = secs[si].start, secs[si].end
+
+	if len(strings.trim_space(quote)) == 0 {
+		if len(strings.trim_space(replacement)) == 0 {
+			set_toast(app, "nothing to apply")
+			return false
+		}
+		pos := se
+		for pos > ss && text[pos - 1] == '\n' do pos -= 1
+		editor.buffer_insert_at(&app.buf, pos, fmt.tprintf("\n\n%s", replacement))
+	} else {
+		qs, qe, found := vault.find_quote(text, quote, ss, se)
+		if !found {
+			set_toast(app, "quoted text not found in page")
+			return false
+		}
+		if len(strings.trim_space(replacement)) == 0 {
+			rs, re := editor.move_removal_range(text, qs, qe)
+			editor.buffer_replace_at(&app.buf, rs, re, "")
+		} else {
+			editor.buffer_replace_at(&app.buf, qs, qe, replacement)
+		}
+	}
+	save_page(app)
+	set_toast(app, "edit applied")
+	return true
+}
+
+@(private)
 accept_card :: proc(app: ^App_State, cm: vault.Card, ctx_note := "") -> bool {
 	if !is_text_card(cm.kind) || cm.state != "pending" do return false
 	if cm.page != app.buf.slug {
@@ -1071,29 +1108,7 @@ accept_card :: proc(app: ^App_State, cm: vault.Card, ctx_note := "") -> bool {
 		save_page(app)
 		set_toast(app, fmt.tprintf("moved section to %s.md", target_slug))
 	} else {
-		if len(strings.trim_space(cm.quote)) == 0 {
-			if len(strings.trim_space(cm.options)) == 0 {
-				set_toast(app, "nothing to apply")
-				return false
-			}
-			pos := se
-			for pos > ss && text[pos - 1] == '\n' do pos -= 1
-			editor.buffer_insert_at(&app.buf, pos, fmt.tprintf("\n\n%s", cm.options))
-		} else {
-			qs, qe, found := vault.find_quote(text, cm.quote, ss, se)
-			if !found {
-				set_toast(app, "quoted text not found in page")
-				return false
-			}
-			if len(strings.trim_space(cm.options)) == 0 {
-				rs, re := editor.move_removal_range(text, qs, qe)
-				editor.buffer_replace_at(&app.buf, rs, re, "")
-			} else {
-				editor.buffer_replace_at(&app.buf, qs, qe, cm.options)
-			}
-		}
-		save_page(app)
-		set_toast(app, "edit applied")
+		if !apply_text_edit(app, cm.page, cm.section, cm.quote, cm.options) do return false
 	}
 	vault.settle_text_card(app.db, cm, "accepted", ctx_note)
 	app.question_ctx_len = 0
@@ -1272,8 +1287,17 @@ submit_question_box :: proc(app: ^App_State, cm: vault.Card) {
 		set_toast(app, "select an answer with Space or add context")
 		return
 	}
-	vault.answer_question(app.db, cm.id, answer)
-	set_toast(app, "answered")
+	edit_applied := false
+	tried_edit := false
+	if has_chosen && len(ctx) == 0 {
+		opt := opts[app.question_chosen_opt]
+		if len(strings.trim_space(opt.replacement)) > 0 {
+			tried_edit = true
+			edit_applied = apply_text_edit(app, cm.page, cm.section, opt.quote, opt.replacement)
+		}
+	}
+	vault.answer_question(app.db, cm.id, answer, edit_applied)
+	if !tried_edit do set_toast(app, "answered")
 	app.question_chosen_opt = -1
 	app.question_hover_opt = -1
 	app.question_ctx_len = 0
@@ -1320,12 +1344,21 @@ submit_compose :: proc(app: ^App_State, as_reply: bool) {
 	}
 	if !as_reply && has_q {
 		answer := txt
+		edit_applied := false
+		tried_edit := false
 		if n, is_num := strconv.parse_int(txt); is_num {
 			opts := vault.parse_card_options(q.options, context.temp_allocator)
-			if n >= 1 && n <= len(opts) do answer = opts[n - 1].label
+			if n >= 1 && n <= len(opts) {
+				opt := opts[n - 1]
+				answer = opt.label
+				if len(strings.trim_space(opt.replacement)) > 0 {
+					tried_edit = true
+					edit_applied = apply_text_edit(app, q.page, q.section, opt.quote, opt.replacement)
+				}
+			}
 		}
-		vault.answer_question(app.db, q.id, answer)
-		set_toast(app, "answered")
+		vault.answer_question(app.db, q.id, answer, edit_applied)
+		if !tried_edit do set_toast(app, "answered")
 	} else {
 		vault.add_message(app.db, v.id, "You", "human", txt)
 		set_toast(app, "reply sent")
