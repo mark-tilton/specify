@@ -60,6 +60,11 @@ pages_dir :: proc(root: string, allocator := context.allocator) -> string {
 	return p
 }
 
+vis_media_dir :: proc(root: string, allocator := context.allocator) -> string {
+	p, _ := filepath.join({pages_dir(root, context.temp_allocator), "vis_media"}, allocator)
+	return p
+}
+
 page_path :: proc(root: string, slug: string, allocator := context.allocator) -> string {
 	return fmt.aprintf("%s/pages/%s.md", root, slug, allocator = allocator)
 }

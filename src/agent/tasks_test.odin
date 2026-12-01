@@ -37,9 +37,13 @@ test_vis_schema_and_media_capture :: proc(t: ^testing.T) {
 	pool := Pool{root = root, repo_root = root}
 	stop_flag := false
 
+	expected_media_dir := vault.vis_media_dir(root, context.temp_allocator)
+	testing.expect_value(t, expected_media_dir, fmt.tprintf("%s/vis_media", vault.pages_dir(root, context.temp_allocator)))
+
 	// Headless capture_cmd writing to $SPECIFY_VIS_OUT
 	out_path, ok := materialize_vis_media(&pool, "test", &stop_flag, "k1", "screenshot", `printf "PNGDATA" > "$SPECIFY_VIS_OUT"`, root, "", "")
 	testing.expect(t, ok)
+	testing.expect_value(t, out_path, fmt.tprintf("%s/k1.png", expected_media_dir))
 	testing.expect(t, file_nonempty(out_path))
 
 	// Local artifact_path copy
@@ -47,6 +51,7 @@ test_vis_schema_and_media_capture :: proc(t: ^testing.T) {
 	_ = os.write_entire_file(src_vid, transmute([]u8)string("MP4DATA"))
 	vid_path, vok := materialize_vis_media(&pool, "test", &stop_flag, "k2", "video", "", "", "", src_vid)
 	testing.expect(t, vok)
+	testing.expect_value(t, vid_path, fmt.tprintf("%s/k2.mp4", expected_media_dir))
 	testing.expect(t, file_nonempty(vid_path))
 }
 

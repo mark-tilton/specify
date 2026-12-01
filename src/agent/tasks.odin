@@ -385,7 +385,7 @@ copy_media_file :: proc(src, dst: string) -> bool {
 
 @(private)
 materialize_vis_media :: proc(p: ^Pool, agent_name: string, stop_flag: ^bool, key, kind, capture_cmd, capture_workdir, artifact_url, artifact_path: string) -> (out_path: string, ok: bool) {
-	media_dir := fmt.tprintf("%s/vis_media", p.root)
+	media_dir := vault.vis_media_dir(p.root, context.temp_allocator)
 	_ = os.make_directory_all(media_dir)
 	ext := vis_media_ext(kind, artifact_url, artifact_path)
 	target := fmt.tprintf("%s/%s%s", media_dir, key, ext)
@@ -539,7 +539,9 @@ draw_vis_task :: proc(p: ^Pool, db: ^vault.DB, agent_name: string, stop_flag: ^b
 			}
 			return
 		}
-		_ = commit_vis_draw(db, p.root, task.slug, task.key, format_media_vis_source(kind, media_path, artifact_url, caption), "ready", task.claim_ts)
+		if commit_vis_draw(db, p.root, task.slug, task.key, format_media_vis_source(kind, media_path, artifact_url, caption), "ready", task.claim_ts) {
+			commit_pages(p, fmt.tprintf("vis %s: %s", kind, task.title))
+		}
 		return
 	}
 
