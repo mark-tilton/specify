@@ -181,14 +181,14 @@ test_work_without_repo_becomes_question :: proc(t: ^testing.T) {
 	defer vault.close(db)
 
 	tid := vault.open_thread(db, "Worktrees", "Clara")
-	id := post_card(db, Post_Context{root = root, author = "Clara", target_repo = "/nowhere"}, tid, "spec", "Spec > Work", Card_Post{kind = "work", quote = "worktrees", body = "Use worktrees"})
+	id, _ := post_card(db, Post_Context{root = root, author = "Clara", target_repo = "/nowhere"}, tid, "spec", "Spec > Work", Card_Post{kind = "work", quote = "worktrees", body = "Use worktrees"})
 	c, _ := vault.get_card(db, id, context.temp_allocator)
 	testing.expect_value(t, c.kind, "question")
 
 	repo := test_temp_root(t)
 	defer os.remove_all(repo)
 	testing.expect(t, os.make_directory(fmt.tprintf("%s/.git", repo)) == nil)
-	id = post_card(db, Post_Context{root = root, author = "Clara", target_repo = repo}, tid, "spec", "Spec > Work", Card_Post{kind = "work", quote = "worktrees", body = "Use worktrees"})
+	id, _ = post_card(db, Post_Context{root = root, author = "Clara", target_repo = repo}, tid, "spec", "Spec > Work", Card_Post{kind = "work", quote = "worktrees", body = "Use worktrees"})
 	c, _ = vault.get_card(db, id, context.temp_allocator)
 	testing.expect_value(t, c.kind, "work")
 	testing.expect_value(t, c.job_status, "proposed")
@@ -322,4 +322,97 @@ test_question_option_edits :: proc(t: ^testing.T) {
 	testing.expect_value(t, opts2[0].label, "Updated")
 	testing.expect_value(t, opts2[0].quote, "Answers can change it.")
 	testing.expect_value(t, opts2[0].replacement, "Answers decide it.")
+}
+
+@(test)
+test_edit_deletion_post_and_revise :: proc(t: ^testing.T) {
+	root, db := threads_fixture(t)
+	defer os.remove_all(root)
+	defer vault.close(db)
+	p := Pool{root = root}
+
+	// Posting a deletion edit (empty options or empty replacement) succeeds when quote is in section.
+	tid, _ := apply_scout(&p, db, "Clara", jobj(`{
+		"decision": "open", "adopt": 0, "title": "Drop obsolete note", "summary": "", "target_repo": "",
+		"posts": [
+			{"page": "spec", "section": "Spec > Threads", "round": 1, "kind": "edit", "quote": "Answers can change it.", "body": "Remove obsolete sentence.", "options": [], "from_request": false, "target_page": "", "target_content": ""},
+			{"page": "spec", "section": "Spec > Threads", "round": 1, "kind": "edit", "quote": "Threads have a type.", "body": "Rewrite first", "options": [{"label": "", "quote": "", "replacement": "Cards have a type."}], "from_request": false, "target_page": "", "target_content": ""}
+		],
+		"send": [], "retire": []
+	}`))
+	testing.expect(t, tid > 0)
+	cards := vault.list_cards(db, tid, context.temp_allocator)
+	testing.expect_value(t, len(cards), 2)
+	testing.expect_value(t, cards[0].kind, "edit")
+	testing.expect_value(t, cards[0].quote, "Answers can change it.")
+	testing.expect_value(t, cards[0].options, "")
+
+	// card_line marks deletion edits clearly for the agent.
+	sb := strings.builder_make(context.temp_allocator)
+	card_line(&sb, cards[0], 1)
+	testing.expect(t, strings.contains(strings.to_string(sb), "replacement: (delete)"))
+
+	// Empty quote AND empty replacement is still rejected.
+	bad_id, bad_reason := post_card(db, Post_Context{root = root, author = "Clara"}, tid, "spec", "Spec > Threads", Card_Post{kind = "edit", quote = "", body = "Nothing"})
+	testing.expect_value(t, bad_id, 0)
+	testing.expect(t, len(bad_reason) > 0)
+
+	// Revising a rewrite edit into a deletion (explicit empty replacement item) clears options.
+	v, _ := vault.get_thread_view(db, tid, context.temp_allocator)
+	apply_turn(&p, db, "Clara", v, {}, turn_json(strings.concatenate({`, "revise": [
+		{"card": `, fmt.tprint(cards[1].id), `, "round": 0, "quote": "", "body": "Delete it instead", "options": [{"label": "", "quote": "", "replacement": ""}]}
+	]`}, context.temp_allocator)))
+	revised, _ := vault.get_card(db, cards[1].id, context.temp_allocator)
+	testing.expect_value(t, revised.body, "Delete it instead")
+	testing.expect_value(t, revised.options, "")
+	v, _ = vault.get_thread_view(db, tid, context.temp_allocator)
+	testing.expect(t, !v.awaiting_agent)
+}
+
+@(test)
+test_dropped_posts_and_revisions_reported_in_next_prompt :: proc(t: ^testing.T) {
+	root, db := threads_fixture(t)
+	defer os.remove_all(root)
+	defer vault.close(db)
+	p := Pool{root = root}
+
+	tid := vault.open_thread(db, "Thread types", "Clara")
+	edit_id := vault.add_card(db, vault.Card{
+		thread_id = tid, kind = "edit", author = "Clara", body = "Tighten",
+		page = "spec", section = "Spec > Threads", quote = "Answers can change it.", options = "Answers settle it.",
+	})
+	v, _ := vault.get_thread_view(db, tid, context.temp_allocator)
+
+	// Turn drops a post with an unanchored quote, a post with missing body, a move with a bad target,
+	// and a revision whose quote isn't in the section.
+	apply_turn(&p, db, "Clara", v, {}, turn_json(strings.concatenate({`,
+		"posts": [
+			{"page": "spec", "section": "Spec > Threads", "round": 1, "kind": "edit", "quote": "not in the section", "body": "Fix typo", "options": ["Fixed"], "from_request": false, "target_page": "", "target_content": ""},
+			{"page": "spec", "section": "Spec > Threads", "round": 1, "kind": "question", "quote": "", "body": "", "options": [], "from_request": false, "target_page": "", "target_content": ""},
+			{"page": "spec", "section": "Spec > Threads", "round": 1, "kind": "move", "quote": "Threads have a type.", "body": "Move", "options": [], "from_request": false, "target_page": "spec", "target_content": "# Spec"}
+		],
+		"revise": [
+			{"card": `, fmt.tprint(edit_id), `, "round": 0, "quote": "nonexistent quote", "body": "", "options": []}
+		],
+		"resolve": true`}, context.temp_allocator)))
+
+	// Thread stays open and awaiting the agent because cards were dropped.
+	v, _ = vault.get_thread_view(db, tid, context.temp_allocator)
+	testing.expect_value(t, v.status, "open")
+	testing.expect(t, v.awaiting_agent)
+
+	// The agent's next prompt includes all four dropped items with their reasons.
+	prompt := build_turn_prompt(&p, db, "Clara", v, {})
+	testing.expect(t, strings.contains(prompt, "## Dropped cards from your last turn"))
+	testing.expect(t, strings.contains(prompt, "not in the section"))
+	testing.expect(t, strings.contains(prompt, "non-empty body"))
+	testing.expect(t, strings.contains(prompt, "same as the source page"))
+	testing.expect(t, strings.contains(prompt, "nonexistent quote"))
+
+	// A subsequent clean turn clears the dropped-card notice.
+	apply_turn(&p, db, "Clara", v, {}, turn_json(""))
+	v, _ = vault.get_thread_view(db, tid, context.temp_allocator)
+	testing.expect(t, !v.awaiting_agent)
+	prompt2 := build_turn_prompt(&p, db, "Clara", v, {})
+	testing.expect(t, !strings.contains(prompt2, "## Dropped cards from your last turn"))
 }

@@ -786,7 +786,8 @@ post_job_edit :: proc(db: ^vault.DB, root: string, job: vault.Job, author, quote
 	tid := job_thread_id(db, job.id)
 	if tid == 0 do return false
 	ctx := Post_Context{root = root, author = author}
-	return post_card(db, ctx, tid, job.page, job.section, Card_Post{kind = "edit", quote = quote, body = body, first_option = replacement}) > 0
+	id, _ := post_card(db, ctx, tid, job.page, job.section, Card_Post{kind = "edit", quote = quote, body = body, first_option = replacement})
+	return id > 0
 }
 
 @(private)

@@ -888,7 +888,7 @@ active_diff_preview :: proc(app: ^App_State, r: ^ui.Renderer, pane_w, pane_h: f3
 		if len(strings.trim_space(cm.target_page)) == 0 || len(strings.trim_space(cm.target_content)) == 0 do return {}, false
 		append(&opts, "")
 	} else {
-		if len(strings.trim_space(cm.options)) == 0 do return {}, false
+		if len(strings.trim_space(cm.options)) == 0 && len(strings.trim_space(cm.quote)) == 0 do return {}, false
 		append(&opts, cm.options)
 	}
 
@@ -1072,6 +1072,10 @@ accept_card :: proc(app: ^App_State, cm: vault.Card, ctx_note := "") -> bool {
 		set_toast(app, fmt.tprintf("moved section to %s.md", target_slug))
 	} else {
 		if len(strings.trim_space(cm.quote)) == 0 {
+			if len(strings.trim_space(cm.options)) == 0 {
+				set_toast(app, "nothing to apply")
+				return false
+			}
 			pos := se
 			for pos > ss && text[pos - 1] == '\n' do pos -= 1
 			editor.buffer_insert_at(&app.buf, pos, fmt.tprintf("\n\n%s", cm.options))
@@ -1081,7 +1085,12 @@ accept_card :: proc(app: ^App_State, cm: vault.Card, ctx_note := "") -> bool {
 				set_toast(app, "quoted text not found in page")
 				return false
 			}
-			editor.buffer_replace_at(&app.buf, qs, qe, cm.options)
+			if len(strings.trim_space(cm.options)) == 0 {
+				rs, re := editor.move_removal_range(text, qs, qe)
+				editor.buffer_replace_at(&app.buf, rs, re, "")
+			} else {
+				editor.buffer_replace_at(&app.buf, qs, qe, cm.options)
+			}
 		}
 		save_page(app)
 		set_toast(app, "edit applied")
@@ -4022,8 +4031,12 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 				h += f32(max(len(wl), 1)) * m.line_height + 6
 			}
 		case c.kind == "edit":
-			for raw_ln, idx in strings.split_lines(c.options, context.temp_allocator) {
-				for ln in wrap_input_lines(r, fmt.tprintf("%s%s", idx == 0 ? "→ " : "  ", raw_ln), inner - 24, .Regular) do append(&lay.extra, ln)
+			if len(strings.trim_space(c.options)) == 0 {
+				append(&lay.extra, "→ (delete)")
+			} else {
+				for raw_ln, idx in strings.split_lines(c.options, context.temp_allocator) {
+					for ln in wrap_input_lines(r, fmt.tprintf("%s%s", idx == 0 ? "→ " : "  ", raw_ln), inner - 24, .Regular) do append(&lay.extra, ln)
+				}
 			}
 		case c.kind == "move":
 			target := vault.slugify(c.target_page, context.temp_allocator)
@@ -4145,7 +4158,7 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 		}
 
 		if len(lay.extra) > 0 {
-			extra_col := is_text_card(c.kind) ? ui.COL_SPRING_GREEN : ui.COL_CARP_YELLOW
+			extra_col := is_text_card(c.kind) ? ((c.kind == "edit" && len(strings.trim_space(c.options)) == 0) ? ui.COL_PEACH_RED : ui.COL_SPRING_GREEN) : ui.COL_CARP_YELLOW
 			if later do extra_col = ui.with_alpha(extra_col, 0.6)
 			for ln in lay.extra {
 				ui.draw_text(r, x + pad + 14, ly + 3, ln, extra_col, .Regular)

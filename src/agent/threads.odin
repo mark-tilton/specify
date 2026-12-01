@@ -59,9 +59,9 @@ CARD_GUIDE :: "Cards are what a thread is made of. Each has its own kind:\n" +
 	"- `question`: the text leaves open a decision that would change the code, and reasonable readings diverge. Offer natural `options`: each has a short `label`, " +
 	"and when the choice corresponds to a spec edit, its own `quote` (exact text replaced, or \"\" to append to the section) and `replacement` so hovering it previews the diff " +
 	"(leave `quote` and `replacement` \"\" when the option has no edit).\n" +
-	"- `edit`: a concrete rewrite of the user's text for them to accept or reject: `quote` is the exact text replaced (empty appends to the section), " +
-	"`options` holds one item with `replacement` set to the new text (`label` and `quote` \"\"), `body` says in one sentence what changes. Use it for typos, inconsistent punctuation, clearer wording " +
-	"and for recording a settled answer as a statement.\n" +
+	"- `edit`: a concrete rewrite or deletion of the user's text for them to accept or reject: `quote` is the exact text replaced (empty appends to the section), " +
+	"`options` holds one item with `replacement` set to the new text (`label` and `quote` \"\"; empty `replacement` or empty `options` deletes `quote`), `body` says in one sentence what changes. Use it for typos, inconsistent punctuation, clearer wording, " +
+	"removing obsolete notes, and recording a settled answer as a statement.\n" +
 	"- `move`: move a self-contained section to a new or existing page: `quote` is the exact section text, `target_page` the destination slug, " +
 	"`target_content` the full Markdown the target page will have, `options` empty.\n" +
 	"- `work`: the code doesn't do what the text says. `body` is a one-line summary of the change; the user approves or denies it. The text wins: " +
@@ -92,7 +92,11 @@ card_line :: proc(sb: ^strings.Builder, c: vault.Card, base: int) {
 	fmt.sbprintf(sb, ": %s\n", c.body)
 	switch c.kind {
 	case "edit":
-		if len(c.options) > 0 do fmt.sbprintf(sb, "    replacement: %s\n", c.options)
+		if len(c.options) > 0 {
+			fmt.sbprintf(sb, "    replacement: %s\n", c.options)
+		} else {
+			strings.write_string(sb, "    replacement: (delete)\n")
+		}
 	case "move":
 		fmt.sbprintf(sb, "    to page `%s`\n", c.target_page)
 	case "question", "suggestion", "disagreement", "contradiction":
@@ -269,23 +273,25 @@ Post_Context :: struct {
 }
 
 // Adds a card to a thread, anchored in a page section, in the wave its round maps to.
-// Returns 0 when the card doesn't hold up (an edit whose quote isn't in the section);
-// work without a repo becomes a question.
+// Returns 0 and a reason when the card doesn't hold up (an edit whose quote isn't in
+// the section, missing body, bad target); work without a repo becomes a question.
 @(private)
-post_card :: proc(db: ^vault.DB, ctx: Post_Context, thread_id: i64, slug, sec_key: string, post: Card_Post) -> i64 {
+post_card :: proc(db: ^vault.DB, ctx: Post_Context, thread_id: i64, slug, sec_key: string, post: Card_Post) -> (i64, string) {
 	text, ok := vault.read_page(ctx.root, slug, context.temp_allocator)
-	if !ok do return 0
+	if !ok do return 0, fmt.tprintf("page `%s` not found", slug)
 	secs := vault.parse_sections(text, context.temp_allocator)
 	si := vault.find_section(secs[:], sec_key)
-	if si < 0 do return 0
+	if si < 0 do return 0, fmt.tprintf("section \"%s\" not found on page `%s`", sec_key, slug)
 	sec_text := text[secs[si].start:secs[si].end]
 
 	kind := post.kind
-	if !vault.is_card_kind(kind) do return 0
+	if !vault.is_card_kind(kind) do return 0, fmt.tprintf("unknown card kind \"%s\"", kind)
 	body := post.body
 	quote := post.quote
 	if len(quote) > 0 && !strings.contains(sec_text, quote) {
-		if kind == "edit" || kind == "move" do return 0
+		if kind == "edit" || kind == "move" {
+			return 0, fmt.tprintf("quote \"%s\" not found in section \"%s\" on `%s`", quote, sec_key, slug)
+		}
 		quote = ""
 	}
 	base := ctx.base > 0 ? ctx.base : vault.plan_base_wave(db, thread_id)
@@ -293,17 +299,23 @@ post_card :: proc(db: ^vault.DB, ctx: Post_Context, thread_id: i64, slug, sec_ke
 	switch kind {
 	case "edit":
 		c.options = post.first_option
-		if len(c.options) == 0 || c.options == quote do return 0
-		if len(body) == 0 do c.body = "Proposed edit."
+		if c.options == quote {
+			if len(quote) == 0 do return 0, "edit needs either a quote (to delete or replace) or a replacement (to append)"
+			return 0, "replacement is identical to quote"
+		}
+		if len(body) == 0 do c.body = len(c.options) == 0 ? "Proposed deletion." : "Proposed edit."
 	case "move":
 		target := vault.slugify(post.target_page, context.temp_allocator)
-		if len(quote) == 0 || len(target) == 0 || target == slug || len(post.target_content) == 0 do return 0
+		if len(quote) == 0 do return 0, "move requires a quote"
+		if len(target) == 0 do return 0, "move requires a target_page"
+		if target == slug do return 0, fmt.tprintf("move target_page `%s` is the same as the source page", target)
+		if len(post.target_content) == 0 do return 0, "move requires target_content"
 		c.options = ""
 		c.target_page = target
 		c.target_content = post.target_content
 		if len(body) == 0 do c.body = fmt.tprintf("Move this section to %s.md.", target)
 	case "work":
-		if len(body) == 0 do return 0
+		if len(body) == 0 do return 0, "work card requires a non-empty body"
 		c.options = ""
 		repo, repo_ok := resolve_repo(ctx.target_repo)
 		if !repo_ok {
@@ -315,61 +327,126 @@ post_card :: proc(db: ^vault.DB, ctx: Post_Context, thread_id: i64, slug, sec_ke
 		c.job_id = vault.enqueue_job(db, slug, sec_key, sec_text, st.worked_text, body, repo,
 			report_id = ctx.report_id, status = ctx.auto_start ? "queued" : "proposed", request_quote = post.from_request ? quote : "")
 	case:
-		if len(body) == 0 do return 0
+		if len(body) == 0 do return 0, fmt.tprintf("%s card requires a non-empty body", kind)
 		if len(post.option_items) > 0 {
 			c.options = encode_validated_options(post.option_items, sec_text)
 		}
 	}
-	return vault.add_card(db, c)
+	return vault.add_card(db, c), ""
 }
 
-// Posts a batch of cards into one thread; each names its page and section. Returns how many held up.
+// Posts a batch of cards into one thread; each names its page and section. Returns how many held up
+// and appends a reason to `drops` for any card that didn't.
 @(private)
-post_items :: proc(db: ^vault.DB, ctx: Post_Context, thread_id: i64, items: json.Value) -> int {
+post_items :: proc(db: ^vault.DB, ctx: Post_Context, thread_id: i64, items: json.Value, drops: ^[dynamic]string = nil) -> int {
 	arr, ok := items.(json.Array)
 	if !ok do return 0
 	posted := 0
 	for x in arr {
 		item, is_obj := x.(json.Object)
 		if !is_obj do continue
-		if post_card(db, ctx, thread_id, json_str(item, "page"), json_str(item, "section"), parse_card_post(item)) > 0 do posted += 1
+		post := parse_card_post(item)
+		id, reason := post_card(db, ctx, thread_id, json_str(item, "page"), json_str(item, "section"), post)
+		if id > 0 {
+			posted += 1
+		} else if drops != nil && len(reason) > 0 {
+			desc := len(post.body) > 0 ? fmt.tprintf("post (%s, \"%s\")", post.kind, post.body) : fmt.tprintf("post (%s)", post.kind)
+			append(drops, fmt.tprintf("%s dropped: %s", desc, reason))
+		}
 	}
 	return posted
 }
 
 // Applies revisions to the thread's cards that are still open for revision.
+// Appends a reason to `drops` for any revision that couldn't be applied.
 @(private)
-apply_revisions :: proc(p: ^Pool, db: ^vault.DB, thread_id: i64, base: int, items: json.Value) {
+apply_revisions :: proc(p: ^Pool, db: ^vault.DB, thread_id: i64, base: int, items: json.Value, drops: ^[dynamic]string = nil) {
 	arr, ok := items.(json.Array)
 	if !ok do return
 	for v in arr {
 		r, is_obj := v.(json.Object)
 		if !is_obj do continue
 		id, id_ok := json_int(r["card"])
-		if !id_ok do continue
+		if !id_ok {
+			if drops != nil do append(drops, "revise dropped: missing card id")
+			continue
+		}
 		c, found := vault.get_card(db, id, context.temp_allocator)
-		if !found || c.thread_id != thread_id do continue
+		if !found || c.thread_id != thread_id {
+			if drops != nil do append(drops, fmt.tprintf("revise card #%d dropped: card not found in this thread", id))
+			continue
+		}
 		body := json_str(r, "body")
 		if len(body) == 0 do body = c.body
 		quote := json_str(r, "quote")
 		if len(quote) == 0 do quote = c.quote
-		options := c.options
-		if opt_items := parse_option_items(r["options"]); len(opt_items) > 0 {
-			if c.kind == "edit" {
-				options = first_edit_option(opt_items)
-			} else {
-				sec_text := ""
-				if text, rok := vault.read_page(p.root, c.page, context.temp_allocator); rok {
-					secs := vault.parse_sections(text, context.temp_allocator)
-					if si := vault.find_section(secs[:], c.section); si >= 0 do sec_text = text[secs[si].start:secs[si].end]
-				}
-				options = len(sec_text) > 0 ? encode_validated_options(opt_items, sec_text) : vault.encode_card_options(opt_items, context.temp_allocator)
+
+		sec_text := ""
+		sec_found := false
+		if text, rok := vault.read_page(p.root, c.page, context.temp_allocator); rok {
+			secs := vault.parse_sections(text, context.temp_allocator)
+			if si := vault.find_section(secs[:], c.section); si >= 0 {
+				sec_text = text[secs[si].start:secs[si].end]
+				sec_found = true
 			}
 		}
-		if c.kind == "edit" && (len(options) == 0 || options == quote) do continue
+		if (c.kind == "edit" || c.kind == "move") && len(quote) > 0 && (!sec_found || !strings.contains(sec_text, quote)) {
+			if drops != nil {
+				append(drops, fmt.tprintf("revise card #%d (%s) dropped: quote \"%s\" not found in section \"%s\" on `%s`", id, c.kind, quote, c.section, c.page))
+			}
+			continue
+		}
+
+		options := c.options
+		if opt_arr, has_arr := r["options"].(json.Array); has_arr && len(opt_arr) > 0 {
+			opt_items := parse_option_items(r["options"])
+			if c.kind == "edit" {
+				options = first_edit_option(opt_items)
+			} else if len(opt_items) > 0 {
+				options = sec_found ? encode_validated_options(opt_items, sec_text) : vault.encode_card_options(opt_items, context.temp_allocator)
+			}
+		}
+		if c.kind == "edit" && options == quote {
+			if drops != nil {
+				why := len(quote) == 0 ? "edit needs either a quote (to delete or replace) or a replacement (to append)" : "replacement is identical to quote"
+				append(drops, fmt.tprintf("revise card #%d (edit) dropped: %s", id, why))
+			}
+			continue
+		}
 		wave := 0
 		if round, has_round := json_int(r["round"]); has_round && round > 0 do wave = base + int(round) - 1
-		_ = vault.revise_card(db, id, body, quote, options, wave)
+		if !vault.revise_card(db, id, body, quote, options, wave) {
+			if drops != nil {
+				st := len(c.job_status) > 0 ? c.job_status : c.state
+				append(drops, fmt.tprintf("revise card #%d (%s) dropped: card is no longer revisable (%s)", id, c.kind, st))
+			}
+		}
+	}
+}
+
+@(private)
+dropped_key :: proc(thread_id: i64) -> string {
+	return fmt.tprintf("dropped:%d", thread_id)
+}
+
+@(private)
+dropped_posts :: proc(db: ^vault.DB, thread_id: i64) -> (string, bool) {
+	val, ok := vault.kv_get(db, dropped_key(thread_id), context.temp_allocator)
+	return val, ok && len(val) > 0
+}
+
+@(private)
+record_dropped_posts :: proc(db: ^vault.DB, thread_id: i64, drops: []string) {
+	if len(drops) == 0 do return
+	sb := strings.builder_make(context.temp_allocator)
+	for d in drops do fmt.sbprintf(&sb, "- %s\n", d)
+	vault.kv_set(db, dropped_key(thread_id), strings.to_string(sb))
+}
+
+@(private)
+clear_dropped_posts :: proc(db: ^vault.DB, thread_id: i64) {
+	if _, ok := dropped_posts(db, thread_id); ok {
+		vault.kv_set(db, dropped_key(thread_id), "")
 	}
 }
 
@@ -550,9 +627,14 @@ apply_scout :: proc(p: ^Pool, db: ^vault.DB, name: string, obj: json.Object) -> 
 		if len(title) == 0 do title = json_str(obj, "summary")
 		tid := vault.open_thread(db, title, name)
 		ctx := Post_Context{root = p.root, author = name, target_repo = json_str(obj, "target_repo"), base = 1}
-		if post_items(db, ctx, tid, obj["posts"]) == 0 {
+		drops := make([dynamic]string, 0, 4, context.temp_allocator)
+		if post_items(db, ctx, tid, obj["posts"], &drops) == 0 {
 			vault.delete_thread(db, tid)
 			return 0, false
+		}
+		if len(drops) > 0 {
+			record_dropped_posts(db, tid, drops[:])
+			vault.set_thread_awaiting(db, tid, true)
 		}
 		return tid, false
 	case "adopt":
@@ -642,26 +724,13 @@ TURN_SCHEMA :: `{
   }
 }`
 
-// Takes the next turn on a thread. An agent that just adopted it takes one whether or not anything changed.
-thread_turn :: proc(slot: ^Agent_Slot, db: ^vault.DB, thread_id: i64, adopted := false) -> bool {
-	p := slot.pool
-	claim := thread_claim_key(thread_id)
-	if !vault.try_claim(db, claim, slot.name) do return false
-	defer vault.release_claim(db, claim)
-	v, ok := vault.get_thread_view(db, thread_id, context.temp_allocator)
-	if !ok || v.status != "open" do return false
-	notes := vault.list_notes(db, thread_id, allocator = context.temp_allocator)
-	if !adopted && !v.awaiting_agent && len(notes) == 0 do return false
-
-	first_page, first_section := "", ""
-	if len(v.links) > 0 do first_page, first_section = v.links[0].page, v.links[0].section
-	set_busy(slot, db, .Review, "replying", fmt.tprintf("on \"%s\"", v.title), first_page, first_section, thread_id)
-
+@(private)
+build_turn_prompt :: proc(p: ^Pool, db: ^vault.DB, agent_name: string, v: vault.Thread_View, notes: []vault.Note, adopted := false) -> string {
 	sb := strings.builder_make(context.temp_allocator)
 	if adopted {
-		fmt.sbprintf(&sb, "You are %s, a spec agent who just took over an orphaned thread on the user's spec. It's yours now, and it's your turn.\n\n", slot.name)
+		fmt.sbprintf(&sb, "You are %s, a spec agent who just took over an orphaned thread on the user's spec. It's yours now, and it's your turn.\n\n", agent_name)
 	} else {
-		fmt.sbprintf(&sb, "You are %s, the spec agent who owns one thread on the user's spec, and it's your turn.\n\n", slot.name)
+		fmt.sbprintf(&sb, "You are %s, the spec agent who owns one thread on the user's spec, and it's your turn.\n\n", agent_name)
 	}
 	write_context_intro(&sb, p)
 	strings.write_string(&sb,
@@ -682,6 +751,12 @@ thread_turn :: proc(slot: ^Agent_Slot, db: ^vault.DB, thread_id: i64, adopted :=
 		"Other agents don't post into your thread; they send notes. Decide each under `received`: `taken` once you've worked it into your cards, " +
 		"or `declined` with the reason. Send notes to other threads' agents under `send`, for example to point out overlap.\n\n")
 	strings.write_string(&sb, CARD_GUIDE)
+	if dropped, has_dropped := dropped_posts(db, v.id); has_dropped {
+		strings.write_string(&sb, "## Dropped cards from your last turn\n\n")
+		strings.write_string(&sb, "These posts or revisions were dropped and do not exist in the thread. Fix and re-post them, or correct what you told the user:\n")
+		strings.write_string(&sb, dropped)
+		strings.write_byte(&sb, '\n')
+	}
 	strings.write_string(&sb, "## This thread\n\n")
 	write_thread(&sb, db, v)
 	strings.write_byte(&sb, '\n')
@@ -701,8 +776,26 @@ thread_turn :: proc(slot: ^Agent_Slot, db: ^vault.DB, thread_id: i64, adopted :=
 		strings.write_byte(&sb, '\n')
 	}
 	write_other_work(&sb, db, 0)
+	return strings.to_string(sb)
+}
 
-	obj, aok := ask(slot, db, .Turn, strings.to_string(sb))
+// Takes the next turn on a thread. An agent that just adopted it takes one whether or not anything changed.
+thread_turn :: proc(slot: ^Agent_Slot, db: ^vault.DB, thread_id: i64, adopted := false) -> bool {
+	p := slot.pool
+	claim := thread_claim_key(thread_id)
+	if !vault.try_claim(db, claim, slot.name) do return false
+	defer vault.release_claim(db, claim)
+	v, ok := vault.get_thread_view(db, thread_id, context.temp_allocator)
+	if !ok || v.status != "open" do return false
+	notes := vault.list_notes(db, thread_id, allocator = context.temp_allocator)
+	if !adopted && !v.awaiting_agent && len(notes) == 0 do return false
+
+	first_page, first_section := "", ""
+	if len(v.links) > 0 do first_page, first_section = v.links[0].page, v.links[0].section
+	set_busy(slot, db, .Review, "replying", fmt.tprintf("on \"%s\"", v.title), first_page, first_section, thread_id)
+
+	prompt := build_turn_prompt(p, db, slot.name, v, notes[:], adopted)
+	obj, aok := ask(slot, db, .Turn, prompt)
 	if !aok {
 		if !sync.atomic_load(&slot.stop_flag) {
 			vault.add_message(db, thread_id, slot.name, "agent", "My agent call failed, so I couldn't take my turn. Reply to retry.")
@@ -721,7 +814,8 @@ apply_turn :: proc(p: ^Pool, db: ^vault.DB, author: string, v: vault.Thread_View
 		vault.add_card(db, vault.Card{thread_id = v.id, kind = "message", author = author, body = reply})
 	}
 	if title := json_str(obj, "title"); len(title) > 0 do vault.set_thread_title(db, v.id, title)
-	apply_revisions(p, db, v.id, base, obj["revise"])
+	drops := make([dynamic]string, 0, 4, context.temp_allocator)
+	apply_revisions(p, db, v.id, base, obj["revise"], &drops)
 	if arr, ok := obj["withdraw"].(json.Array); ok {
 		for x in arr {
 			id, id_ok := json_int(x)
@@ -731,7 +825,7 @@ apply_turn :: proc(p: ^Pool, db: ^vault.DB, author: string, v: vault.Thread_View
 			withdraw_card(db, c)
 		}
 	}
-	_ = post_items(db, Post_Context{root = p.root, author = author, target_repo = json_str(obj, "target_repo"), base = base}, v.id, obj["posts"])
+	_ = post_items(db, Post_Context{root = p.root, author = author, target_repo = json_str(obj, "target_repo"), base = base}, v.id, obj["posts"], &drops)
 	for n in notes {
 		status, reason := "taken", ""
 		if arr, ok := obj["received"].(json.Array); ok {
@@ -754,9 +848,17 @@ apply_turn :: proc(p: ^Pool, db: ^vault.DB, author: string, v: vault.Thread_View
 			for l in v.links do if l.id == id do vault.delete_link(db, id)
 		}
 	}
-	vault.set_thread_awaiting(db, v.id, false)
+	if len(drops) > 0 {
+		record_dropped_posts(db, v.id, drops[:])
+		vault.set_thread_awaiting(db, v.id, true)
+	} else {
+		clear_dropped_posts(db, v.id)
+		vault.set_thread_awaiting(db, v.id, false)
+	}
 	if into, ok := json_int(obj["merge_into"]); ok && into > 0 && vault.merge_thread(db, v.id, into, author) do return
-	if resolve, _ := obj["resolve"].(json.Boolean); resolve do _ = vault.set_thread_status(db, v.id, "closed")
+	if len(drops) == 0 {
+		if resolve, _ := obj["resolve"].(json.Boolean); resolve do _ = vault.set_thread_status(db, v.id, "closed")
+	}
 }
 
 // Takes a card off the user's plate.
@@ -882,9 +984,9 @@ triage_report :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
 
 	tid := vault.open_thread(db, len(json_str(obj, "title")) > 0 ? json_str(obj, "title") : rep.body, slot.name)
 	vault.add_card(db, vault.Card{thread_id = tid, kind = "message", author = "You", role = "human", body = report, wave = 1})
-	if post_card(db, ctx, tid, slug, section_key, post) == 0 && post.kind == "edit" {
+	if id, _ := post_card(db, ctx, tid, slug, section_key, post); id == 0 && post.kind == "edit" {
 		post.kind = "suggestion"
-		_ = post_card(db, ctx, tid, slug, section_key, post)
+		_, _ = post_card(db, ctx, tid, slug, section_key, post)
 	}
 	vault.set_report(db, rep.id, outcome, note, slug, tid)
 	return true
