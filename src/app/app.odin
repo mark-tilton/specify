@@ -949,9 +949,16 @@ active_diff_preview :: proc(app: ^App_State, r: ^ui.Renderer, pane_w, pane_h: f3
 	cm, ok := preview_card(app)
 	if !ok || cm.page != app.buf.slug do return {}, false
 	opts := make([dynamic]string, 0, 1, context.temp_allocator)
+	same_page_move := false
 	if cm.kind == "move" {
 		if len(strings.trim_space(cm.target_page)) == 0 || len(strings.trim_space(cm.target_content)) == 0 do return {}, false
-		append(&opts, "")
+		target_slug := vault.slugify(cm.target_page, context.temp_allocator)
+		same_page_move = target_slug == app.buf.slug
+		if same_page_move {
+			append(&opts, strings.trim_right(cm.target_content, "\n"))
+		} else {
+			append(&opts, "")
+		}
 	} else {
 		if len(strings.trim_space(cm.options)) == 0 && len(strings.trim_space(cm.quote)) == 0 do return {}, false
 		append(&opts, cm.options)
@@ -960,7 +967,7 @@ active_diff_preview :: proc(app: ^App_State, r: ^ui.Renderer, pane_w, pane_h: f3
 	secs0 := vault.parse_sections(text, context.temp_allocator)
 	anchor: Anchor
 	found_anchor := false
-	{
+	if !same_page_move {
 		ss, se := 0, len(text)
 		if si := vault.find_section(secs0[:], cm.section); si >= 0 do ss, se = secs0[si].start, secs0[si].end
 		if len(strings.trim_space(cm.quote)) > 0 {
@@ -978,7 +985,14 @@ active_diff_preview :: proc(app: ^App_State, r: ^ui.Renderer, pane_w, pane_h: f3
 	anchor_end := 0
 	anchor_first_line := 0
 	anchor_last_line := 0
-	if found_anchor {
+	if same_page_move {
+		if len(text) == 0 do return {}, false
+		anchor_start = 0
+		anchor_end = len(text)
+		anchor_first_line = 0
+		anchor_last_line, _ = editor.hard_line_range_at(text, len(text))
+		original = strings.trim_right(text, "\n")
+	} else if found_anchor {
 		anchor_start = anchor.start
 		anchor_end = anchor.end
 		first_start, _ := editor.hard_line_range_at(text, anchor.start)
@@ -1005,7 +1019,7 @@ active_diff_preview :: proc(app: ^App_State, r: ^ui.Renderer, pane_w, pane_h: f3
 	style := ui.Font_Style.Regular
 	base_color := ui.COL_FUJI_WHITE
 	is_heading := false
-	if len(original) > 0 {
+	if len(original) > 0 && !same_page_move {
 		single_hard_line := anchor_first_line == anchor_last_line
 		for vl in app.buf.lines {
 			if vl.hard_start >= anchor_first_line && vl.hard_start <= anchor_last_line && vl.replaced {
@@ -1033,7 +1047,7 @@ active_diff_preview :: proc(app: ^App_State, r: ^ui.Renderer, pane_w, pane_h: f3
 	)
 	has_page_card := false
 	page_card: editor.New_Page_Card_Layout
-	if cm.kind == "move" && len(strings.trim_space(cm.target_page)) > 0 && len(strings.trim_space(cm.target_content)) > 0 {
+	if cm.kind == "move" && !same_page_move && len(strings.trim_space(cm.target_page)) > 0 && len(strings.trim_space(cm.target_content)) > 0 {
 		has_page_card = true
 		target_slug := vault.slugify(cm.target_page, context.temp_allocator)
 		page_card = editor.layout_new_page_card(
@@ -1151,27 +1165,33 @@ accept_card :: proc(app: ^App_State, cm: vault.Card, ctx_note := "") -> bool {
 	if si := vault.find_section(secs[:], cm.section); si >= 0 do ss, se = secs[si].start, secs[si].end
 
 	if cm.kind == "move" {
-		target_slug := vault.slugify(cm.target_page, context.temp_allocator)
-		if len(target_slug) == 0 || len(strings.trim_space(cm.target_content)) == 0 || target_slug == app.buf.slug {
+		if len(strings.trim_space(cm.target_page)) == 0 || len(strings.trim_space(cm.target_content)) == 0 {
 			set_toast(app, "this move has no usable target page")
 			return false
 		}
+		target_slug := vault.slugify(cm.target_page, context.temp_allocator)
 		qs, qe, found := vault.find_quote(text, cm.quote, ss, se)
 		if !found || len(strings.trim_space(cm.quote)) == 0 {
 			set_toast(app, "quoted text not found in page")
 			return false
 		}
-		existed := vault.page_exists(app.root, target_slug)
 		new_text := cm.target_content
 		if !strings.has_suffix(new_text, "\n") do new_text = fmt.tprintf("%s\n", new_text)
-		if !vault.write_page(app.root, target_slug, new_text) {
-			set_toast(app, fmt.tprintf("couldn't %s %s.md", existed ? "update" : "create", target_slug))
-			return false
+		if target_slug == app.buf.slug {
+			editor.buffer_replace_at(&app.buf, 0, len(text), new_text)
+			save_page(app)
+			set_toast(app, "page restructured")
+		} else {
+			existed := vault.page_exists(app.root, target_slug)
+			if !vault.write_page(app.root, target_slug, new_text) {
+				set_toast(app, fmt.tprintf("couldn't %s %s.md", existed ? "update" : "create", target_slug))
+				return false
+			}
+			rs, re := editor.move_removal_range(text, qs, qe)
+			editor.buffer_replace_at(&app.buf, rs, re, "")
+			save_page(app)
+			set_toast(app, fmt.tprintf("moved section to %s.md", target_slug))
 		}
-		rs, re := editor.move_removal_range(text, qs, qe)
-		editor.buffer_replace_at(&app.buf, rs, re, "")
-		save_page(app)
-		set_toast(app, fmt.tprintf("moved section to %s.md", target_slug))
 	} else {
 		if !apply_text_edit(app, cm.page, cm.section, cm.quote, cm.options) do return false
 	}
@@ -3263,7 +3283,7 @@ toggle_work_agents :: proc(app: ^App_State) {
 card_style :: proc(c: vault.Card) -> (sign: string, col: ui.Color) {
 	switch c.kind {
 	case "edit":          return "~", ui.COL_SPRING_BLUE
-	case "move":          return "→", ui.COL_SPRING_BLUE
+	case "move":          return "→", ui.COL_ONI_VIOLET
 	case "suggestion":    return "~", ui.COL_ONI_VIOLET
 	case "disagreement":  return "≠", ui.COL_ONI_VIOLET
 	case "contradiction": return "!", ui.COL_PEACH_RED
@@ -3524,7 +3544,7 @@ render_page :: proc(
 		}
 	}
 
-	render_vis_cards(app, r, px, py, pw, ph)
+	render_vis_cards(app, r, px, py, pw, ph, diff_preview, has_diff)
 	if has_diff do render_inline_diff(app, r, px, py, ph, diff_preview)
 }
 
@@ -3665,7 +3685,7 @@ render_new_page_card :: proc(r: ^ui.Renderer, cx, cy, py, ph: f32, card: editor.
 }
 
 @(private)
-render_vis_cards :: proc(app: ^App_State, r: ^ui.Renderer, px, py, pw, ph: f32) {
+render_vis_cards :: proc(app: ^App_State, r: ^ui.Renderer, px, py, pw, ph: f32, diff: Active_Diff_Preview, has_diff: bool) {
 	b := &app.buf
 	text := editor.buffer_text(b)
 	m_small := r.atlas.metrics[.Small]
@@ -3674,6 +3694,10 @@ render_vis_cards :: proc(app: ^App_State, r: ^ui.Renderer, px, py, pw, ph: f32) 
 	for v in app.vis_views {
 		editing_this := editor.cursor_in_fence(text, b.cursor, v.fence)
 		if editing_this do continue
+		if has_diff && !diff.layout.insertion_only &&
+			v.fence.start >= diff.anchor_first_line && v.fence.start <= diff.anchor_last_line {
+			continue
+		}
 
 		y := f32(-1)
 		if v.replaced {
@@ -4244,8 +4268,12 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 			}
 		case c.kind == "move":
 			target := vault.slugify(c.target_page, context.temp_allocator)
-			label := vault.page_exists(app.root, target) ? "existing page" : "new page"
-			for ln in wrap_input_lines(r, fmt.tprintf("→ %s: %s.md", label, target), inner - 24, .Regular) do append(&lay.extra, ln)
+			if target == c.page {
+				for ln in wrap_input_lines(r, "→ same page", inner - 24, .Regular) do append(&lay.extra, ln)
+			} else {
+				label := vault.page_exists(app.root, target) ? "existing page" : "new page"
+				for ln in wrap_input_lines(r, fmt.tprintf("→ %s: %s.md", label, target), inner - 24, .Regular) do append(&lay.extra, ln)
+			}
 		case is_choice_card(c) && len(c.answer) > 0:
 			for ln in wrap_input_lines(r, fmt.tprintf("» %s", c.answer), inner - 24, .Regular) do append(&lay.extra, ln)
 		case c.kind != "message" && c.kind != "work" && len(c.options) > 0:

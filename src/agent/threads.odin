@@ -63,8 +63,9 @@ CARD_GUIDE :: "Cards are what a thread is made of. Each has its own kind:\n" +
 	"- `edit`: a concrete rewrite or deletion of the user's text for them to accept or reject: `quote` is the exact text replaced (empty appends to the section), " +
 	"`options` holds one item with `replacement` set to the new text (`label` and `quote` \"\"; empty `replacement` or empty `options` deletes `quote`), `body` says in one sentence what changes. Use it for typos, inconsistent punctuation, clearer wording, " +
 	"removing obsolete notes, and recording a settled answer as a statement.\n" +
-	"- `move`: move a self-contained section to a new or existing page: `quote` is the exact section text, `target_page` the destination slug, " +
-	"`target_content` the full Markdown the target page will have, `options` empty.\n" +
+	"- `move`: restructure the user's exact text without changing their words, either to a new position on the same page or to another (new or existing) page: " +
+	"`quote` is the exact text being moved, `target_page` the destination slug (equal to the source page for a same-page move), " +
+	"`target_content` the full Markdown the target page will have (for a same-page move, the whole page with the text repositioned), `options` empty.\n" +
 	"- `work`: the code doesn't do what the text says. Give it a short human-readable `title` (a few plain words saying what the work will do, e.g. \"Rebind ]t/[t to jump between threads\") " +
 	"and a concise `body` of one or two sentences; leave implementation detail like file paths out of the card (the work agent reads the repo itself). " +
 	"The user approves or denies it. The text wins: a mismatch is work, never a question about whether they meant it. Set `from_request` when the text is a request rather than a statement.\n" +
@@ -104,7 +105,11 @@ card_line :: proc(sb: ^strings.Builder, c: vault.Card, base: int) {
 			strings.write_string(sb, "    replacement: (delete)\n")
 		}
 	case "move":
-		fmt.sbprintf(sb, "    to page `%s`\n", c.target_page)
+		if c.target_page == c.page {
+			strings.write_string(sb, "    within the same page\n")
+		} else {
+			fmt.sbprintf(sb, "    to page `%s`\n", c.target_page)
+		}
 	case "question", "suggestion", "disagreement", "contradiction":
 		opts := vault.parse_card_options(c.options, context.temp_allocator)
 		if len(opts) > 0 {
@@ -316,15 +321,19 @@ post_card :: proc(db: ^vault.DB, ctx: Post_Context, thread_id: i64, slug, sec_ke
 		}
 		if len(body) == 0 do c.body = len(c.options) == 0 ? "Proposed deletion." : "Proposed edit."
 	case "move":
-		target := vault.slugify(post.target_page, context.temp_allocator)
 		if len(quote) == 0 do return 0, "move requires a quote"
-		if len(target) == 0 do return 0, "move requires a target_page"
-		if target == slug do return 0, fmt.tprintf("move target_page `%s` is the same as the source page", target)
+		if len(strings.trim_space(post.target_page)) == 0 do return 0, "move requires a target_page"
+		target := vault.slugify(post.target_page, context.temp_allocator)
 		if len(post.target_content) == 0 do return 0, "move requires target_content"
+		if target == slug && strings.trim_space(post.target_content) == strings.trim_space(text) {
+			return 0, "move target_content is identical to the page"
+		}
 		c.options = ""
 		c.target_page = target
 		c.target_content = post.target_content
-		if len(body) == 0 do c.body = fmt.tprintf("Move this section to %s.md.", target)
+		if len(body) == 0 {
+			c.body = target == slug ? "Move this text within the page." : fmt.tprintf("Move this section to %s.md.", target)
+		}
 	case "work":
 		title := strings.trim_space(post.title)
 		if len(title) == 0 do return 0, "work card requires a non-empty title"

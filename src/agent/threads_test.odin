@@ -403,7 +403,7 @@ test_dropped_posts_and_revisions_reported_in_next_prompt :: proc(t: ^testing.T) 
 		"posts": [
 			{"page": "spec", "section": "Spec > Threads", "round": 1, "kind": "edit", "quote": "not in the section", "body": "Fix typo", "options": ["Fixed"], "from_request": false, "target_page": "", "target_content": ""},
 			{"page": "spec", "section": "Spec > Threads", "round": 1, "kind": "question", "quote": "", "body": "", "options": [], "from_request": false, "target_page": "", "target_content": ""},
-			{"page": "spec", "section": "Spec > Threads", "round": 1, "kind": "move", "quote": "Threads have a type.", "body": "Move", "options": [], "from_request": false, "target_page": "spec", "target_content": "# Spec"}
+			{"page": "spec", "section": "Spec > Threads", "round": 1, "kind": "move", "quote": "Threads have a type.", "body": "Move", "options": [], "from_request": false, "target_page": "", "target_content": "# Spec"}
 		],
 		"revise": [
 			{"card": `, fmt.tprint(edit_id), `, "round": 0, "quote": "nonexistent quote", "body": "", "options": []}
@@ -420,7 +420,7 @@ test_dropped_posts_and_revisions_reported_in_next_prompt :: proc(t: ^testing.T) 
 	testing.expect(t, strings.contains(prompt, "## Dropped cards from your last turn"))
 	testing.expect(t, strings.contains(prompt, "not in the section"))
 	testing.expect(t, strings.contains(prompt, "non-empty body"))
-	testing.expect(t, strings.contains(prompt, "same as the source page"))
+	testing.expect(t, strings.contains(prompt, "requires a target_page"))
 	testing.expect(t, strings.contains(prompt, "nonexistent quote"))
 
 	// A subsequent clean turn clears the dropped-card notice.
@@ -473,4 +473,56 @@ test_work_card_requires_title_and_stores_it :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(other, "Isolate work agents in worktrees"))
 	testing.expect(t, strings.contains(other, "Legacy first sentence."))
 	testing.expect(t, !strings.contains(other, "Extra detail in src/app/app.odin."))
+}
+
+@(test)
+test_same_page_move_post_and_accept :: proc(t: ^testing.T) {
+	root, db := threads_fixture(t)
+	defer os.remove_all(root)
+	defer vault.close(db)
+
+	tid := vault.open_thread(db, "Reorder sections", "Clara")
+
+	// A same-page move with unchanged content is rejected.
+	bad_id, bad_reason := post_card(db, Post_Context{root = root, author = "Clara"}, tid, "spec", "Spec > Work",
+		Card_Post{kind = "move", quote = "Work is done in worktrees.", body = "Move", target_page = "spec", target_content = THREADS_PAGE})
+	testing.expect_value(t, bad_id, 0)
+	testing.expect(t, strings.contains(bad_reason, "identical"))
+
+	// Posting a same-page move with repositioned content succeeds.
+	reordered := "# Spec\n\n## Work\nWork is done in worktrees.\n\n## Threads\nThreads have a type. Answers can change it.\n"
+	id, reason := post_card(db, Post_Context{root = root, author = "Clara"}, tid, "spec", "Spec > Work",
+		Card_Post{kind = "move", quote = "## Work\nWork is done in worktrees.", body = "", target_page = "spec", target_content = reordered})
+	testing.expect(t, id > 0)
+	testing.expect_value(t, reason, "")
+
+	c, found := vault.get_card(db, id, context.temp_allocator)
+	testing.expect(t, found)
+	testing.expect_value(t, c.kind, "move")
+	testing.expect_value(t, c.target_page, "spec")
+	testing.expect_value(t, c.target_content, reordered)
+	testing.expect_value(t, c.state, "pending")
+	testing.expect(t, len(c.body) > 0)
+
+	// card_line labels same-page moves clearly for the agent.
+	sb := strings.builder_make(context.temp_allocator)
+	card_line(&sb, c, 1)
+	testing.expect(t, strings.contains(strings.to_string(sb), "within the same page"))
+
+	// Accepting a same-page move replaces the source page in place without creating another page.
+	testing.expect(t, vault.write_page(root, c.page, c.target_content))
+	vault.settle_text_card(db, c, "accepted", "")
+
+	after, ok := vault.read_page(root, "spec", context.temp_allocator)
+	testing.expect(t, ok)
+	testing.expect_value(t, after, reordered)
+
+	pages := vault.list_pages(root, context.temp_allocator)
+	testing.expect_value(t, len(pages), 1)
+	testing.expect_value(t, pages[0].slug, "spec")
+
+	c2, _ := vault.get_card(db, id, context.temp_allocator)
+	testing.expect_value(t, c2.state, "accepted")
+	v, _ := vault.get_thread_view(db, tid, context.temp_allocator)
+	testing.expect(t, v.awaiting_agent)
 }
