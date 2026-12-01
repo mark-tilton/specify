@@ -568,7 +568,7 @@ format_video_time :: proc(secs: f64, allocator := context.temp_allocator) -> str
 }
 
 @(private)
-render_video_canvas :: proc(app: ^App_State, r: ^ui.Renderer, x, y, w, h: f32, source: string, m_small: ui.Font_Metrics) -> (btn_play: [4]f32, btn_restart: [4]f32, vp: ^Video_Player) {
+render_video_canvas :: proc(app: ^App_State, r: ^ui.Renderer, x, y, w, h: f32, source: string, m_small: ui.Font_Metrics) {
 	ui.draw_box(r, x, y, w, h, ui.COL_SUMI0, ui.COL_SUMI4, 1.0)
 	ui.push_clip(r, x + 1, y + 1, max(w - 2, 0), max(h - 2, 0))
 	defer ui.pop_clip(r)
@@ -578,7 +578,7 @@ render_video_canvas :: proc(app: ^App_State, r: ^ui.Renderer, x, y, w, h: f32, s
 	ctrl_h := editor.VIDEO_CONTROLS_H
 	vid_area_h := max(h - 8.0 - ctrl_h - cap_h, 40.0)
 
-	vp = video_manager_get_or_start(&app.videos, ms.path)
+	vp := video_manager_get_or_start(&app.videos, ms.path)
 
 	if vp != nil {
 		if tex, tw, th, found, ok := ui.renderer_has_cached_texture(r, vp.tex_key); found && ok && tex != nil {
@@ -601,26 +601,10 @@ render_video_canvas :: proc(app: ^App_State, r: ^ui.Renderer, x, y, w, h: f32, s
 		ui.draw_text(r, math.floor(x + max((w - lw) * 0.5, 8.0)), math.floor(y + (vid_area_h - m_small.line_height) * 0.5), msg, ui.COL_FUJI_GRAY, .Small)
 	}
 
-	// Video control bar
+	// Video progress bar
 	ctrl_y := y + 4.0 + vid_area_h
 	ui.draw_rect(r, x + 1, ctrl_y, max(w - 2, 0), ctrl_h, ui.COL_SUMI1)
 	ui.draw_rect(r, x + 1, ctrl_y, max(w - 2, 0), 1.0, ui.COL_SUMI4)
-
-	is_playing := vp != nil && sync.atomic_load(&vp.playing) && !sync.atomic_load(&vp.failed)
-	btn_h := ctrl_h - 6.0
-	btn_y := ctrl_y + 3.0
-	btn_play = {x + 6.0, btn_y, 26.0, btn_h}
-	btn_restart = {x + 36.0, btn_y, 26.0, btn_h}
-
-	ui.draw_box(r, btn_play.x, btn_play.y, btn_play.z, btn_play.w, ui.COL_SUMI3, is_playing ? ui.COL_WAVE_AQUA : ui.COL_SUMI5, 1.0)
-	play_lbl := is_playing ? "||" : ">"
-	plw := ui.measure_text(r, play_lbl, .Small)
-	ui.draw_text(r, math.floor(btn_play.x + (btn_play.z - plw) * 0.5), math.floor(btn_play.y + (btn_play.w - m_small.line_height) * 0.5), play_lbl, ui.COL_FUJI_WHITE, .Small)
-
-	ui.draw_box(r, btn_restart.x, btn_restart.y, btn_restart.z, btn_restart.w, ui.COL_SUMI3, ui.COL_SUMI5, 1.0)
-	rst_lbl := "<<"
-	rlw := ui.measure_text(r, rst_lbl, .Small)
-	ui.draw_text(r, math.floor(btn_restart.x + (btn_restart.z - rlw) * 0.5), math.floor(btn_restart.y + (btn_restart.w - m_small.line_height) * 0.5), rst_lbl, ui.COL_OLD_WHITE, .Small)
 
 	// Progress bar & time readout
 	progress: f32 = 0
@@ -642,8 +626,8 @@ render_video_canvas :: proc(app: ^App_State, r: ^ui.Renderer, x, y, w, h: f32, s
 	}
 
 	tw_time := ui.measure_text(r, time_s, .Small)
-	bar_x := x + 70.0
-	bar_w := max(w - 70.0 - tw_time - 18.0, 24.0)
+	bar_x := x + 8.0
+	bar_w := max(w - 8.0 - tw_time - 18.0, 24.0)
 	bar_y := math.floor(ctrl_y + (ctrl_h - 6.0) * 0.5)
 	ui.draw_box(r, bar_x, bar_y, bar_w, 6.0, ui.COL_SUMI0, ui.COL_SUMI4, 1.0)
 	if progress > 0 {
@@ -655,7 +639,6 @@ render_video_canvas :: proc(app: ^App_State, r: ^ui.Renderer, x, y, w, h: f32, s
 		lbl := truncate_small_label(ms.caption, w - 16.0, m_small)
 		ui.draw_text(r, x + 8, y + h - m_small.line_height - 4.0, lbl, ui.COL_OLD_WHITE, .Small)
 	}
-	return
 }
 
 @(private)

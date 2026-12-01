@@ -85,12 +85,6 @@ Vis_Card_Hit :: struct {
 	fence_start: int,
 }
 
-Video_Control_Hit :: struct {
-	btn_play:    [4]f32,
-	btn_restart: [4]f32,
-	player:      ^Video_Player,
-}
-
 Panel_Section_Hit :: struct {
 	section_idx: int,
 	y0:          f32,
@@ -187,7 +181,6 @@ App_State :: struct {
 	diff_collapse:            editor.Collapsed_Block,
 	videos:                   Video_Manager,
 	vis_card_hits:            [dynamic]Vis_Card_Hit,
-	video_controls:           [dynamic]Video_Control_Hit,
 
 	pending_key:              Pending_Key,
 	suppress_next_text_input: bool,
@@ -362,7 +355,6 @@ app_shutdown :: proc "c" (state: rawptr, host: ^shared.Host_API, for_reload: boo
 	delete(app.panel_section_hits)
 	delete(app.question_opt_hits)
 	delete(app.vis_card_hits)
-	delete(app.video_controls)
 	virtual.arena_destroy(&app.cache_arena)
 	virtual.arena_destroy(&app.vis_arena)
 	virtual.arena_destroy(&app.global_search_arena)
@@ -1842,16 +1834,6 @@ app_event :: proc "c" (state: rawptr, host: ^shared.Host_API, event: ^sdl.Event)
 			return
 		}
 		app.focus = .Editor
-		for vc in app.video_controls {
-			if point_in_rect(mx, my, vc.btn_play) {
-				video_player_toggle_play(vc.player)
-				return
-			}
-			if point_in_rect(mx, my, vc.btn_restart) {
-				video_player_restart(vc.player)
-				return
-			}
-		}
 		for hit in app.vis_card_hits {
 			if point_in_rect(mx, my, hit.rect) {
 				if editor.buffer_is_visual(&app.buf) do set_mode(app, .Normal)
@@ -3532,7 +3514,6 @@ render_vis_cards :: proc(app: ^App_State, r: ^ui.Renderer, px, py, pw, ph: f32) 
 	m_small := r.atlas.metrics[.Small]
 	card_w := vis_card_width(pw, r)
 	clear(&app.vis_card_hits)
-	clear(&app.video_controls)
 	for v in app.vis_views {
 		editing_this := editor.cursor_in_fence(text, b.cursor, v.fence)
 		if editing_this do continue
@@ -3595,10 +3576,7 @@ render_vis_cards :: proc(app: ^App_State, r: ^ui.Renderer, px, py, pw, ph: f32) 
 			case .Screenshot:
 				render_screenshot_canvas(r, cx + 10, top, canvas_w, canvas_h, v.source, m_small)
 			case .Video:
-				btn_play, btn_restart, vp := render_video_canvas(app, r, cx + 10, top, canvas_w, canvas_h, v.source, m_small)
-				if vp != nil {
-					append(&app.video_controls, Video_Control_Hit{btn_play = btn_play, btn_restart = btn_restart, player = vp})
-				}
+				render_video_canvas(app, r, cx + 10, top, canvas_w, canvas_h, v.source, m_small)
 			}
 		}
 	}

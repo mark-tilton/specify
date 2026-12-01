@@ -31,8 +31,6 @@ Video_Player :: struct {
 	err_msg:      [128]u8,
 	err_len:      i32,
 
-	playing:      bool,
-	restart_req:  bool,
 	stop_flag:    bool,
 	ready:        bool,
 	failed:       bool,
@@ -188,8 +186,6 @@ video_decode_worker :: proc(t: ^thread.Thread) {
 	defer delete(vf)
 
 	for !sync.atomic_load(&vp.stop_flag) {
-		sync.atomic_store(&vp.restart_req, false)
-
 		out_r, out_w, perr := os.pipe()
 		if perr != nil {
 			video_set_err(vp, "failed to create decoder pipe")
@@ -221,19 +217,14 @@ video_decode_worker :: proc(t: ^thread.Thread) {
 		local_frame_idx: i64 = 0
 		failed_stream := false
 
-		for !sync.atomic_load(&vp.stop_flag) && !sync.atomic_load(&vp.restart_req) {
-			if !first_frame && !sync.atomic_load(&vp.playing) {
-				time.sleep(20 * time.Millisecond)
-				continue
-			}
-
+		for !sync.atomic_load(&vp.stop_flag) {
 			t0 := time.now()
-			// Read one full RGBA frame while remaining responsive to stop/restart and EOF.
+			// Read one full RGBA frame while remaining responsive to stop and EOF.
 			got := 0
 			idle_ticks := 0
 			read_ok := true
 			for got < frame_bytes {
-				if sync.atomic_load(&vp.stop_flag) || sync.atomic_load(&vp.restart_req) {
+				if sync.atomic_load(&vp.stop_flag) {
 					read_ok = false
 					break
 				}
@@ -262,7 +253,7 @@ video_decode_worker :: proc(t: ^thread.Thread) {
 			}
 
 			if !read_ok {
-				if !sync.atomic_load(&vp.stop_flag) && !sync.atomic_load(&vp.restart_req) && first_frame {
+				if !sync.atomic_load(&vp.stop_flag) && first_frame {
 					failed_stream = true
 				}
 				break
@@ -287,7 +278,7 @@ video_decode_worker :: proc(t: ^thread.Thread) {
 			elapsed := time.since(t0)
 			if elapsed < frame_interval {
 				rem := frame_interval - elapsed
-				for rem > 0 && !sync.atomic_load(&vp.stop_flag) && !sync.atomic_load(&vp.restart_req) {
+				for rem > 0 && !sync.atomic_load(&vp.stop_flag) {
 					step := min(rem, 12 * time.Millisecond)
 					time.sleep(step)
 					rem -= step
@@ -303,8 +294,8 @@ video_decode_worker :: proc(t: ^thread.Thread) {
 			video_set_err(vp, "ffmpeg couldn't decode video")
 			return
 		}
-		if !sync.atomic_load(&vp.restart_req) && !sync.atomic_load(&vp.stop_flag) {
-			// Unexpected EOF without restart: sleep briefly before retrying once or stopping
+		if !sync.atomic_load(&vp.stop_flag) {
+			// Unexpected EOF: sleep briefly before retrying
 			time.sleep(100 * time.Millisecond)
 		}
 	}
@@ -320,7 +311,6 @@ video_manager_get_or_start :: proc(vm: ^Video_Manager, path: string) -> ^Video_P
 	vp := new(Video_Player)
 	vp.path = strings.clone(path)
 	vp.tex_key = fmt.aprintf("video:%s", path)
-	vp.playing = true
 	vp.fps = 15.0
 	vp.worker = thread.create(video_decode_worker)
 	if vp.worker != nil {
@@ -334,24 +324,10 @@ video_manager_get_or_start :: proc(vm: ^Video_Manager, path: string) -> ^Video_P
 }
 
 @(private)
-video_player_toggle_play :: proc(vp: ^Video_Player) {
-	if vp == nil do return
-	cur := sync.atomic_load(&vp.playing)
-	sync.atomic_store(&vp.playing, !cur)
-}
-
-@(private)
-video_player_restart :: proc(vp: ^Video_Player) {
-	if vp == nil do return
-	sync.atomic_store(&vp.restart_req, true)
-	sync.atomic_store(&vp.playing, true)
-}
-
-@(private)
 video_manager_pump :: proc(vm: ^Video_Manager, r: ^ui.Renderer) -> (any_updated: bool, any_playing: bool) {
 	for _, vp in vm.players {
 		if vp == nil do continue
-		if !sync.atomic_load(&vp.failed) && sync.atomic_load(&vp.playing) {
+		if !sync.atomic_load(&vp.failed) {
 			any_playing = true
 		}
 		sync.mutex_lock(&vp.mu)
