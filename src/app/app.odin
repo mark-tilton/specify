@@ -2099,7 +2099,7 @@ handle_pending :: proc(app: ^App_State, host: ^shared.Host_API, pk: Pending_Key,
 	case .RBrack, .LBrack:
 		delta := pk == .RBrack ? 1 : -1
 		switch key {
-		case sdl.K_RIGHTBRACKET, sdl.K_LEFTBRACKET:
+		case sdl.K_RIGHTBRACKET, sdl.K_LEFTBRACKET, sdl.K_H:
 			editor.buffer_jump_heading(b, delta)
 		case sdl.K_C:
 			jump_to_comment(app, host, delta)
@@ -3626,7 +3626,7 @@ render_picker_float :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host
 render_help_float :: proc(r: ^ui.Renderer, host: ^shared.Host_API) {
 	items := [?][2]string{
 		{"h j k l  w b  0 ^ $", "move"},
-		{"gg / G  ]] / [[", "top / bottom, next / previous heading"},
+		{"gg / G  ]h / [h  ]] / [[", "top / bottom, next / previous heading"},
 		{"s{2 chars}", "leap to a visible match"},
 		{"/  n / N", "search current page, next / previous match"},
 		{"<Space>/", "search across all pages"},
