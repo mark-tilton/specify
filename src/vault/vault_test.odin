@@ -127,21 +127,6 @@ test_store :: proc(t: ^testing.T) {
 	testing.expect(t, ok)
 	defer close(db)
 
-	q := add_comment(db, "p", "S", "quote", "question", "Which way?", "A\nB", "Clara")
-	_ = add_comment(db, "p", "S", "", "structure", "Split this", author = "Clara")
-	testing.expect_value(t, count_blocking_comments(db, "p", "S"), 1)
-	testing.expect_value(t, len(list_section_comments(db, "p", "S", context.temp_allocator)), 2)
-
-	_ = add_reply(db, q, "You", "human", "what do you mean?")
-	waiting := list_comments_awaiting_agent(db, context.temp_allocator)
-	testing.expect_value(t, len(waiting), 1)
-	_ = add_reply(db, q, "Clara", "agent", "this")
-	testing.expect_value(t, len(list_comments_awaiting_agent(db, context.temp_allocator)), 0)
-	testing.expect_value(t, len(list_replies(db, q, context.temp_allocator)), 2)
-
-	set_comment_status(db, q, "answered")
-	testing.expect_value(t, count_blocking_comments(db, "p", "S"), 0)
-
 	mark_reviewed(db, "p", "S", "text v1")
 	mark_worked(db, "p", "S", "text v0")
 	st, has := get_section_state(db, "p", "S", context.temp_allocator)
@@ -174,11 +159,11 @@ test_store :: proc(t: ^testing.T) {
 	r2, got2 := claim_report(db, context.temp_allocator)
 	testing.expect(t, got2)
 	testing.expect_value(t, r2.id, rid2)
-	sc := add_comment(db, "p", "S", "quote", "suggestion", "Update the spec to make Tab indent.", author = "Nadia")
-	testing.expect_value(t, count_blocking_comments(db, "p", "S"), 0)
+	sc := open_thread(db, "Tab should indent", "Nadia")
+	_ = add_card(db, Card{thread_id = sc, kind = "suggestion", author = "Nadia", body = "Update the spec to make Tab indent.", page = "p", section = "S", quote = "quote"})
 	set_report(db, rid2, "spec_change", "code follows spec; suggested a spec update", "p", sc)
 	testing.expect_value(t, len(list_active_reports(db, context.temp_allocator)), 2)
-	resolve_reports_for_comment(db, sc)
+	testing.expect(t, set_thread_status(db, sc, "closed"))
 	testing.expect_value(t, len(list_active_reports(db, context.temp_allocator)), 1)
 
 	key := vis_key("p", "flow", "sec", context.temp_allocator)
@@ -218,134 +203,6 @@ test_jobs_run_one_per_page :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(list_recent_work(db, context.temp_allocator)), 3)
 	j4, ok4 := claim_job(db, "z", context.temp_allocator)
 	testing.expect(t, ok4 && j4.summary == "twin")
-}
-
-@(test)
-test_bug_job_waits_for_questions :: proc(t: ^testing.T) {
-	root := temp_root(t)
-	defer os.remove_all(root)
-	db, ok := open(state_db_path(root, context.temp_allocator))
-	testing.expect(t, ok)
-	defer close(db)
-
-	q := add_comment(db, "p", "S", "quote", "question", "How should this behave?", author = "Clara")
-	_ = add_comment(db, "p", "S", "other quote", "edit", "Polish wording", "Better wording", author = "Clara")
-	rid := add_report(db, "it crashes")
-	bug_jid := enqueue_job(db, "p", "S", "sec text", "", "fix crash", "/repo", report_id = rid)
-
-	// Open question holds back automatic start of the bug report job.
-	_, claimed := claim_job(db, "Iris", context.temp_allocator)
-	testing.expect(t, !claimed)
-
-	// User-approved work (report_id = 0) can still be claimed immediately.
-	prop_jid := enqueue_job(db, "p", "S", "sec text", "", "approved work", "/repo", status = "proposed")
-	approve_job(db, prop_jid, "sec text")
-	approved_job, approved_ok := claim_job(db, "Owen", context.temp_allocator)
-	testing.expect(t, approved_ok)
-	testing.expect_value(t, approved_job.id, prop_jid)
-	finish_job(db, prop_jid, "landed", "done")
-
-	// Still blocked while question is open.
-	_, claimed2 := claim_job(db, "Iris", context.temp_allocator)
-	testing.expect(t, !claimed2)
-
-	// Answering the question allows the bug report job to start automatically; pending edits don't hold it back.
-	set_comment_status(db, q, "answered")
-	bug_job, bug_ok := claim_job(db, "Iris", context.temp_allocator)
-	testing.expect(t, bug_ok)
-	testing.expect_value(t, bug_job.id, bug_jid)
-	finish_job(db, bug_jid, "landed", "done")
-
-	// An open question attached directly to the report also delays auto-start.
-	rep_q := add_comment(db, "p", "OtherSection", "quote", "question", "Clarify report detail?", author = "Clara")
-	rid2 := add_report(db, "edge case")
-	set_report(db, rid2, "bug", "needs clarification", "p", rep_q)
-	bug_jid2 := enqueue_job(db, "p", "S", "sec text", "", "fix edge case", "/repo", report_id = rid2)
-
-	_, blocked_by_rep := claim_job(db, "Iris", context.temp_allocator)
-	testing.expect(t, !blocked_by_rep)
-
-	set_comment_status(db, rep_q, "approved")
-	bug_job2, bug_ok2 := claim_job(db, "Iris", context.temp_allocator)
-	testing.expect(t, bug_ok2)
-	testing.expect_value(t, bug_job2.id, bug_jid2)
-}
-
-@(test)
-test_question_answer_edit_request_flow :: proc(t: ^testing.T) {
-	root := temp_root(t)
-	defer os.remove_all(root)
-	db, ok := open(state_db_path(root, context.temp_allocator))
-	testing.expect(t, ok)
-	defer close(db)
-
-	q := add_comment(db, "p", "S", "old text", "question", "Which behavior?", "Option A\nOption B", "Clara")
-	rid := add_report(db, "something is wrong")
-	bug_jid := enqueue_job(db, "p", "S", "sec text", "", "fix it", "/repo", report_id = rid)
-
-	// Answering a question marks it awaiting_agent so an agent drafts an edit request.
-	_ = add_reply(db, q, "You", "answer", "Option A")
-	waiting := list_comments_awaiting_agent(db, context.temp_allocator)
-	testing.expect_value(t, len(waiting), 1)
-	testing.expect_value(t, waiting[0].id, q)
-
-	// Agent turns the question into an edit request; awaiting_agent clears, but it still blocks work until y/n.
-	page := "# S\nold text\n"
-	secs := parse_sections(page, context.temp_allocator)
-	conflict, _ := update_thread(db, page, secs[:], q, Thread{page = "p", section = "S", quote = "old text", kind = "edit", body = "Update section to use Option A.", options = "new text with Option A", author = "Clara"})
-	testing.expect_value(t, conflict, Thread_Conflict.None)
-	testing.expect_value(t, len(list_comments_awaiting_agent(db, context.temp_allocator)), 0)
-	cm, got := get_comment(db, q, context.temp_allocator)
-	testing.expect(t, got)
-	testing.expect_value(t, cm.kind, "edit")
-	testing.expect_value(t, cm.quote, "old text")
-	testing.expect_value(t, cm.body, "Update section to use Option A.")
-	testing.expect_value(t, cm.options, "new text with Option A")
-	testing.expect_value(t, cm.status, "open")
-	testing.expect_value(t, count_blocking_comments(db, "p", "S"), 1)
-	_, blocked := claim_job(db, "Iris", context.temp_allocator)
-	testing.expect(t, !blocked)
-
-	// Approving the edit request unblocks work.
-	set_comment_status(db, q, "approved")
-	testing.expect_value(t, count_blocking_comments(db, "p", "S"), 0)
-	bug_job, bug_ok := claim_job(db, "Iris", context.temp_allocator)
-	testing.expect(t, bug_ok)
-	testing.expect_value(t, bug_job.id, bug_jid)
-}
-
-@(test)
-test_comment_answered_state :: proc(t: ^testing.T) {
-	root := temp_root(t)
-	defer os.remove_all(root)
-	db, ok := open(state_db_path(root, context.temp_allocator))
-	testing.expect(t, ok)
-	defer close(db)
-
-	q := add_comment(db, "p", "S", "old text", "question", "Which behavior?", "", "Clara")
-	cm, got := get_comment(db, q, context.temp_allocator)
-	testing.expect(t, got)
-	testing.expect(t, !cm.answered)
-
-	// A regular human reply does not mark the question as answered.
-	_ = add_reply(db, q, "You", "human", "Not sure yet")
-	cm, _ = get_comment(db, q, context.temp_allocator)
-	testing.expect(t, !cm.answered)
-
-	// Submitting an answer marks the question as answered.
-	_ = add_reply(db, q, "You", "answer", "Option A")
-	cm, _ = get_comment(db, q, context.temp_allocator)
-	testing.expect(t, cm.answered)
-
-	// If the agent asks a follow-up, it is no longer answered.
-	_ = add_reply(db, q, "Clara", "agent", "Could you clarify?")
-	cm, _ = get_comment(db, q, context.temp_allocator)
-	testing.expect(t, !cm.answered)
-
-	// Status "answered" also marks answered = true.
-	set_comment_status(db, q, "answered")
-	cm, _ = get_comment(db, q, context.temp_allocator)
-	testing.expect(t, cm.answered)
 }
 
 @(test)
@@ -392,132 +249,6 @@ test_job_request_quote_and_migration :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_move_comment_fields_and_migration :: proc(t: ^testing.T) {
-	root := temp_root(t)
-	defer os.remove_all(root)
-	db_path := state_db_path(root, context.temp_allocator)
-
-	// Simulate a legacy DB whose comments table predates target_page and target_content.
-	db0, ok0 := open(db_path)
-	testing.expect(t, ok0)
-	testing.expect(t, exec_sql(db0, `
-		DROP TABLE replies;
-		DROP TABLE comments;
-		CREATE TABLE comments (
-			id             INTEGER PRIMARY KEY AUTOINCREMENT,
-			page           TEXT NOT NULL,
-			section        TEXT NOT NULL DEFAULT '',
-			quote          TEXT NOT NULL DEFAULT '',
-			kind           TEXT NOT NULL,
-			body           TEXT NOT NULL,
-			options        TEXT NOT NULL DEFAULT '',
-			status         TEXT NOT NULL DEFAULT 'open',
-			author         TEXT NOT NULL DEFAULT '',
-			job_id         INTEGER NOT NULL DEFAULT 0,
-			awaiting_agent INTEGER NOT NULL DEFAULT 0,
-			created_at     INTEGER NOT NULL,
-			updated_at     INTEGER NOT NULL
-		);`))
-	close(db0)
-
-	// Reopening migrates the comments table cleanly.
-	db, ok := open(db_path)
-	testing.expect(t, ok)
-	defer close(db)
-
-	cid := add_comment(
-		db, "spec", "Spec > Pages", "## Pages\nLong section.", "move",
-		"Split Pages into its own page.",
-		options        = "",
-		author         = "Clara",
-		target_page    = "pages",
-		target_content = "# Pages\n\nLong section.",
-	)
-	testing.expect(t, cid > 0)
-
-	cm, got := get_comment(db, cid, context.temp_allocator)
-	testing.expect(t, got)
-	testing.expect_value(t, cm.kind, "move")
-	testing.expect_value(t, cm.target_page, "pages")
-	testing.expect_value(t, cm.target_content, "# Pages\n\nLong section.")
-	testing.expect_value(t, cm.options, "")
-}
-
-@(test)
-test_threads_never_overlap :: proc(t: ^testing.T) {
-	root := temp_root(t)
-	defer os.remove_all(root)
-	db, ok := open(state_db_path(root, context.temp_allocator))
-	testing.expect(t, ok)
-	defer close(db)
-
-	page := "# P\n\n## A\nThe quick brown fox jumps.\n\n## B\nThe quick brown fox sleeps.\n"
-	secs := parse_sections(page, context.temp_allocator)
-	th :: proc(section, quote, kind: string) -> Thread {
-		return Thread{page = "p", section = section, quote = quote, kind = kind, body = kind, author = "Clara"}
-	}
-
-	q, c1, _ := open_thread(db, page, secs[:], th("P > A", "quick brown", "question"))
-	testing.expect_value(t, c1, Thread_Conflict.None)
-	_, c2, other := open_thread(db, page, secs[:], th("P > A", "brown fox", "work"))
-	testing.expect_value(t, c2, Thread_Conflict.Overlap)
-	testing.expect_value(t, other.id, q)
-	// The same words in another section are other text.
-	_, c3, _ := open_thread(db, page, secs[:], th("P > B", "brown fox", "work"))
-	testing.expect_value(t, c3, Thread_Conflict.None)
-	_, c4, _ := open_thread(db, page, secs[:], th("P > A", "not there", "note"))
-	testing.expect_value(t, c4, Thread_Conflict.Unanchored)
-	// Whole-section threads conflict only with each other.
-	w, c5, _ := open_thread(db, page, secs[:], th("P > A", "", "structure"))
-	testing.expect_value(t, c5, Thread_Conflict.None)
-	_, c6, _ := open_thread(db, page, secs[:], th("P > A", "", "note"))
-	testing.expect_value(t, c6, Thread_Conflict.Overlap)
-
-	// A question becomes work by updating its thread; once its job runs, it is locked.
-	job := enqueue_job(db, "p", "P > A", "", "", "do it", "/r")
-	u := th("P > A", "quick brown", "work")
-	u.job_id = job
-	cu, _ := update_thread(db, page, secs[:], q, u)
-	testing.expect_value(t, cu, Thread_Conflict.None)
-	_, _ = claim_job(db, "Iris", context.temp_allocator)
-	cm, _ := get_comment(db, q, context.temp_allocator)
-	testing.expect(t, is_locked(cm))
-	cl, _ := update_thread(db, page, secs[:], q, th("P > A", "quick brown", "note"))
-	testing.expect_value(t, cl, Thread_Conflict.Locked)
-	_, c7, _ := open_thread(db, page, secs[:], th("P > A", "brown fox", "grammar"))
-	testing.expect_value(t, c7, Thread_Conflict.Locked)
-
-	set_comment_status(db, w, "resolved")
-	_, c8, _ := open_thread(db, page, secs[:], th("P > A", "", "note"))
-	testing.expect_value(t, c8, Thread_Conflict.None)
-}
-
-@(test)
-test_disagreement_blocking :: proc(t: ^testing.T) {
-	root := temp_root(t)
-	defer os.remove_all(root)
-	db, ok := open(state_db_path(root, context.temp_allocator))
-	testing.expect(t, ok)
-	defer close(db)
-
-	testing.expect(t, is_blocking_kind("disagreement"))
-
-	d := add_comment(db, "p", "S", "quote", "disagreement", "Goes against the spirit of the spec", author = "Clara")
-	testing.expect_value(t, count_blocking_comments(db, "p", "S"), 1)
-
-	rid := add_report(db, "something is broken")
-	bug_jid := enqueue_job(db, "p", "S", "# S\nquote\n", "", "fix it", "/repo", report_id = rid)
-	_, claimed := claim_job(db, "Iris", context.temp_allocator)
-	testing.expect(t, !claimed)
-
-	set_comment_status(db, d, "resolved")
-	testing.expect_value(t, count_blocking_comments(db, "p", "S"), 0)
-	job, unblocked := claim_job(db, "Iris", context.temp_allocator)
-	testing.expect(t, unblocked)
-	testing.expect_value(t, job.id, bug_jid)
-}
-
-@(test)
 test_approve_job_retries_stopped_job :: proc(t: ^testing.T) {
 	root := temp_root(t)
 	defer os.remove_all(root)
@@ -542,12 +273,12 @@ test_approve_job_retries_stopped_job :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_agent_comment_id_and_migration :: proc(t: ^testing.T) {
+test_agent_thread_id_and_migration :: proc(t: ^testing.T) {
 	root := temp_root(t)
 	defer os.remove_all(root)
 	db_path := state_db_path(root, context.temp_allocator)
 
-	// Simulate a legacy DB whose agents table predates comment_id.
+	// Simulate a legacy DB whose agents table predates thread_id.
 	db0, ok0 := open(db_path)
 	testing.expect(t, ok0)
 	testing.expect(t, exec_sql(db0, `
@@ -574,14 +305,14 @@ test_agent_comment_id_and_migration :: proc(t: ^testing.T) {
 	agents := list_agents(db, context.temp_allocator)
 	testing.expect_value(t, len(agents), 2)
 	testing.expect_value(t, agents[0].name, "Clara")
-	testing.expect_value(t, agents[0].comment_id, i64(42))
+	testing.expect_value(t, agents[0].thread_id, i64(42))
 	testing.expect_value(t, agents[1].name, "Iris")
-	testing.expect_value(t, agents[1].comment_id, i64(99))
+	testing.expect_value(t, agents[1].thread_id, i64(99))
 
-	// Returning to idle clears comment_id to 0.
+	// Returning to idle clears thread_id to 0.
 	register_agent(db, "Clara", "review", "agy", "idle", "")
 	agents = list_agents(db, context.temp_allocator)
-	testing.expect_value(t, agents[0].comment_id, i64(0))
+	testing.expect_value(t, agents[0].thread_id, i64(0))
 }
 
 @(test)
@@ -639,4 +370,60 @@ test_finish_and_abandon_vis :: proc(t: ^testing.T) {
 	abandon_vis(db, key2, v4.updated_at)
 	_, still_exists := get_vis(db, key2, context.temp_allocator)
 	testing.expect(t, !still_exists)
+}
+
+@(test)
+test_cards_resolve_in_order :: proc(t: ^testing.T) {
+	root := temp_root(t)
+	defer os.remove_all(root)
+	db, ok := open(state_db_path(root, context.temp_allocator))
+	testing.expect(t, ok)
+	defer close(db)
+
+	tid := open_thread(db, "Threads as containers", "Clara")
+	q := add_card(db, Card{thread_id = tid, kind = "question", author = "Clara", body = "Which way?", options = "A\nB", page = "p", section = "S", quote = "threads have a type"})
+	jid := enqueue_job(db, "p", "S", "", "", "refactor threads", "/repo", status = "queued")
+	w := add_card(db, Card{thread_id = tid, kind = "work", author = "Clara", body = "refactor threads", page = "p", section = "S", job_id = jid})
+	e := add_card(db, Card{thread_id = tid, kind = "edit", author = "Clara", body = "drop the line", page = "p", section = "S", quote = "can change its type", options = ""})
+
+	// Overlapping links are fine; a quote already covered isn't linked twice.
+	other := open_thread(db, "Colors", "Marco")
+	_ = add_card(db, Card{thread_id = other, kind = "edit", author = "Marco", body = "recolor", page = "p", section = "S", quote = "threads have a type", options = "x"})
+	testing.expect_value(t, len(list_links(db, tid, context.temp_allocator)), 2)
+	testing.expect_value(t, len(list_open_threads(db, "p", context.temp_allocator)), 2)
+
+	live, has := live_card(db, tid, context.temp_allocator)
+	testing.expect(t, has)
+	testing.expect_value(t, live.id, q)
+
+	// Queued work waits for the unanswered question before it.
+	_, claimed := claim_job(db, "Iris", context.temp_allocator)
+	testing.expect(t, !claimed)
+
+	// Revising in place works until a card is settled.
+	testing.expect(t, revise_card(db, q, "Which way, really?", "", "A\nB\nC"))
+	answer_question(db, q, "B")
+	testing.expect(t, !revise_card(db, q, "too late", "", ""))
+	awaiting := list_threads_needing_turn(db, context.temp_allocator)
+	testing.expect_value(t, len(awaiting), 1)
+	testing.expect_value(t, awaiting[0].id, tid)
+
+	live, _ = live_card(db, tid, context.temp_allocator)
+	testing.expect_value(t, live.id, w)
+	job, claimed2 := claim_job(db, "Iris", context.temp_allocator)
+	testing.expect(t, claimed2)
+	testing.expect_value(t, job.id, jid)
+	testing.expect(t, thread_is_locked(db, tid))
+	testing.expect(t, !set_thread_status(db, tid, "dismissed"))
+
+	finish_job(db, jid, "landed", "done")
+	live, _ = live_card(db, tid, context.temp_allocator)
+	testing.expect_value(t, live.id, e)
+	testing.expect(t, !request_close_if_settled(db, tid, "Specify", "close?"))
+	set_card_state(db, e, "accepted")
+	testing.expect(t, request_close_if_settled(db, tid, "Specify", "Everything here is done. Close it?"))
+	live, _ = live_card(db, tid, context.temp_allocator)
+	testing.expect_value(t, live.kind, "close")
+	testing.expect(t, set_thread_status(db, tid, "closed"))
+	testing.expect_value(t, len(list_open_threads(db, "p", context.temp_allocator)), 1)
 }

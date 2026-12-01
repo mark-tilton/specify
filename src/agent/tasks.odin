@@ -16,116 +16,15 @@ import vault "specify:vault"
 
 Schema :: enum {
 	Review,
+	Turn,
 	Revalidate,
 	Code_Audit,
 	Triage,
-	Reply,
-	Edit_Request,
+	Statement,
 	Vis,
 }
 
-SCHEMA_JSON := [Schema]string{
-	.Review = `{
-  "type": "object", "additionalProperties": false,
-  "required": ["notes", "threads", "resolve", "target_repo"],
-  "properties": {
-    "notes": { "type": "array", "items": {
-      "type": "object", "additionalProperties": false,
-      "required": ["quote", "category"],
-      "properties": {
-        "quote": { "type": "string" },
-        "category": { "type": "string", "enum": ["question", "request", "statement"] }
-      } } },
-    "threads": { "type": "array", "items": {
-      "type": "object", "additionalProperties": false,
-      "required": ["thread", "kind", "quote", "body", "options", "from_request", "target_page", "target_content"],
-      "properties": {
-        "thread": { "type": "integer" },
-        "kind": { "type": "string", "enum": ["grammar", "structure", "suggestion", "note", "question", "answer", "edit", "move", "duplicate", "contradiction", "disagreement", "work"] },
-        "quote": { "type": "string" },
-        "body": { "type": "string" },
-        "options": { "type": "array", "items": { "type": "string" } },
-        "from_request": { "type": "boolean" },
-        "target_page": { "type": "string" },
-        "target_content": { "type": "string" }
-      } } },
-    "resolve": { "type": "array", "items": { "type": "integer" } },
-    "target_repo": { "type": "string" }
-  }
-}`,
-	.Revalidate = `{
-  "type": "object", "additionalProperties": false,
-  "required": ["resolve", "reanchor"],
-  "properties": {
-    "resolve": { "type": "array", "items": { "type": "integer" } },
-    "reanchor": { "type": "array", "items": {
-      "type": "object", "additionalProperties": false,
-      "required": ["id", "section"],
-      "properties": {
-        "id": { "type": "integer" },
-        "section": { "type": "string" }
-      } } }
-  }
-}`,
-	.Code_Audit = `{
-  "type": "object", "additionalProperties": false,
-  "required": ["findings"],
-  "properties": {
-    "findings": { "type": "array", "items": {
-      "type": "object", "additionalProperties": false,
-      "required": ["thread", "page", "section", "quote", "kind", "body", "options"],
-      "properties": {
-        "thread": { "type": "integer" },
-        "page": { "type": "string" },
-        "section": { "type": "string" },
-        "quote": { "type": "string" },
-        "kind": { "type": "string", "enum": ["note", "edit", "question"] },
-        "body": { "type": "string" },
-        "options": { "type": "array", "items": { "type": "string" } }
-      } } }
-  }
-}`,
-	.Triage = `{
-  "type": "object", "additionalProperties": false,
-  "required": ["outcome", "page", "quote", "question", "suggestion", "options", "summary", "target_repo", "note"],
-  "properties": {
-    "outcome": { "type": "string", "enum": ["bug", "gap", "spec_change", "resolved"] },
-    "page": { "type": "string" },
-    "quote": { "type": "string" },
-    "question": { "type": "string" },
-    "suggestion": { "type": "string" },
-    "options": { "type": "array", "items": { "type": "string" } },
-    "summary": { "type": "string" },
-    "target_repo": { "type": "string" },
-    "note": { "type": "string" }
-  }
-}`,
-	.Reply = `{
-  "type": "object", "additionalProperties": false,
-  "required": ["reply", "resolve", "kind", "body", "options", "target_repo"],
-  "properties": {
-    "reply": { "type": "string" },
-    "resolve": { "type": "boolean" },
-    "kind": { "type": "string", "enum": ["keep", "grammar", "structure", "suggestion", "note", "question", "answer", "edit", "duplicate", "contradiction", "disagreement", "work"] },
-    "body": { "type": "string" },
-    "options": { "type": "array", "items": { "type": "string" } },
-    "target_repo": { "type": "string" }
-  }
-}`,
-	.Edit_Request = `{
-  "type": "object", "additionalProperties": false,
-  "required": ["kind", "quote", "replacement", "summary", "options", "target_repo", "reply"],
-  "properties": {
-    "kind": { "type": "string", "enum": ["keep", "grammar", "structure", "suggestion", "note", "question", "answer", "edit", "duplicate", "contradiction", "disagreement", "work"] },
-    "quote": { "type": "string" },
-    "replacement": { "type": "string" },
-    "summary": { "type": "string" },
-    "options": { "type": "array", "items": { "type": "string" } },
-    "target_repo": { "type": "string" },
-    "reply": { "type": "string" }
-  }
-}`,
-	.Vis = `{
+VIS_SCHEMA :: `{
   "type": "object", "additionalProperties": false,
   "required": ["kind", "source", "capture_cmd", "capture_workdir", "artifact_url", "artifact_path", "caption"],
   "properties": {
@@ -137,7 +36,24 @@ SCHEMA_JSON := [Schema]string{
     "artifact_path": { "type": "string" },
     "caption": { "type": "string" }
   }
+}`
+
+SCHEMA_JSON := [Schema]string{
+	.Review     = REVIEW_SCHEMA,
+	.Turn       = TURN_SCHEMA,
+	.Revalidate = REVALIDATE_SCHEMA,
+	.Code_Audit = CODE_AUDIT_SCHEMA,
+	.Triage     = TRIAGE_SCHEMA,
+	.Statement  = `{
+  "type": "object", "additionalProperties": false,
+  "required": ["quote", "replacement", "summary"],
+  "properties": {
+    "quote": { "type": "string" },
+    "replacement": { "type": "string" },
+    "summary": { "type": "string" }
+  }
 }`,
+	.Vis = VIS_SCHEMA,
 }
 
 @(private)
@@ -235,349 +151,13 @@ write_context_intro :: proc(sb: ^strings.Builder, p: ^Pool) {
 		vault.pages_dir(p.root, context.temp_allocator), p.repo_root)
 }
 
-// --- review ---
-
-@(private)
-resolve_comment :: proc(db: ^vault.DB, cm: vault.Comment, reopen_section := false) {
-	if vault.is_locked(cm) do return
-	vault.set_comment_status(db, cm.id, "resolved")
-	vault.resolve_reports_for_comment(db, cm.id)
-	if cm.kind == "work" && cm.job_id > 0 do vault.withdraw_job(db, cm.job_id, "withdrawn")
-	if reopen_section && vault.is_blocking_kind(cm.kind) && vault.count_blocking_comments(db, cm.page, cm.section) == 0 {
-		vault.mark_reviewed(db, cm.page, cm.section, "")
-	}
-}
-
-// Re-anchors open comments whose quoted text moved to a different section (e.g. after a
-// section rename or paragraph move) so they stay attached to their text.
-@(private)
-reanchor_page_comments :: proc(db: ^vault.DB, slug: string, text: string, secs: []vault.Section) {
-	for cm in vault.list_open_comments(db, slug, context.temp_allocator) {
-		q := strings.trim_space(cm.quote)
-		if len(q) == 0 do continue
-		si := vault.find_section(secs, cm.section)
-		if si >= 0 && strings.contains(text[secs[si].start:secs[si].end], q) do continue
-		if s, _, found := vault.find_quote(text, q); found {
-			if ni := vault.section_at(secs, s); ni >= 0 && secs[ni].key != cm.section {
-				vault.set_comment_section(db, cm.id, secs[ni].key)
-			}
-		}
-	}
-}
-
-review_next_section :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
-	p := slot.pool
-	now := vault.now_ms()
-	pages := vault.list_pages(p.root, context.temp_allocator)
-	all_settled := true
-	has_unreviewed := false
-	for pg in pages {
-		if now - pg.mtime_ms < SETTLE_MS || is_being_edited(p, pg.slug) {
-			all_settled = false
-			continue
-		}
-		text, ok := vault.read_page(p.root, pg.slug, context.temp_allocator)
-		if !ok do continue
-		secs := vault.parse_sections(text, context.temp_allocator)
-		reanchor_page_comments(db, pg.slug, text, secs[:])
-		for sec in secs {
-			sec_text := text[sec.start:sec.end]
-			if len(strings.trim_space(sec_text)) == 0 do continue
-			st, _ := vault.get_section_state(db, pg.slug, sec.key, context.temp_allocator)
-			if st.reviewed_text == sec_text do continue
-			has_unreviewed = true
-			if !lock_page(db, pg.slug, slot.name) do break
-			defer unlock_page(db, pg.slug)
-			commit_pages(p, fmt.tprintf("%s: %s", pg.title, len(sec.key) > 0 ? sec.key : "intro"))
-			review_section(slot, db, pg, sec, sec_text, st)
-			return true
-		}
-	}
-	if all_settled && !has_unreviewed {
-		return revalidate_comments(slot, db, pages[:])
-	}
-	return false
-}
-
-@(private)
-review_section :: proc(slot: ^Agent_Slot, db: ^vault.DB, pg: vault.Page_File, sec: vault.Section, sec_text: string, st: vault.Section_State) {
-	p := slot.pool
-	set_busy(slot, db, .Review, "reviewing", fmt.tprintf("reviewing %s", pg.title), pg.slug, sec.key)
-
-	sb := strings.builder_make(context.temp_allocator)
-	fmt.sbprintf(&sb, "You are %s, reviewing one section of a spec page.\n\n", slot.name)
-	write_context_intro(&sb, p)
-	strings.write_string(&sb,
-		"The page is the user's own writing and their decision about how things should be. Your job is to bring the code in line with it and to help them polish it. " +
-		"Read the relevant code and other pages before judging; verify facts instead of assuming them.\n\n" +
-		"First sort each note in the section into `notes` as a `question` the user wrote, a `request` (an action item, wish or imperative) or a `statement` of how things work. " +
-		"This sorting stays internal; the aim is to turn the page into declarative statements by answering questions and starting work:\n" +
-		"- A user-written question: answer it concisely from the code and pages, in one thread on the question's exact text: an `answer`, or an `edit` when the answer settles a statement.\n" +
-		"- A request the code doesn't satisfy yet: a `work` thread with `from_request` true; the statement it becomes is proposed once the work lands. " +
-		"If the code already satisfies it, an `edit` turning it into a statement.\n" +
-		"- A statement the code doesn't match: a `work` thread with `from_request` false.\n\n" +
-		"Where the code doesn't do what the text says, the text wins: that is a `work` thread, never a question about whether they meant it. " +
-		"Its `body` is a one-line summary of the code change; the user approves or denies it. " +
-		"Sections that only record context, motivation or preferences need no work. Set `target_repo` to the absolute path of the git repo the work belongs in.\n\n" +
-		"```vis blocks are requests to agents for diagrams that other agents handle; they aren't spec.\n\n" +
-		"Threads are how you talk to the user:\n" +
-		"- `question`: the text leaves open a decision that would change the code, and two reasonable readings diverge. Offer natural `options`.\n" +
-		"- `contradiction`: two statements in the pages can't both hold.\n" +
-		"- `disagreement`: a change goes against the spirit of the spec, sacrifices elegance in the design, or doesn't fit the section or project. Explain the tradeoff and offer alternative `options` when helpful.\n" +
-		"- `grammar`: typos, capitalisation, punctuation that is inconsistent across a list, unfinished sentences, stray characters. Be thorough; each is cheap to fix or dismiss. Put the corrected text in `options`.\n" +
-		"- `suggestion`: a clearer or tighter wording that keeps the user's intent. Put exact replacement text(s) for `quote` in `options`.\n" +
-		"- `structure`: a clearer order, a section that belongs on another page, text worth dropping or splitting.\n" +
-		"- `duplicate`: another page already says this.\n" +
-		"- `note`: anything else worth knowing.\n" +
-		"- `answer`: a direct, factual answer to a question the user wrote in the section.\n" +
-		"- `edit`: a concrete rewrite for the user to approve with y/n: `options` holds exactly one replacement for `quote` and `body` says in one sentence what changes.\n" +
-		"- `move`: move a self-contained section to a new or existing page. Set `quote` to the exact section text to remove, `options` to `[]` (accepting removes the section without leaving a link), `target_page` to the destination page slug (new or existing), `target_content` to the full Markdown content the target page will have after the move, and `body` to a one-sentence summary. Leave `target_page` and `target_content` empty for all other kinds.\n\n" +
-		"Each span of the user's text carries at most one open thread, so agents never talk over each other. " +
-		"Combine similar notes into a single thread: before opening a new thread, check the open threads below and ask \"Is there a thread related to this already?\" " +
-		"If a related unlocked thread already exists in this section, merge your note into it instead of opening a new one; likewise, group similar new notes into one thread. " +
-		"To add to, correct or change the kind of a thread in this section, return it with `thread` set to its id and write the merged result: " +
-		"one body that keeps what still matters from the old one. To start a thread, set `thread` to 0 and quote text that no open thread covers; " +
-		"an empty `quote` means the whole section. `quote` must be an exact substring of this section. " +
-		"Locked threads are being implemented right now: leave their text alone. " +
-		"Leave out work that an item under \"Other work\" already covers, even when it came from another section or page. " +
-		"List in `resolve` the ids of this section's threads that the current text or code now settles.\n\n")
-	fmt.sbprintf(&sb, "## Page `%s` — section \"%s\"\n\n%s\n\n", page_ref(p, pg.slug), sec.key, sec_text)
-	if len(st.reviewed_text) > 0 && st.reviewed_text != sec_text {
-		fmt.sbprintf(&sb, "## Previously reviewed version\n\n%s\n\n", st.reviewed_text)
-	}
-	if len(st.worked_text) > 0 {
-		fmt.sbprintf(&sb, "## Version last implemented\n\n%s\n\n", st.worked_text)
-	}
-	write_page_threads(&sb, db, pg.slug, sec.key)
-	write_other_work(&sb, db, 0)
-	dismissed := vault.list_dismissed_comments(db, pg.slug, sec.key, allocator = context.temp_allocator)
-	if len(dismissed) > 0 {
-		strings.write_string(&sb, "## Threads the user dismissed or denied here (don't raise these again)\n\n")
-		for cm in dismissed do fmt.sbprintf(&sb, "- (%s) %s\n", cm.kind, cm.body)
-		strings.write_byte(&sb, '\n')
-	}
-
-	obj, ok := ask(slot, db, .Review, strings.to_string(sb))
-	if !ok do return
-
-	for cm in vault.list_section_comments(db, pg.slug, sec.key, context.temp_allocator) {
-		if id_in(obj["resolve"], cm.id) do resolve_comment(db, cm)
-	}
-	vault.mark_reviewed(db, pg.slug, sec.key, sec_text)
-
-	repo := json_str(obj, "target_repo")
-	if r, rok := resolve_repo(repo); rok {
-		vault.kv_set(db, fmt.tprintf("page_repo:%s", pg.slug), r)
-	}
-	items, _ := obj["threads"].(json.Array)
-	conflicts := apply_threads(db, p.root, pg.slug, sec.key, st.worked_text, repo, slot.name, items, obj["notes"])
-	if len(conflicts) == 0 do return
-
-	// One more turn to merge what collided with existing threads.
-	rb := strings.builder_make(context.temp_allocator)
-	fmt.sbprintf(&rb, "You are %s. You just reviewed a section of the user's spec, but some of your threads collided with text that already has one.\n\n", slot.name)
-	write_context_intro(&rb, p)
-	strings.write_string(&rb,
-		"Each span of the user's text carries at most one open thread. For each collision below, either return one thread that updates the existing one " +
-		"(`thread` set to its id) with both points merged into a single body, or leave it out when the existing thread already says it. " +
-		"Where your quote wasn't found, quote exact text from the section. Locked threads can't change. Leave `resolve` empty.\n\n")
-	fmt.sbprintf(&rb, "## Page `%s` — section \"%s\"\n\n%s\n\n", page_ref(p, pg.slug), sec.key, sec_text)
-	write_page_threads(&rb, db, pg.slug, sec.key)
-	strings.write_string(&rb, "## Collisions\n\n")
-	for c in conflicts {
-		fmt.sbprintf(&rb, "- Your %s on \"%s\": %s\n", c.kind, c.quote, c.body)
-		switch c.conflict {
-		case .Unanchored:       strings.write_string(&rb, "  - that quote isn't in this section\n")
-		case .Overlap:          fmt.sbprintf(&rb, "  - overlaps thread #%d (%s) on \"%s\": %s\n", c.other.id, c.other.kind, c.other.quote, c.other.body)
-		case .None, .Locked, .Closed:
-		}
-	}
-	strings.write_byte(&rb, '\n')
-
-	merged, mok := ask(slot, db, .Review, strings.to_string(rb))
-	if !mok do return
-	more, _ := merged["threads"].(json.Array)
-	for c in apply_threads(db, p.root, pg.slug, sec.key, st.worked_text, repo, slot.name, more, obj["notes"]) {
-		log_agent_error(slot.name, fmt.tprintf("dropped a %s thread on %s § %s that still collides (%v)", c.kind, pg.slug, sec.key, c.conflict))
-	}
-}
-
-@(private)
-Thread_Collision :: struct {
-	kind, quote, body: string,
-	conflict:          vault.Thread_Conflict,
-	other:             vault.Comment,
-}
-
-// Opens or updates the reviewer's threads, returning the ones that collided.
-@(private)
-apply_threads :: proc(db: ^vault.DB, root, slug, sec_key, worked_text, target_repo, author: string, items: json.Array, notes: json.Value = nil) -> [dynamic]Thread_Collision {
-	collisions := make([dynamic]Thread_Collision, 0, 2, context.temp_allocator)
-	for v in items {
-		c, is_obj := v.(json.Object)
-		if !is_obj do continue
-		body := json_str(c, "body")
-		kind := json_str(c, "kind")
-		if len(body) == 0 || len(kind) == 0 do continue
-		text, ok := vault.read_page(root, slug, context.temp_allocator)
-		if !ok do return collisions
-		secs := vault.parse_sections(text, context.temp_allocator)
-		si := vault.find_section(secs[:], sec_key)
-		if si < 0 do return collisions
-		sec_text := text[secs[si].start:secs[si].end]
-
-		repo := ""
-		if kind == "work" {
-			r, repo_ok := resolve_repo(target_repo)
-			if !repo_ok {
-				kind = "question"
-				body = fmt.tprintf("This needs a code change (%s), but I couldn't tell which repository it belongs in. Where does it live?", body)
-			}
-			repo = r
-		}
-		t := vault.Thread{
-			page = slug, section = sec_key, quote = json_str(c, "quote"), kind = kind, body = body,
-			options = json_strs(c, "options"), author = author,
-		}
-		if kind == "edit" {
-			opts, _ := c["options"].(json.Array)
-			if len(opts) == 0 do continue
-			t.options = strings.trim_space(opts[0].(json.String) or_else "")
-			if len(t.options) == 0 || t.options == strings.trim_space(t.quote) do continue
-		}
-		if kind == "move" {
-			raw_page := json_str(c, "target_page")
-			content := json_str(c, "target_content")
-			if len(strings.trim_space(t.quote)) == 0 || len(strings.trim_space(raw_page)) == 0 || len(strings.trim_space(content)) == 0 {
-				continue
-			}
-			target_slug := vault.slugify(raw_page, context.temp_allocator)
-			if len(target_slug) == 0 || target_slug == slug do continue
-			t.options = ""
-			t.target_page = target_slug
-			t.target_content = content
-		}
-		request_quote := ""
-		if from_req, _ := c["from_request"].(json.Boolean); kind == "work" && (from_req || is_request_note(notes, t.quote)) {
-			request_quote = t.quote
-		}
-
-		id, _ := json_int(c["thread"])
-		conflict: vault.Thread_Conflict
-		other: vault.Comment
-		if id > 0 {
-			cur, cur_ok := vault.get_comment(db, id, context.temp_allocator)
-			if !cur_ok || cur.page != slug || cur.section != sec_key {
-				conflict = .Closed
-			} else if cur.awaiting_agent {
-				conflict = .Locked
-				other = cur
-			} else {
-				if cur.kind == "work" do t.job_id = cur.job_id
-				conflict, other = vault.update_thread(db, text, secs[:], id, t, context.temp_allocator)
-				if conflict == .None {
-					switch {
-					case kind == "work" && cur.kind == "work" && cur.job_status == "proposed":
-						vault.set_job_plan(db, cur.job_id, body, sec_text)
-					case kind == "work":
-						attach_job(db, id, vault.enqueue_job(db, slug, sec_key, sec_text, worked_text, body, repo, status = "proposed", request_quote = request_quote))
-					case cur.kind == "work" && cur.job_id > 0:
-						vault.withdraw_job(db, cur.job_id, "withdrawn")
-						attach_job(db, id, 0)
-					}
-				}
-			}
-		} else {
-			new_id: i64
-			new_id, conflict, other = vault.open_thread(db, text, secs[:], t, context.temp_allocator)
-			if conflict == .None && kind == "work" {
-				attach_job(db, new_id, vault.enqueue_job(db, slug, sec_key, sec_text, worked_text, body, repo, status = "proposed", request_quote = request_quote))
-			}
-		}
-		switch conflict {
-		case .None, .Closed:
-		case .Locked:
-			log_agent_error(author, fmt.tprintf("skipped a %s thread on locked text in %s § %s", kind, slug, sec_key))
-		case .Overlap, .Unanchored:
-			append(&collisions, Thread_Collision{kind = kind, quote = t.quote, body = body, conflict = conflict, other = other})
-		}
-	}
-	return collisions
-}
-
-// Whether the reviewer sorted the text under `quote` as a request.
-@(private)
-is_request_note :: proc(notes: json.Value, quote: string) -> bool {
-	q := strings.trim_space(quote)
-	arr, ok := notes.(json.Array)
-	if len(q) == 0 || !ok do return false
-	for v in arr {
-		n, is_obj := v.(json.Object)
-		if !is_obj || json_str(n, "category") != "request" do continue
-		nq := json_str(n, "quote")
-		if len(nq) > 0 && (strings.contains(nq, q) || strings.contains(q, nq)) do return true
-	}
-	return false
-}
-
-@(private)
-attach_job :: proc(db: ^vault.DB, comment_id, job_id: i64) {
-	vault.set_comment_job(db, comment_id, job_id)
-}
-
-// Lists every open thread on the page, so a reviewer of one section sees what
-// other agents already said and what is being worked on.
-@(private)
-write_page_threads :: proc(sb: ^strings.Builder, db: ^vault.DB, slug, sec_key: string) {
-	threads := vault.list_open_comments(db, slug, context.temp_allocator)
-	if len(threads) == 0 do return
-	strings.write_string(sb, "## Open threads on this page\n\n")
-	for cm in threads {
-		loc := cm.section == sec_key ? "this section" : fmt.tprintf("§ \"%s\"", cm.section)
-		if cm.kind == "move" && len(cm.target_page) > 0 {
-			fmt.sbprintf(sb, "- #%d (move -> %s.md) in %s", cm.id, cm.target_page, loc)
-		} else {
-			fmt.sbprintf(sb, "- #%d (%s) in %s", cm.id, cm.kind, loc)
-		}
-		if len(cm.quote) > 0 do fmt.sbprintf(sb, " on \"%s\"", cm.quote)
-		fmt.sbprintf(sb, ": %s\n", cm.body)
-		if vault.is_locked(cm) {
-			strings.write_string(sb, "  - locked: being implemented now\n")
-		} else if cm.awaiting_agent {
-			strings.write_string(sb, "  - locked: another agent is answering the user's reply\n")
-		} else if cm.job_status == "failed" {
-			strings.write_string(sb, "  - its work failed; the user can retry it\n")
-		} else if cm.job_status == "proposed" {
-			strings.write_string(sb, "  - waiting for the user's approval\n")
-		}
-		for r in vault.list_replies(db, cm.id, context.temp_allocator) {
-			fmt.sbprintf(sb, "  - %s: %s\n", r.author, r.body)
-		}
-	}
-	strings.write_byte(sb, '\n')
-}
-
-@(private)
-id_in :: proc(v: json.Value, id: i64) -> bool {
-	arr, ok := v.(json.Array)
-	if !ok do return false
-	for x in arr {
-		if n, n_ok := json_int(x); n_ok && n == id do return true
-	}
-	return false
-}
+// --- spec snapshots ---
 
 @(private)
 Page_Snapshot :: struct {
 	pg:   vault.Page_File,
 	text: string,
 	secs: [dynamic]vault.Section,
-}
-
-@(private)
-Revalidate_Candidate :: struct {
-	cm:     vault.Comment,
-	orphan: bool,
 }
 
 @(private)
@@ -609,158 +189,6 @@ build_spec_snapshots :: proc(root: string, pages: []vault.Page_File, allocator :
 	return snaps, page_idx, spec_hash, max_mtime, true
 }
 
-// Resolves comments on deleted pages directly, and returns all remaining open comments
-// that need revalidation (orphaned comments from renamed/deleted sections, plus comments
-// in sections not already reviewed after the latest spec change).
-@(private)
-collect_revalidation_candidates :: proc(
-	db: ^vault.DB,
-	snaps: []Page_Snapshot,
-	page_idx: map[string]int,
-	max_mtime: i64,
-	prev_validated_at: i64,
-	allocator := context.temp_allocator,
-) -> (candidates: [dynamic]Revalidate_Candidate, resolved_deleted: bool) {
-	candidates = make([dynamic]Revalidate_Candidate, 0, 16, allocator)
-	mtime_advanced := max_mtime > prev_validated_at
-
-	for cm in vault.list_open_comments(db, "", allocator) {
-		pi, page_ok := page_idx[cm.page]
-		if !page_ok {
-			resolve_comment(db, cm, reopen_section = false)
-			resolved_deleted = true
-			continue
-		}
-		snap := snaps[pi]
-		is_orphan := vault.find_section(snap.secs[:], cm.section) < 0
-		if !is_orphan && mtime_advanced {
-			st, _ := vault.get_section_state(db, cm.page, cm.section, allocator)
-			if st.reviewed_at >= max_mtime do continue
-		}
-		append(&candidates, Revalidate_Candidate{cm = cm, orphan = is_orphan})
-	}
-	return candidates, resolved_deleted
-}
-
-@(private)
-apply_revalidation_result :: proc(
-	db: ^vault.DB,
-	snaps: []Page_Snapshot,
-	page_idx: map[string]int,
-	candidates: []Revalidate_Candidate,
-	obj: json.Object,
-) {
-	resolved_ids := make(map[i64]bool, len(candidates), context.temp_allocator)
-	if arr, is_arr := obj["resolve"].(json.Array); is_arr {
-		for v in arr {
-			id, id_ok := json_int(v)
-			if !id_ok do continue
-			for c in candidates {
-				if c.cm.id != id do continue
-				if cur, cur_ok := vault.get_comment(db, id, context.temp_allocator); cur_ok && cur.status == "open" {
-					resolve_comment(db, cur, reopen_section = !c.orphan)
-				}
-				resolved_ids[id] = true
-				break
-			}
-		}
-	}
-	if arr, is_arr := obj["reanchor"].(json.Array); is_arr {
-		for v in arr {
-			item, is_obj := v.(json.Object)
-			if !is_obj do continue
-			id, id_ok := json_int(item["id"])
-			if !id_ok || resolved_ids[id] do continue
-			new_sec := json_str(item, "section")
-			for c in candidates {
-				if c.cm.id != id do continue
-				pi, page_ok := page_idx[c.cm.page]
-				if !page_ok do break
-				if vault.find_section(snaps[pi].secs[:], new_sec) < 0 do break
-				if cur, cur_ok := vault.get_comment(db, id, context.temp_allocator); cur_ok && cur.status == "open" {
-					vault.set_comment_section(db, id, new_sec)
-				}
-				break
-			}
-		}
-	}
-}
-
-// Revalidates open comments across other sections/pages and orphaned comments from
-// renamed or deleted sections whenever the settled spec changes.
-@(private)
-revalidate_comments :: proc(slot: ^Agent_Slot, db: ^vault.DB, pages: []vault.Page_File) -> bool {
-	p := slot.pool
-	snaps, page_idx, spec_hash, max_mtime, snap_ok := build_spec_snapshots(p.root, pages)
-	if !snap_ok do return false
-
-	if prev, _ := vault.kv_get(db, "comments_validated_hash", context.temp_allocator); prev == spec_hash {
-		return false
-	}
-	if !vault.try_claim(db, "revalidate:comments", slot.name) do return false
-	defer vault.release_claim(db, "revalidate:comments")
-	locked := make([dynamic]string, 0, len(snaps), context.temp_allocator)
-	defer for slug in locked do unlock_page(db, slug)
-	for snap in snaps {
-		if !lock_page(db, snap.pg.slug, slot.name) do return false
-		append(&locked, snap.pg.slug)
-	}
-	if prev, _ := vault.kv_get(db, "comments_validated_hash", context.temp_allocator); prev == spec_hash {
-		return false
-	}
-
-	prev_at_str, _ := vault.kv_get(db, "comments_validated_at", context.temp_allocator)
-	prev_validated_at, _ := strconv.parse_i64(prev_at_str)
-
-	candidates, resolved_deleted := collect_revalidation_candidates(db, snaps[:], page_idx, max_mtime, prev_validated_at)
-	if len(candidates) == 0 {
-		vault.kv_set(db, "comments_validated_hash", spec_hash)
-		vault.kv_set(db, "comments_validated_at", fmt.tprintf("%d", max_mtime))
-		return resolved_deleted
-	}
-
-	commit_pages(p, "revalidate comments")
-	set_busy(slot, db, .Review, "revalidating", "revalidating open comments")
-
-	sb := strings.builder_make(context.temp_allocator)
-	fmt.sbprintf(&sb, "You are %s, revalidating open comments across the user's spec pages after a spec change.\n\n", slot.name)
-	write_context_intro(&sb, p)
-	strings.write_string(&sb,
-		"The spec was recently edited. Read the current pages (and relevant code when needed) and check whether each open comment below is still valid.\n\n" +
-		"- Put in `resolve` the ids of comments that no longer apply: e.g. a contradiction or duplicate resolved by an edit elsewhere, " +
-		"a question answered by another section or page, a work request or note no longer relevant, or an orphaned comment whose section was deleted or rewritten.\n" +
-		"- If a comment is marked `[orphaned]` because its section was renamed and the comment still applies, do NOT resolve it; " +
-		"put `{\"id\": <id>, \"section\": \"<exact section key>\"}` in `reanchor` using a section key listed below for that page.\n" +
-		"- Leave comments open (omit from both `resolve` and `reanchor`) when they still apply to their current section.\n\n" +
-		"## Current pages and sections\n\n")
-	for s in snaps {
-		fmt.sbprintf(&sb, "- `%s` (`%s`): ", s.pg.slug, page_ref(p, s.pg.slug))
-		for sec, i in s.secs {
-			if i > 0 do strings.write_string(&sb, ", ")
-			fmt.sbprintf(&sb, "\"%s\"", sec.key)
-		}
-		strings.write_byte(&sb, '\n')
-	}
-	strings.write_string(&sb, "\n## Open comments to revalidate\n\n")
-	for c in candidates {
-		cm := c.cm
-		fmt.sbprintf(&sb, "- id %d (%s) on `%s` section \"%s\"", cm.id, cm.kind, cm.page, cm.section)
-		if c.orphan do strings.write_string(&sb, " [orphaned — section no longer exists]")
-		if len(cm.quote) > 0 do fmt.sbprintf(&sb, " on \"%s\"", cm.quote)
-		fmt.sbprintf(&sb, ": %s\n", cm.body)
-		for r in vault.list_replies(db, cm.id, context.temp_allocator) {
-			fmt.sbprintf(&sb, "  - %s: %s\n", r.author, r.body)
-		}
-	}
-
-	obj, ok := ask(slot, db, .Revalidate, strings.to_string(sb))
-	if !ok do return true
-
-	apply_revalidation_result(db, snaps[:], page_idx, candidates[:], obj)
-	vault.kv_set(db, "comments_validated_hash", spec_hash)
-	vault.kv_set(db, "comments_validated_at", fmt.tprintf("%d", max_mtime))
-	return true
-}
 
 // --- code audit ---
 
@@ -808,657 +236,6 @@ collect_audit_repos :: proc(p: ^Pool, db: ^vault.DB, pages: []vault.Page_File, r
 	}
 	slice.sort(repos[:])
 	return repos
-}
-
-// Opens or merges code-audit findings as threads anchored to the spec section/quote where each feature belongs.
-@(private)
-apply_code_audit_result :: proc(db: ^vault.DB, root: string, author: string, obj: json.Object) -> int {
-	items, is_arr := obj["findings"].(json.Array)
-	if !is_arr do return 0
-	applied := 0
-	for v in items {
-		f, is_obj := v.(json.Object)
-		if !is_obj do continue
-		slug := json_str(f, "page")
-		sec_key := json_str(f, "section")
-		quote := json_str(f, "quote")
-		kind := json_str(f, "kind")
-		body := json_str(f, "body")
-		if len(slug) == 0 || len(body) == 0 do continue
-		if kind != "note" && kind != "edit" && kind != "question" do continue
-
-		text, ok := vault.read_page(root, slug, context.temp_allocator)
-		if !ok do continue
-		secs := vault.parse_sections(text, context.temp_allocator)
-		si := vault.find_section(secs[:], sec_key)
-		if len(quote) > 0 {
-			if si >= 0 && strings.contains(text[secs[si].start:secs[si].end], quote) {
-				// Anchor matches the named section directly.
-			} else if pos, _, found := vault.find_quote(text, quote); found {
-				if ni := vault.section_at(secs[:], pos); ni >= 0 {
-					sec_key = secs[ni].key
-					si = ni
-				}
-			} else if si >= 0 {
-				quote = ""
-			} else {
-				continue
-			}
-		} else if si < 0 {
-			continue
-		}
-
-		opts := json_strs(f, "options")
-		if kind == "edit" {
-			first := ""
-			if arr, arr_ok := f["options"].(json.Array); arr_ok && len(arr) > 0 {
-				first = strings.trim_space(arr[0].(json.String) or_else "")
-			}
-			if len(first) == 0 || (len(quote) > 0 && first == strings.trim_space(quote)) {
-				kind = "note"
-				opts = ""
-			} else {
-				opts = first
-			}
-		}
-
-		t := vault.Thread{
-			page    = slug,
-			section = sec_key,
-			quote   = quote,
-			kind    = kind,
-			body    = body,
-			options = opts,
-			author  = author,
-		}
-
-		if id, id_ok := json_int(f["thread"]); id_ok && id > 0 {
-			if cur, cur_ok := vault.get_comment(db, id, context.temp_allocator); cur_ok && cur.status == "open" && cur.page == slug && cur.section == sec_key {
-				if cur.awaiting_agent || vault.is_locked(cur) || cur.kind == "work" {
-					reply_body := len(opts) > 0 ? fmt.tprintf("%s\n%s", body, opts) : body
-					vault.add_reply(db, cur.id, author, "agent", reply_body)
-				} else {
-					conflict, _ := vault.update_thread(db, text, secs[:], cur.id, t, context.temp_allocator)
-					if conflict != .None {
-						reply_body := len(opts) > 0 ? fmt.tprintf("%s\n%s", body, opts) : body
-						vault.add_reply(db, cur.id, author, "agent", reply_body)
-					}
-				}
-				applied += 1
-				continue
-			}
-		}
-
-		if cid, _, _ := post_or_join(db, text, secs[:], t); cid > 0 {
-			applied += 1
-		}
-	}
-	return applied
-}
-
-// Inspects project repositories for implemented features missing from the spec and flags
-// the spec section/quote where each feature belongs.
-audit_next_repo :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
-	p := slot.pool
-	now := vault.now_ms()
-	pages := vault.list_pages(p.root, context.temp_allocator)
-	if len(pages) == 0 do return false
-	for pg in pages {
-		if now - pg.mtime_ms < SETTLE_MS || is_being_edited(p, pg.slug) do return false
-	}
-
-	repos := collect_audit_repos(p, db, pages[:], default_repos_dir())
-	for repo in repos {
-		head_rev, cancelled, head_ok := repo_head_rev(repo, &slot.stop_flag)
-		if cancelled do return false
-		if !head_ok || len(head_rev) == 0 do continue
-
-		audit_key := fmt.tprintf("code_audit:%s", repo)
-		prev_rev, _ := vault.kv_get(db, audit_key, context.temp_allocator)
-		if prev_rev == head_rev do continue
-
-		claim := fmt.tprintf("audit:%s", repo)
-		if !vault.try_claim(db, claim, slot.name) do continue
-		defer vault.release_claim(db, claim)
-
-		prev_rev, _ = vault.kv_get(db, audit_key, context.temp_allocator)
-		if prev_rev == head_rev do continue
-
-		snaps, _, _, _, snap_ok := build_spec_snapshots(p.root, pages[:])
-		if !snap_ok do return false
-
-		set_busy(slot, db, .Review, "auditing", fmt.tprintf("auditing %s", filepath.base(repo)))
-
-		sb := strings.builder_make(context.temp_allocator)
-		fmt.sbprintf(&sb, "You are %s, auditing a project repository to find implemented features that are not yet documented in the user's spec pages.\n\n", slot.name)
-		write_context_intro(&sb, p)
-		strings.write_string(&sb,
-			"Inspect the repository below and compare its user-facing features and behaviors against the spec pages.\n" +
-			"- Flag meaningful features that exist in the code but aren't documented in the spec yet, anchoring each finding to the page, section, and quote where it belongs.\n" +
-			"- Ignore internal implementation details, low-level helpers, test scaffolding, build plumbing, or anything already covered by the spec, open threads, dismissed threads, or \"Other work\" below.\n" +
-			"- For each finding:\n" +
-			"  - Set `page` to the page slug and `section` to an exact section key from the list below.\n" +
-			"  - Set `quote` to an exact verbatim substring from that section where the feature fits nearby (or \"\" to anchor to the section as a whole).\n" +
-			"  - Choose `kind`:\n" +
-			"    - `edit`: propose a concise, natural spec addition or update in `options` (one replacement string for `quote`, or text to append to the section when `quote` is empty) so the user can approve with y/n.\n" +
-			"    - `note`: flag where the undocumented feature belongs and briefly explain what the code does, letting the user decide how to write it (leave `options` as []).\n" +
-			"    - `question`: when it's unclear whether the undocumented feature should be documented or removed/changed (include `options` when helpful).\n" +
-			"  - Write a concise `body` describing the feature in the code and why it belongs there.\n" +
-			"- Combine similar notes into a single thread: before opening a new thread, check the open threads below and ask \"Is there a thread related to this already?\" " +
-			"If a related unlocked thread already exists in that section, set `thread` to its id and write the merged `body` instead of opening a new one; otherwise set `thread` to 0.\n" +
-			"- If everything meaningful in the repo is already documented (or this repo has no matching spec pages), return `{\"findings\": []}`.\n\n")
-		fmt.sbprintf(&sb, "## Repository to audit\n\n`%s` (HEAD `%s`)\n", repo, head_rev)
-		if len(prev_rev) > 0 {
-			fmt.sbprintf(&sb, "Previously audited at `%s`; focus on newly added or still-undocumented features.\n", prev_rev)
-		}
-		strings.write_string(&sb, "\n## Spec pages and sections\n\n")
-		for s in snaps {
-			fmt.sbprintf(&sb, "- `%s` (`%s`): ", s.pg.slug, page_ref(p, s.pg.slug))
-			for sec, i in s.secs {
-				if i > 0 do strings.write_string(&sb, ", ")
-				fmt.sbprintf(&sb, "\"%s\"", sec.key)
-			}
-			strings.write_byte(&sb, '\n')
-		}
-		open_threads := vault.list_open_comments(db, "", context.temp_allocator)
-		if len(open_threads) > 0 {
-			strings.write_string(&sb, "\n## Open threads\n\n")
-			for cm in open_threads {
-				fmt.sbprintf(&sb, "- #%d (%s) on `%s` § \"%s\"", cm.id, cm.kind, cm.page, cm.section)
-				if len(cm.quote) > 0 do fmt.sbprintf(&sb, " on \"%s\"", cm.quote)
-				fmt.sbprintf(&sb, ": %s", cm.body)
-				if vault.is_locked(cm) || cm.awaiting_agent {
-					strings.write_string(&sb, " [locked]")
-				}
-				strings.write_byte(&sb, '\n')
-			}
-		}
-		strings.write_byte(&sb, '\n')
-		write_other_work(&sb, db, 0)
-
-		dismissed_count := 0
-		for s in snaps {
-			if dismissed_count >= 30 do break
-			for sec in s.secs {
-				if dismissed_count >= 30 do break
-				for cm in vault.list_dismissed_comments(db, s.pg.slug, sec.key, 5, context.temp_allocator) {
-					if dismissed_count == 0 {
-						strings.write_string(&sb, "## Threads the user dismissed or denied (don't raise these again)\n\n")
-					}
-					fmt.sbprintf(&sb, "- (%s) `%s` § \"%s\": %s\n", cm.kind, cm.page, cm.section, cm.body)
-					dismissed_count += 1
-					if dismissed_count >= 30 do break
-				}
-			}
-		}
-
-		obj, ok := ask(slot, db, .Code_Audit, strings.to_string(sb))
-		if !ok do return false
-
-		apply_code_audit_result(db, p.root, slot.name, obj)
-		vault.kv_set(db, audit_key, head_rev)
-		return true
-	}
-	return false
-}
-
-// --- replies & comment answers ---
-
-@(private)
-is_comment_answer :: proc(replies: []vault.Reply) -> bool {
-	return len(replies) > 0 && replies[len(replies) - 1].role == "answer"
-}
-
-@(private)
-is_foldable_kind :: proc(kind: string) -> bool {
-	switch kind {
-	case "grammar", "structure", "suggestion", "note", "duplicate", "edit":
-		return true
-	}
-	return false
-}
-
-@(private)
-is_valid_reclassify_kind :: proc(kind: string) -> bool {
-	switch kind {
-	case "grammar", "structure", "suggestion", "note", "question", "answer", "edit", "duplicate", "contradiction", "disagreement", "work":
-		return true
-	}
-	return false
-}
-
-// Updates a thread's kind, text and options, reconciling any attached work job
-// (revising its plan, enqueueing a new proposed job, or withdrawing an old one).
-@(private)
-reclassify_thread :: proc(
-	p: ^Pool,
-	db: ^vault.DB,
-	cm: vault.Comment,
-	author: string,
-	new_kind: string,
-	quote: string,
-	body: string,
-	options: string,
-	target_repo: string,
-	fold_overlaps: bool,
-) -> (updated: bool, locked: bool) {
-	text, ok := vault.read_page(p.root, cm.page, context.temp_allocator)
-	if !ok do return false, false
-	secs := vault.parse_sections(text, context.temp_allocator)
-	sec_text := ""
-	if si := vault.find_section(secs[:], cm.section); si >= 0 {
-		sec_text = text[secs[si].start:secs[si].end]
-	}
-
-	kind := new_kind
-	new_body := strings.trim_space(body)
-	if len(new_body) == 0 do new_body = cm.body
-	opts := options
-	keep_proposed_job := kind == "work" && cm.kind == "work" && cm.job_id > 0 && cm.job_status == "proposed"
-	repo := ""
-	if kind == "work" && !keep_proposed_job {
-		r, repo_ok := resolve_repo(target_repo)
-		if !repo_ok {
-			kind = "question"
-			new_body = fmt.tprintf("This needs a code change (%s), but I couldn't tell which repository it belongs in. Where does it live?", new_body)
-			opts = ""
-		}
-		repo = r
-	}
-
-	t := vault.Thread{
-		page    = cm.page,
-		section = cm.section,
-		quote   = quote,
-		kind    = kind,
-		body    = new_body,
-		options = opts,
-		author  = author,
-		job_id  = keep_proposed_job ? cm.job_id : 0,
-	}
-	for _ in 0 ..< 4 {
-		conflict, other := vault.update_thread(db, text, secs[:], cm.id, t, context.temp_allocator)
-		switch conflict {
-		case .None:
-			switch {
-			case keep_proposed_job:
-				vault.set_job_plan(db, cm.job_id, new_body, sec_text)
-			case kind == "work":
-				st, _ := vault.get_section_state(db, cm.page, cm.section, context.temp_allocator)
-				attach_job(db, cm.id, vault.enqueue_job(db, cm.page, cm.section, sec_text, st.worked_text, new_body, repo, status = "proposed"))
-			case cm.kind == "work" && cm.job_id > 0:
-				vault.withdraw_job(db, cm.job_id, "withdrawn")
-			}
-			if vault.is_blocking_kind(cm.kind) && !vault.is_blocking_kind(kind) && vault.count_blocking_comments(db, cm.page, cm.section) == 0 {
-				vault.mark_reviewed(db, cm.page, cm.section, "")
-			}
-			return true, false
-		case .Overlap:
-			// Only polish threads fold into an edit; work, questions and threads another agent is answering stay.
-			if !fold_overlaps || other.awaiting_agent || !is_foldable_kind(other.kind) {
-				if t.quote != cm.quote {
-					t.quote = cm.quote
-					continue
-				}
-				return false, false
-			}
-			// The edit rewrites text another thread is about; fold that thread into this one.
-			vault.add_reply(db, cm.id, author, "agent", fmt.tprintf("Folded in #%d (%s): %s", other.id, other.kind, other.body))
-			vault.set_comment_status(db, other.id, "merged")
-			vault.resolve_reports_for_comment(db, other.id)
-			if other.kind == "work" && other.job_id > 0 do vault.withdraw_job(db, other.job_id, "withdrawn")
-		case .Unanchored:
-			if len(t.quote) == 0 do return false, false
-			t.quote = ""
-		case .Locked:
-			return false, true
-		case .Closed:
-			return false, false
-		}
-	}
-	return false, false
-}
-
-@(private)
-apply_edit_request_result :: proc(p: ^Pool, db: ^vault.DB, cm: vault.Comment, author: string, obj: json.Object) -> bool {
-	raw_kind := json_str(obj, "kind")
-	kind := len(raw_kind) > 0 && raw_kind != "keep" ? raw_kind : "edit"
-	quote := strings.trim_space(json_str(obj, "quote"))
-	replacement := strings.trim_space(json_str(obj, "replacement"))
-	summary := strings.trim_space(json_str(obj, "summary"))
-	if reply := json_str(obj, "reply"); len(reply) > 0 && kind == "edit" && len(replacement) == 0 {
-		vault.add_reply(db, cm.id, author, "agent", reply)
-		return false
-	}
-	if !is_valid_reclassify_kind(kind) {
-		vault.set_comment_awaiting(db, cm.id, false)
-		return false
-	}
-
-	if kind == "edit" {
-		if len(replacement) == 0 {
-			vault.set_comment_awaiting(db, cm.id, false)
-			return false
-		}
-		if len(summary) == 0 do summary = "Proposed edit from your answer."
-		updated, locked := reclassify_thread(p, db, cm, author, "edit", quote, summary, replacement, "", fold_overlaps = true)
-		if locked {
-			vault.add_reply(db, cm.id, author, "agent", "That text is being implemented right now; answer again once the work lands and I'll draft the edit.")
-			vault.set_comment_awaiting(db, cm.id, false)
-			return false
-		}
-		if !updated {
-			vault.set_comment_awaiting(db, cm.id, false)
-			return false
-		}
-		return true
-	}
-
-	if len(quote) == 0 do quote = cm.quote
-	opts := json_strs(obj, "options")
-	if (kind == "suggestion" || kind == "grammar") && len(opts) == 0 && len(replacement) > 0 {
-		opts = replacement
-	}
-	target_repo := json_str(obj, "target_repo")
-	updated, locked := reclassify_thread(p, db, cm, author, kind, quote, summary, opts, target_repo, fold_overlaps = false)
-	if locked {
-		vault.add_reply(db, cm.id, author, "agent", "That text is being implemented right now; answer again once the work lands.")
-		vault.set_comment_awaiting(db, cm.id, false)
-		return false
-	}
-	if !updated {
-		vault.set_comment_awaiting(db, cm.id, false)
-		return false
-	}
-	return true
-}
-
-@(private)
-apply_reply_result :: proc(p: ^Pool, db: ^vault.DB, cm: vault.Comment, author: string, obj: json.Object) {
-	reply := json_str(obj, "reply")
-	resolve, _ := obj["resolve"].(json.Boolean)
-	if resolve {
-		if len(reply) > 0 {
-			vault.add_reply(db, cm.id, author, "agent", reply)
-		} else {
-			vault.set_comment_awaiting(db, cm.id, false)
-		}
-		resolve_comment(db, cm, reopen_section = true)
-		return
-	}
-
-	raw_kind := json_str(obj, "kind")
-	body := json_str(obj, "body")
-	raw_opts := json_strs(obj, "options")
-	target_repo := json_str(obj, "target_repo")
-
-	target_kind := cm.kind
-	kind_changed := false
-	if raw_kind != "keep" && is_valid_reclassify_kind(raw_kind) {
-		target_kind = raw_kind
-		kind_changed = raw_kind != cm.kind
-	}
-
-	opts := raw_opts
-	if target_kind == "edit" {
-		if arr, ok := obj["options"].(json.Array); ok && len(arr) > 0 {
-			first := strings.trim_space(arr[0].(json.String) or_else "")
-			if len(first) > 0 && first != strings.trim_space(cm.quote) {
-				opts = first
-			} else {
-				target_kind = cm.kind
-				kind_changed = false
-				opts = cm.options
-			}
-		} else if kind_changed {
-			target_kind = cm.kind
-			kind_changed = false
-			opts = cm.options
-		} else {
-			opts = cm.options
-		}
-	} else if !kind_changed && len(opts) == 0 {
-		opts = cm.options
-	}
-
-	needs_update := kind_changed || (len(body) > 0 && body != cm.body) || (len(raw_opts) > 0 && opts != cm.options)
-	if needs_update {
-		_, locked := reclassify_thread(p, db, cm, author, target_kind, cm.quote, body, opts, target_repo, fold_overlaps = false)
-		if locked && len(reply) == 0 {
-			reply = "That text is being implemented right now; its type can't change until the work finishes."
-		}
-	}
-
-	if len(reply) > 0 {
-		vault.add_reply(db, cm.id, author, "agent", reply)
-	} else {
-		vault.set_comment_awaiting(db, cm.id, false)
-	}
-}
-
-// Tells the user their reply wasn't processed, so it isn't dropped silently.
-// A call cancelled by a stop or reload leaves the thread waiting for the next agent.
-@(private)
-report_reply_failure :: proc(slot: ^Agent_Slot, db: ^vault.DB, cm: vault.Comment) {
-	if sync.atomic_load(&slot.stop_flag) do return
-	vault.add_reply(db, cm.id, slot.name, "agent", "My agent call failed, so I couldn't process your reply. Reply again to retry.")
-}
-
-// Whether an agent replied to the thread after the user's last message.
-@(private)
-answered_since :: proc(db: ^vault.DB, cm: vault.Comment) -> bool {
-	replies := vault.list_replies(db, cm.id, context.temp_allocator)
-	return len(replies) > 0 && replies[len(replies) - 1].role == "agent"
-}
-
-reply_to_comment :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
-	p := slot.pool
-	for cm in vault.list_comments_awaiting_agent(db, context.temp_allocator) {
-		claim := fmt.tprintf("thread:%d", cm.id)
-		if !vault.try_claim(db, claim, slot.name) do continue
-		defer vault.release_claim(db, claim)
-
-		text, _ := vault.read_page(p.root, cm.page, context.temp_allocator)
-		secs := vault.parse_sections(text, context.temp_allocator)
-		sec_text := ""
-		if i := vault.find_section(secs[:], cm.section); i >= 0 do sec_text = text[secs[i].start:secs[i].end]
-		replies := vault.list_replies(db, cm.id, context.temp_allocator)
-
-		if is_comment_answer(replies[:]) {
-			set_busy(slot, db, .Review, "drafting edit", fmt.tprintf("drafting edit on %s", cm.page), cm.page, cm.section, cm.id)
-
-			sb := strings.builder_make(context.temp_allocator)
-			fmt.sbprintf(&sb, "You are %s. The user answered a comment (%s) on one of their spec pages.\n\n", slot.name, cm.kind)
-			write_context_intro(&sb, p)
-			strings.write_string(&sb,
-				"Normally, set `kind` to \"edit\" (or \"keep\") and turn the user's answer into a concrete edit request for this section that they can approve or reject with y/n.\n" +
-				"- Keep the edit minimal, natural, and faithful to the user's answer and writing style — do not pad or rewrite unrelated text.\n" +
-				"- Prefer putting an exact verbatim sentence or paragraph from the section in `quote`, and the updated version in `replacement`.\n" +
-				"- Only leave `quote` empty if the answer should be appended as a new paragraph at the end of the section.\n" +
-				"- Put a brief one-sentence description of the edit in `summary`.\n\n" +
-				"If the user's answer changes what kind of thread this should be instead of editing the spec, set `kind` to the new type " +
-				"(`grammar`, `structure`, `suggestion`, `note`, `question`, `answer`, `edit`, `duplicate`, `contradiction`, `disagreement`, or `work`):\n" +
-				"- For `work`: put a one-line summary of the code change in `summary`, set `target_repo` to the absolute git repo path, and leave `replacement` empty.\n" +
-				"- For other non-`edit` kinds: put the updated thread body in `summary`, any choices or suggested replacements in `options`, and leave `replacement` and `target_repo` empty.\n" +
-				"If the answer doesn't settle anything yet (for example the user asks you something back), set `kind` to \"keep\", leave `replacement` empty and answer them in `reply`.\n" +
-				"- Leave unused string fields as \"\" and unused array fields as [].\n\n")
-			fmt.sbprintf(&sb, "## Page `%s` — section \"%s\"\n\n%s\n\n", page_ref(p, cm.page), cm.section, sec_text)
-			fmt.sbprintf(&sb, "## Comment (%s) on \"%s\"\n\n%s\n", cm.kind, cm.quote, cm.body)
-			if vault.is_locked(cm) {
-				strings.write_string(&sb, "\nNote: this thread's work job is currently running, so the thread is locked until it lands.\n")
-			}
-			if len(cm.options) > 0 {
-				if cm.kind == "edit" {
-					fmt.sbprintf(&sb, "\nCurrent proposed replacement:\n%s\n", cm.options)
-				} else {
-					strings.write_string(&sb, "\nOptions:\n")
-					for line in strings.split_lines(cm.options, context.temp_allocator) {
-						opt := strings.trim_space(line)
-						if len(opt) > 0 do fmt.sbprintf(&sb, "- %s\n", opt)
-					}
-				}
-			}
-			strings.write_string(&sb, "\n## Thread\n\n")
-			for r in replies {
-				lbl := r.role == "answer" ? fmt.tprintf("%s (answer)", r.author) : r.author
-				fmt.sbprintf(&sb, "- %s: %s\n", lbl, r.body)
-			}
-
-			obj, ok := ask(slot, db, .Edit_Request, strings.to_string(sb))
-			if !ok {
-				report_reply_failure(slot, db, cm)
-				return true
-			}
-			if !apply_edit_request_result(p, db, cm, slot.name, obj) && !answered_since(db, cm) {
-				vault.add_reply(db, cm.id, slot.name, "agent", "I couldn't turn that into an edit. Could you say what the page should say?")
-			}
-			return true
-		}
-
-		set_busy(slot, db, .Review, "replying", fmt.tprintf("replying on %s", cm.page), cm.page, cm.section, cm.id)
-
-		sb := strings.builder_make(context.temp_allocator)
-		fmt.sbprintf(&sb, "You are %s. The user replied to a comment on one of their spec pages.\n\n", slot.name)
-		write_context_intro(&sb, p)
-		strings.write_string(&sb,
-			"Answer briefly and concretely, reading code or pages when that helps.\n" +
-			"- If their reply changes what kind of thread this should be (e.g. turning a question into `work` or `edit`, turning a `work` request into a `question`/`contradiction`/`note`, or revising a proposed `work` plan), " +
-			"set `kind` to the new type (or \"keep\" to keep the current type) and put the updated thread summary in `body` (leave `body` empty to keep the existing body).\n" +
-			"- For `work`: put a one-line summary of the code change in `body` and set `target_repo` to the absolute git repo path.\n" +
-			"- For `edit`: put the single replacement text for the thread's quote in `options` and a one-sentence description in `body`.\n" +
-			"- For `question`, `suggestion`, or `grammar`: optionally put choices or replacements in `options`.\n" +
-			"- If their answer settles how something should work and belongs in the page, you can change `kind` to \"edit\" or remind them they can answer with `a` from the comment panel.\n" +
-			"- Set `resolve` only when the comment no longer needs their attention. Leave unused string fields as \"\" and unused array fields as [].\n\n")
-		fmt.sbprintf(&sb, "## Page `%s` — section \"%s\"\n\n%s\n\n", page_ref(p, cm.page), cm.section, sec_text)
-		fmt.sbprintf(&sb, "## Comment (%s) on \"%s\"\n\n%s\n", cm.kind, cm.quote, cm.body)
-		if vault.is_locked(cm) {
-			strings.write_string(&sb, "\nNote: this thread's work job is currently running, so its type and status cannot change until it lands.\n")
-		}
-		strings.write_string(&sb, "\n## Thread\n\n")
-		for r in replies {
-			fmt.sbprintf(&sb, "- %s: %s\n", r.author, r.body)
-		}
-
-		obj, ok := ask(slot, db, .Reply, strings.to_string(sb))
-		if !ok {
-			report_reply_failure(slot, db, cm)
-			return true
-		}
-		apply_reply_result(p, db, cm, slot.name, obj)
-		return true
-	}
-	return false
-}
-
-// --- raw reports ---
-
-triage_report :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
-	p := slot.pool
-	rep, ok := vault.claim_report(db, context.temp_allocator)
-	if !ok do return false
-	set_busy(slot, db, .Review, "triaging", "triaging a report")
-
-	sb := strings.builder_make(context.temp_allocator)
-	fmt.sbprintf(&sb, "You are %s, triaging a raw problem the user reported.\n\n", slot.name)
-	write_context_intro(&sb, p)
-	strings.write_string(&sb,
-		"Find out whether a page already settles the expected behavior, reading the pages and the code:\n" +
-		"- `bug`: a page states the expected behavior and the code violates it. Give that `page` (slug), `quote` (exact text of the statement), a `summary` of the fix and `target_repo` (absolute path).\n" +
-		"- `spec_change`: a page states the expected behavior and the code already follows it faithfully, so changing the behavior requires changing the spec. " +
-		"Give that `page` (slug), `quote` (exact text of the statement), a concrete `suggestion` explaining how to update the spec, and exact replacement text(s) for `quote` in `options` when natural.\n" +
-		"- `gap`: no page settles it, so an implementer chose. Give the `page` where the answer belongs, a `quote` (exact nearby text to anchor to, may be empty), " +
-		"and the `question` the user should decide, with `options` when natural.\n" +
-		"- `resolved`: already fixed, not reproducible, or not actionable.\n" +
-		"Always leave a one-sentence `note` for the user.\n\n## Pages\n\n")
-	for pg in vault.list_pages(p.root, context.temp_allocator) {
-		fmt.sbprintf(&sb, "- `%s` — %s\n", pg.slug, pg.title)
-	}
-	fmt.sbprintf(&sb, "\n## Report\n\n%s\n", rep.body)
-
-	obj, aok := ask(slot, db, .Triage, strings.to_string(sb))
-	if !aok {
-		vault.set_report_status(db, rep.id, "new")
-		return true
-	}
-	note := json_str(obj, "note")
-	slug := json_str(obj, "page")
-	quote := json_str(obj, "quote")
-	text, page_ok := vault.read_page(p.root, slug, context.temp_allocator)
-	section_key := ""
-	sec_text := ""
-	if page_ok {
-		secs := vault.parse_sections(text, context.temp_allocator)
-		at := 0
-		if s, _, found := vault.find_quote(text, quote); found do at = s
-		if i := vault.section_at(secs[:], at); i >= 0 {
-			section_key = secs[i].key
-			sec_text = text[secs[i].start:secs[i].end]
-		}
-	}
-
-	outcome := json_str(obj, "outcome")
-	if outcome != "bug" && outcome != "spec_change" && outcome != "gap" {
-		vault.set_report(db, rep.id, "resolved", note, slug)
-		return true
-	}
-	if !page_ok {
-		vault.set_report(db, rep.id, "resolved", fmt.tprintf("%s (couldn't find page `%s`)", note, slug), "")
-		return true
-	}
-	secs := vault.parse_sections(text, context.temp_allocator)
-	from := fmt.tprintf("From your report \"%s\": ", rep.body)
-	switch outcome {
-	case "bug":
-		repo, repo_ok := resolve_repo(json_str(obj, "target_repo"))
-		if !repo_ok {
-			vault.set_report(db, rep.id, "resolved", fmt.tprintf("%s (couldn't locate the repo to fix)", note), slug)
-			return true
-		}
-		summary := json_str(obj, "summary")
-		t := vault.Thread{page = slug, section = section_key, quote = quote, kind = "work", body = strings.concatenate({from, summary}, context.temp_allocator), author = slot.name}
-		cid, other, joined := post_or_join(db, text, secs[:], t)
-		if joined {
-			vault.set_report(db, rep.id, vault.is_locked(other) ? "bug" : "gap", fmt.tprintf("%s (joined thread #%d)", note, cid), slug, cid)
-			return true
-		}
-		st, _ := vault.get_section_state(db, slug, section_key, context.temp_allocator)
-		attach_job(db, cid, vault.enqueue_job(db, slug, section_key, sec_text, st.worked_text, summary, repo, rep.id))
-		vault.set_report(db, rep.id, "bug", note, slug, cid)
-	case "spec_change":
-		suggestion := json_str(obj, "suggestion")
-		if len(suggestion) == 0 do suggestion = note
-		t := vault.Thread{page = slug, section = section_key, quote = quote, kind = "suggestion", body = strings.concatenate({from, suggestion}, context.temp_allocator), options = json_strs(obj, "options"), author = slot.name}
-		cid, _, _ := post_or_join(db, text, secs[:], t)
-		vault.set_report(db, rep.id, "spec_change", note, slug, cid)
-	case "gap":
-		question := json_str(obj, "question")
-		if len(question) == 0 do question = note
-		t := vault.Thread{page = slug, section = section_key, quote = quote, kind = "question", body = strings.concatenate({from, question}, context.temp_allocator), options = json_strs(obj, "options"), author = slot.name}
-		cid, _, _ := post_or_join(db, text, secs[:], t)
-		vault.set_report(db, rep.id, "gap", note, slug, cid)
-	}
-	return true
-}
-
-// Opens a thread, or, when its text already has one, adds the point to that thread as a reply.
-@(private)
-post_or_join :: proc(db: ^vault.DB, text: string, secs: []vault.Section, t: vault.Thread) -> (id: i64, other: vault.Comment, joined: bool) {
-	t := t
-	for _ in 0 ..< 2 {
-		new_id, conflict, o := vault.open_thread(db, text, secs, t, context.temp_allocator)
-		switch conflict {
-		case .None:
-			return new_id, {}, false
-		case .Overlap, .Locked:
-			body := t.body
-			if len(t.options) > 0 do body = fmt.tprintf("%s\n%s", body, t.options)
-			vault.add_reply(db, o.id, t.author, "agent", body)
-			return o.id, o, true
-		case .Unanchored, .Closed:
-			t.quote = ""
-		}
-	}
-	return 0, {}, false
 }
 
 // --- vis ---
@@ -1807,8 +584,8 @@ work_agent_summary :: proc(job: vault.Job, title: string, allocator := context.t
 stop_or_requeue_job :: proc(slot: ^Work_Slot, db: ^vault.DB, job: vault.Job) -> bool {
 	if sync.atomic_load(&slot.cancel_job) {
 		vault.finish_job(db, job.id, "stopped", "stopped by user")
-		if id := vault.job_thread(db, job.id); id > 0 {
-			vault.add_reply(db, id, slot.name, "agent", "Work stopped by user. Press y to retry.")
+		if id := job_thread_id(db, job.id); id > 0 {
+			vault.add_message(db, id, slot.name, "agent", "Work stopped by user. Press y to retry.")
 		}
 		return true
 	}
@@ -1820,7 +597,7 @@ stop_or_requeue_job :: proc(slot: ^Work_Slot, db: ^vault.DB, job: vault.Job) -> 
 run_job :: proc(slot: ^Work_Slot, db: ^vault.DB, job: vault.Job) {
 	p := slot.pool
 	title, section_text := job_section_text(p.root, job, context.temp_allocator)
-	thread_id := vault.job_thread(db, job.id)
+	thread_id := job_thread_id(db, job.id)
 	set_agent_busy(p, db, slot.name, .Work, "implementing", work_agent_summary(job, title), job.page, job.section, thread_id)
 	commit_pages(p, fmt.tprintf("%s: %s", title, job.section))
 
@@ -1961,13 +738,16 @@ run_job :: proc(slot: ^Work_Slot, db: ^vault.DB, job: vault.Job) {
 	preserve = false
 
 	vault.finish_job(db, job.id, "landed", summary)
-	vault.resolve_job_comments(db, job.id)
 	vault.mark_worked(db, job.page, job.section, section_text)
 	vault.mark_page_vis_stale(db, job.page)
 	if job.report_id > 0 do vault.set_report_status(db, job.report_id, "resolved")
 	apply_work_decisions(db, p.root, job, slot.name, decisions)
 	if len(job.request_quote) > 0 {
 		propose_request_statement_edit(slot, db, job, summary, statement_edit, has_statement_edit)
+	}
+	if id := job_thread_id(db, job.id); id > 0 {
+		vault.add_message(db, id, slot.name, "agent", fmt.tprintf("Landed: %s", summary))
+		_ = vault.request_close_if_settled(db, id, "Specify", "The work landed and nothing else is pending. Close this thread?")
 	}
 	vault.mark_reviewed(db, job.page, job.section, "")
 }
@@ -1992,16 +772,24 @@ apply_work_decisions :: proc(db: ^vault.DB, root: string, job: vault.Job, author
 		}
 		if len(quote) > 0 && replacement == quote do continue
 		if len(body) == 0 do body = replacement
-		_, _, _ = post_or_join(db, text, secs[:], vault.Thread{
-			page    = job.page,
-			section = job.section,
-			quote   = quote,
-			kind    = "edit",
-			body    = body,
-			options = replacement,
-			author  = author,
-		})
+		post_job_edit(db, root, job, author, quote, replacement, body)
 	}
+}
+
+// The thread a job's work card is in, or 0.
+@(private)
+job_thread_id :: proc(db: ^vault.DB, job_id: i64) -> i64 {
+	c, ok := vault.job_card(db, job_id, context.temp_allocator)
+	return ok ? c.thread_id : 0
+}
+
+// Posts an edit card from a work agent into the job's thread.
+@(private)
+post_job_edit :: proc(db: ^vault.DB, root: string, job: vault.Job, author, quote, replacement, body: string) -> bool {
+	tid := job_thread_id(db, job.id)
+	if tid == 0 do return false
+	ctx := Post_Context{root = root, author = author}
+	return post_card(db, ctx, tid, job.page, job.section, Card_Post{kind = "edit", quote = quote, body = body, first_option = replacement}) > 0
 }
 
 @(private)
@@ -2021,11 +809,7 @@ apply_request_statement_edit :: proc(db: ^vault.DB, root: string, job: vault.Job
 	if len(replacement) == 0 || replacement == quote do return false
 	summary := json_str(obj, "summary")
 	if len(summary) == 0 do summary = "Convert implemented request into a statement."
-	text, ok := vault.read_page(root, job.page, context.temp_allocator)
-	if !ok do return false
-	secs := vault.parse_sections(text, context.temp_allocator)
-	_, _, _ = post_or_join(db, text, secs[:], vault.Thread{page = job.page, section = job.section, quote = quote, kind = "edit", body = summary, options = replacement, author = author})
-	return true
+	return post_job_edit(db, root, job, author, quote, replacement, summary)
 }
 
 @(private)
@@ -2053,12 +837,11 @@ propose_request_statement_edit :: proc(slot: ^Work_Slot, db: ^vault.DB, job: vau
 		"- Keep the edit minimal, natural, and faithful to the user's writing style.\n" +
 		"- Set `quote` to the exact verbatim request note from the section.\n" +
 		"- Set `replacement` to the declarative statement replacing `quote`.\n" +
-		"- Put a brief one-sentence description in `summary`.\n" +
-		"- Set `kind` to \"edit\", `options` to [], and `target_repo` to \"\".\n\n")
+		"- Put a brief one-sentence description in `summary`.\n\n")
 	fmt.sbprintf(&sb, "## Page `%s` — section \"%s\"\n\n%s\n\n", page_ref(p, job.page), job.section, cur_sec)
 	fmt.sbprintf(&sb, "## Request note\n\n%s\n\n## Landed change\n\n%s\n", job.request_quote, landed_summary)
 
-	obj, ok := ask_structured(p, slot.name, &slot.stop_flag, db, .Edit_Request, strings.to_string(sb))
+	obj, ok := ask_structured(p, slot.name, &slot.stop_flag, db, .Statement, strings.to_string(sb))
 	if !ok do return
 	_ = apply_request_statement_edit(db, p.root, job, cur_sec, slot.name, obj)
 }
@@ -2070,7 +853,7 @@ integrate_and_fix :: proc(slot: ^Work_Slot, db: ^vault.DB, job: vault.Job, wt, m
 	p := slot.pool
 	summary := strings.trim_space(job.summary)
 	status := len(summary) > 0 ? fmt.tprintf("integrating: %s", summary) : fmt.tprintf("integrating job %d with newer code", job.id)
-	thread_id := vault.job_thread(db, job.id)
+	thread_id := job_thread_id(db, job.id)
 	set_agent_busy(p, db, slot.name, .Work, "integrating", status, job.page, job.section, thread_id)
 	conflicts, cancelled, iok := integrate_target(wt, job.target_repo, msg, &slot.stop_flag)
 	if cancelled do return false, "cancelled"
@@ -2109,10 +892,8 @@ integrate_and_fix :: proc(slot: ^Work_Slot, db: ^vault.DB, job: vault.Job, wt, m
 fail_job :: proc(db: ^vault.DB, job: vault.Job, agent: string, why: string) {
 	log_agent_error(agent, fmt.tprintf("job %d failed: %s", job.id, why))
 	vault.finish_job(db, job.id, "failed", why)
-	if id := vault.job_thread(db, job.id); id > 0 {
-		vault.add_reply(db, id, agent, "agent", fmt.tprintf("The work failed: %s. Press y to retry.", why))
-	} else {
-		vault.add_comment(db, job.page, job.section, "", "note", fmt.tprintf("Work on this section failed: %s", why), author = agent, job_id = job.id)
+	if id := job_thread_id(db, job.id); id > 0 {
+		vault.add_message(db, id, agent, "agent", fmt.tprintf("The work failed: %s. Press y to retry.", why))
 	}
 }
 

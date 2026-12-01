@@ -13,11 +13,12 @@ import sdl "vendor:sdl3"
 
 import vault "specify:vault"
 
-// A pool of named spec agents. Each spec agent loops over the spec work the vault needs,
-// in priority order: answer comment replies, triage raw reports, review settled sections,
-// draw vis diagrams, and audit project repos for undocumented features.
-// Queued work jobs are dispatched to separate work-agent threads spawned by spec agents,
-// so spec agents are never blocked by pending work.
+// Spec agents are spawned as they're needed, up to the agent count running at once.
+// Each open thread has its own agent, woken for a turn when the thread needs one.
+// With room to spare, a scout reads the spec, reports and code for problems no thread
+// covers; once it opens a thread it becomes that thread's agent and a new scout takes
+// over. A dispatcher thread does the spawning and starts queued work on separate
+// work-agent threads, so spec agents are never blocked by pending work.
 
 MAX_AGENTS  :: 8
 AGENT_MODEL :: "gemini-4-neon-medium"
@@ -25,7 +26,10 @@ AGENT_MODEL :: "gemini-4-neon-medium"
 // A section is reviewed once its page has been untouched this long.
 SETTLE_MS :: 15_000
 
-HUMAN_NAMES := [MAX_AGENTS]string{"Clara", "Marco", "Nadia", "Theo", "Sora", "Julian", "Elena", "Devon"}
+SPEC_NAMES := [?]string{
+	"Clara", "Marco", "Nadia", "Theo", "Sora", "Julian", "Elena", "Devon", "Ines", "Felix",
+	"Hana", "Rafael", "Mila", "Oskar", "Lena", "Tomas", "Yara", "Emil", "Noor", "Silas",
+}
 WORK_NAMES  := [4]string{"Iris", "Owen", "Maya", "Leo"}
 
 Agent_Backend :: enum {
@@ -45,11 +49,19 @@ Role_Backend :: struct {
 	model:   string,
 }
 
+Spec_Task :: enum {
+	Scout, // looks for problems no thread covers
+	Turn,  // takes one turn on its thread
+}
+
 Agent_Slot :: struct {
 	pool:      ^Pool,
-	idx:       int,
 	name:      string,
+	task:      Spec_Task,
+	thread_id: i64,
+	looking:   bool, // a scout that hasn't found anything to do yet
 	stop_flag: bool,
+	done:      bool,
 	th:        ^thread.Thread,
 }
 
@@ -78,7 +90,10 @@ Pool :: struct {
 
 	mu:            sync.Mutex,
 	backends:      [Agent_Role]Role_Backend,
-	slots:         [MAX_AGENTS]Agent_Slot,
+	spec_slots:    [dynamic]^Agent_Slot,
+	handed_names:  map[string]i64, // names given out recently, until their thread exists
+	dispatcher:    ^thread.Thread,
+	dispatch_stop: bool,
 	work_slots:    [dynamic]^Work_Slot,
 	work_paused:   bool,
 	count:         int,
@@ -123,7 +138,7 @@ parse_role :: proc(s: string) -> (Agent_Role, bool) {
 	return .Review, false
 }
 
-// "claude", "claude:opus", "codex:gpt-5" ...
+// "claude", "claude:opus@medium", "codex:gpt-5" ...
 parse_backend_spec :: proc(spec: string) -> (rb: Role_Backend, ok: bool) {
 	s := strings.trim_space(spec)
 	name := s
@@ -203,6 +218,9 @@ pool_start :: proc(p: ^Pool, root: string, shader_dir: string) {
 pool_stop :: proc(p: ^Pool) {
 	if len(p.root) == 0 do return
 	pool_scale(p, 0, persist = false)
+	delete(p.spec_slots)
+	for k in p.handed_names do delete(k)
+	delete(p.handed_names)
 	delete(p.work_slots)
 	delete(p.root)
 	delete(p.db_path)
@@ -268,29 +286,21 @@ pool_scale :: proc(p: ^Pool, new_count: int, persist := true) {
 
 	sync.mutex_lock(&p.mu)
 	p.count = n
-	for i in 0 ..< n {
-		if p.slots[i].th == nil {
-			p.slots[i] = Agent_Slot{pool = p, idx = i, name = HUMAN_NAMES[i]}
-			p.slots[i].th = thread.create_and_start_with_poly_data(&p.slots[i], agent_main)
-		}
+	start := n > 0 && p.dispatcher == nil
+	stop := n == 0 && p.dispatcher != nil
+	disp := p.dispatcher
+	if start {
+		sync.atomic_store(&p.dispatch_stop, false)
+		p.dispatcher = thread.create_and_start_with_poly_data(p, dispatcher_main)
 	}
-	to_join: [MAX_AGENTS]^thread.Thread
-	join_n := 0
-	for i in n ..< MAX_AGENTS {
-		if p.slots[i].th != nil {
-			sync.atomic_store(&p.slots[i].stop_flag, true)
-			to_join[join_n] = p.slots[i].th
-			join_n += 1
-			p.slots[i].th = nil
-		}
-	}
+	if stop do p.dispatcher = nil
 	sync.mutex_unlock(&p.mu)
 
-	for j in 0 ..< join_n {
-		thread.join(to_join[j])
-		thread.destroy(to_join[j])
-	}
-	if n == 0 {
+	if stop {
+		sync.atomic_store(&p.dispatch_stop, true)
+		thread.join(disp)
+		thread.destroy(disp)
+		stop_spec_agents(p)
 		stop_work_agents(p)
 	} else {
 		reap_finished_workers(p)
@@ -338,10 +348,103 @@ is_being_edited :: proc(p: ^Pool, slug: string) -> bool {
 	return p.editing && string(p.editing_slug[:p.editing_len]) == slug
 }
 
+// Spawns spec agents and work agents as the vault needs them.
 @(private)
-agent_main :: proc(slot: ^Agent_Slot) {
+dispatcher_main :: proc(p: ^Pool) {
+	context = runtime.default_context()
+	db, ok := vault.open(p.db_path)
+	if !ok {
+		log_agent_error("dispatcher", "failed to open state.db")
+		return
+	}
+	defer vault.close(db)
+	for !sync.atomic_load(&p.dispatch_stop) {
+		free_all(context.temp_allocator)
+		for !sync.atomic_load(&p.dispatch_stop) && spawn_next_job(p, db) {}
+		reap_spec_agents(p)
+		dispatch_spec_agents(p, db)
+		for i := 0; i < 5 && !sync.atomic_load(&p.dispatch_stop); i += 1 {
+			time.sleep(100 * time.Millisecond)
+		}
+	}
+}
+
+// Wakes the agent of each thread that needs a turn, then keeps one scout looking.
+@(private)
+dispatch_spec_agents :: proc(p: ^Pool, db: ^vault.DB) {
+	for t in vault.list_threads_needing_turn(db, context.temp_allocator) {
+		sync.mutex_lock(&p.mu)
+		full := len(p.spec_slots) >= p.count
+		busy := false
+		for s in p.spec_slots {
+			if s.name == t.agent || (s.task == .Turn && s.thread_id == t.id) do busy = true
+		}
+		sync.mutex_unlock(&p.mu)
+		if full do return
+		if busy do continue
+		name := t.agent
+		if len(name) == 0 {
+			name = fresh_agent_name(p, db)
+			vault.set_thread_agent(db, t.id, name)
+		}
+		start_spec_agent(p, .Turn, name, t.id)
+	}
+
+	sync.mutex_lock(&p.mu)
+	room := len(p.spec_slots) < p.count
+	looking := false
+	for s in p.spec_slots {
+		if s.task == .Scout && sync.atomic_load(&s.looking) do looking = true
+	}
+	sync.mutex_unlock(&p.mu)
+	if room && !looking do start_spec_agent(p, .Scout, fresh_agent_name(p, db), 0)
+}
+
+@(private)
+start_spec_agent :: proc(p: ^Pool, task: Spec_Task, name: string, thread_id: i64) {
+	slot := new(Agent_Slot)
+	slot^ = Agent_Slot{pool = p, name = strings.clone(name), task = task, thread_id = thread_id, looking = task == .Scout}
+	sync.mutex_lock(&p.mu)
+	append(&p.spec_slots, slot)
+	slot.th = thread.create_and_start_with_poly_data(slot, spec_agent_main)
+	sync.mutex_unlock(&p.mu)
+	push_ui_wakeup()
+}
+
+// A name for a new agent: not running, not owning an open thread, not just handed out.
+@(private)
+fresh_agent_name :: proc(p: ^Pool, db: ^vault.DB) -> string {
+	owners := make(map[string]bool, 16, context.temp_allocator)
+	for v in vault.list_open_threads(db, "", context.temp_allocator) do owners[v.agent] = true
+	sync.mutex_lock(&p.mu)
+	defer sync.mutex_unlock(&p.mu)
+	now := vault.now_ms()
+	taken :: proc(p: ^Pool, owners: map[string]bool, name: string, now: i64) -> bool {
+		if owners[name] do return true
+		if at, handed := p.handed_names[name]; handed && now - at < 120_000 do return true
+		for s in p.spec_slots do if s.name == name do return true
+		return false
+	}
+	for suffix := 1; ; suffix += 1 {
+		for base in SPEC_NAMES {
+			cand := suffix == 1 ? base : fmt.tprintf("%s-%d", base, suffix)
+			if taken(p, owners, cand, now) do continue
+			if _, had := p.handed_names[cand]; had {
+				p.handed_names[cand] = now
+				return cand
+			}
+			key := strings.clone(cand)
+			p.handed_names[key] = now
+			return key
+		}
+	}
+}
+
+@(private)
+spec_agent_main :: proc(slot: ^Agent_Slot) {
 	context = runtime.default_context()
 	p := slot.pool
+	defer sync.atomic_store(&slot.done, true)
 	db, ok := vault.open(p.db_path)
 	if !ok {
 		log_agent_error(slot.name, "failed to open state.db")
@@ -350,28 +453,76 @@ agent_main :: proc(slot: ^Agent_Slot) {
 	defer {
 		vault.unregister_agent(db, slot.name)
 		vault.close(db)
+		free_all(context.temp_allocator)
 		push_ui_wakeup()
 	}
-	set_idle(slot, db)
-	time.sleep(time.Duration(slot.idx * 150) * time.Millisecond)
 
-	for !sync.atomic_load(&slot.stop_flag) {
-		free_all(context.temp_allocator)
-		for !sync.atomic_load(&slot.stop_flag) && spawn_next_job(p, db) {}
-		did := reply_to_comment(slot, db) ||
-			triage_report(slot, db) ||
-			review_next_section(slot, db) ||
-			draw_next_vis(slot, db) ||
-			audit_next_repo(slot, db)
-		if did {
-			set_idle(slot, db)
-			push_ui_wakeup()
-			continue
-		}
-		for i := 0; i < 10 && !sync.atomic_load(&slot.stop_flag); i += 1 {
-			time.sleep(100 * time.Millisecond)
+	switch slot.task {
+	case .Turn:
+		_ = thread_turn(slot, db, slot.thread_id)
+	case .Scout:
+		set_looking(slot, db)
+		for !sync.atomic_load(&slot.stop_flag) {
+			free_all(context.temp_allocator)
+			did := triage_report(slot, db) ||
+				review_next_section(slot, db) ||
+				draw_next_vis(slot, db) ||
+				audit_next_repo(slot, db)
+			if did {
+				// A scout that opened a thread becomes that thread's agent.
+				if vault.agent_owns_open_thread(db, slot.name) || another_scout_looking(p, slot) do return
+				set_looking(slot, db)
+				continue
+			}
+			for i := 0; i < 10 && !sync.atomic_load(&slot.stop_flag); i += 1 {
+				time.sleep(100 * time.Millisecond)
+			}
 		}
 	}
+}
+
+@(private)
+another_scout_looking :: proc(p: ^Pool, self: ^Agent_Slot) -> bool {
+	sync.mutex_lock(&p.mu)
+	defer sync.mutex_unlock(&p.mu)
+	for s in p.spec_slots {
+		if s != self && s.task == .Scout && sync.atomic_load(&s.looking) do return true
+	}
+	return false
+}
+
+@(private)
+reap_spec_agents :: proc(p: ^Pool) {
+	done := make([dynamic]^Agent_Slot, 0, 4, context.temp_allocator)
+	sync.mutex_lock(&p.mu)
+	for i := len(p.spec_slots) - 1; i >= 0; i -= 1 {
+		s := p.spec_slots[i]
+		if sync.atomic_load(&s.done) {
+			append(&done, s)
+			unordered_remove(&p.spec_slots, i)
+		}
+	}
+	sync.mutex_unlock(&p.mu)
+	for s in done do destroy_spec_slot(s)
+}
+
+@(private)
+stop_spec_agents :: proc(p: ^Pool) {
+	sync.mutex_lock(&p.mu)
+	slots := p.spec_slots
+	p.spec_slots = {}
+	for s in slots do sync.atomic_store(&s.stop_flag, true)
+	sync.mutex_unlock(&p.mu)
+	for s in slots do destroy_spec_slot(s)
+	delete(slots)
+}
+
+@(private)
+destroy_spec_slot :: proc(s: ^Agent_Slot) {
+	thread.join(s.th)
+	thread.destroy(s.th)
+	delete(s.name)
+	free(s)
 }
 
 @(private)
@@ -571,19 +722,22 @@ work_agent_main :: proc(slot: ^Work_Slot) {
 }
 
 @(private)
-set_idle :: proc(slot: ^Agent_Slot, db: ^vault.DB) {
-	vault.register_agent(db, slot.name, "review", backend_label(pool_get_backend(slot.pool, .Review)), "idle", "")
-}
-
-@(private)
-set_agent_busy :: proc(p: ^Pool, db: ^vault.DB, name: string, role: Agent_Role, state, status: string, page := "", section := "", comment_id: i64 = 0) {
-	vault.register_agent(db, name, role_to_string(role), backend_label(pool_get_backend(p, role)), state, status, page, section, comment_id)
+set_looking :: proc(slot: ^Agent_Slot, db: ^vault.DB) {
+	sync.atomic_store(&slot.looking, true)
+	vault.register_agent(db, slot.name, "review", backend_label(pool_get_backend(slot.pool, .Review)), "looking", "reading the spec")
 	push_ui_wakeup()
 }
 
 @(private)
-set_busy :: proc(slot: ^Agent_Slot, db: ^vault.DB, role: Agent_Role, state, status: string, page := "", section := "", comment_id: i64 = 0) {
-	set_agent_busy(slot.pool, db, slot.name, role, state, status, page, section, comment_id)
+set_agent_busy :: proc(p: ^Pool, db: ^vault.DB, name: string, role: Agent_Role, state, status: string, page := "", section := "", thread_id: i64 = 0) {
+	vault.register_agent(db, name, role_to_string(role), backend_label(pool_get_backend(p, role)), state, status, page, section, thread_id)
+	push_ui_wakeup()
+}
+
+@(private)
+set_busy :: proc(slot: ^Agent_Slot, db: ^vault.DB, role: Agent_Role, state, status: string, page := "", section := "", thread_id: i64 = 0) {
+	sync.atomic_store(&slot.looking, false)
+	set_agent_busy(slot.pool, db, slot.name, role, state, status, page, section, thread_id)
 }
 
 // --- pages repo ---

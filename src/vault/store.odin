@@ -10,7 +10,7 @@ import "core:path/filepath"
 import "core:strings"
 import "core:time"
 
-// state.db holds everything agents produce or track: comments and their threads,
+// state.db holds everything agents produce or track: threads and their cards,
 // per-section review/work progress, work jobs, raw problem reports, the vis cache,
 // the live agent registry and provider usage. Pages themselves are Markdown files.
 
@@ -22,35 +22,6 @@ CREATE TABLE IF NOT EXISTS kv (
 	key   TEXT PRIMARY KEY,
 	value TEXT NOT NULL
 );
-
-CREATE TABLE IF NOT EXISTS comments (
-	id             INTEGER PRIMARY KEY AUTOINCREMENT,
-	page           TEXT NOT NULL,
-	section        TEXT NOT NULL DEFAULT '',
-	quote          TEXT NOT NULL DEFAULT '',
-	kind           TEXT NOT NULL,
-	body           TEXT NOT NULL,
-	options        TEXT NOT NULL DEFAULT '',
-	target_page    TEXT NOT NULL DEFAULT '',
-	target_content TEXT NOT NULL DEFAULT '',
-	status         TEXT NOT NULL DEFAULT 'open',
-	author         TEXT NOT NULL DEFAULT '',
-	job_id         INTEGER NOT NULL DEFAULT 0,
-	awaiting_agent INTEGER NOT NULL DEFAULT 0,
-	created_at     INTEGER NOT NULL,
-	updated_at     INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_comments_page ON comments(page, status);
-
-CREATE TABLE IF NOT EXISTS replies (
-	id         INTEGER PRIMARY KEY AUTOINCREMENT,
-	comment_id INTEGER NOT NULL REFERENCES comments(id) ON DELETE CASCADE,
-	author     TEXT NOT NULL,
-	role       TEXT NOT NULL,
-	body       TEXT NOT NULL,
-	created_at INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_replies_comment ON replies(comment_id, id);
 
 CREATE TABLE IF NOT EXISTS sections (
 	page          TEXT NOT NULL,
@@ -85,7 +56,7 @@ CREATE TABLE IF NOT EXISTS reports (
 	status     TEXT NOT NULL DEFAULT 'new',
 	note       TEXT NOT NULL DEFAULT '',
 	page       TEXT NOT NULL DEFAULT '',
-	comment_id INTEGER NOT NULL DEFAULT 0,
+	thread_id  INTEGER NOT NULL DEFAULT 0,
 	created_at INTEGER NOT NULL,
 	updated_at INTEGER NOT NULL
 );
@@ -107,7 +78,7 @@ CREATE TABLE IF NOT EXISTS agents (
 	status     TEXT NOT NULL DEFAULT '',
 	page       TEXT NOT NULL DEFAULT '',
 	section    TEXT NOT NULL DEFAULT '',
-	comment_id INTEGER NOT NULL DEFAULT 0,
+	thread_id  INTEGER NOT NULL DEFAULT 0,
 	updated_at INTEGER NOT NULL
 );
 
@@ -125,49 +96,6 @@ CREATE TABLE IF NOT EXISTS provider_usage (
 	created_at    INTEGER NOT NULL
 );
 `
-
-// Comment kinds that must be settled by the human before work starts on their section.
-BLOCKING_KINDS     :: []string{"question", "contradiction", "edit", "disagreement"}
-BLOCKING_KINDS_SQL :: "('question', 'contradiction', 'edit', 'disagreement')"
-// Holds back a bug-report job: an open question, or an edit carrying the user's answer to one.
-// Polish edits don't, since work agents can start without them.
-UNANSWERED_SQL :: "(c.kind IN ('question', 'contradiction', 'disagreement') OR (c.kind = 'edit' AND EXISTS (SELECT 1 FROM replies r WHERE r.comment_id = c.id AND r.role = 'answer')))"
-
-is_blocking_kind :: proc(kind: string) -> bool {
-	for k in BLOCKING_KINDS {
-		if k == kind do return true
-	}
-	return false
-}
-
-Comment :: struct {
-	id:             i64,
-	page:           string,
-	section:        string,
-	quote:          string,
-	kind:           string, // grammar | structure | note | suggestion | edit | move | question | duplicate | work | answer | contradiction | disagreement
-	body:           string,
-	options:        string, // newline-separated choices, or exact replacement text for edit
-	target_page:    string, // destination page slug for kind == "move"
-	target_content: string, // full Markdown content of the target page for kind == "move"
-	status:         string, // open | answered | merged | dismissed | resolved
-	author:         string,
-	job_id:         i64,
-	job_status:     string, // status of the job doing this thread's work, if any
-	awaiting_agent: bool,
-	answered:       bool, // true when status is answered or the latest reply is a user answer
-	created_at:     i64,
-	updated_at:     i64,
-}
-
-Reply :: struct {
-	id:         i64,
-	comment_id: i64,
-	author:     string,
-	role:       string, // human | answer | agent
-	body:       string,
-	created_at: i64,
-}
 
 Section_State :: struct {
 	reviewed_text: string,
@@ -219,7 +147,7 @@ Agent_Record :: struct {
 	status:     string,
 	page:       string,
 	section:    string,
-	comment_id: i64,
+	thread_id:  i64,
 	updated_at: i64,
 }
 
@@ -267,14 +195,14 @@ open :: proc(path: string) -> (^DB, bool) {
 		return nil, false
 	}
 	sqlite3_busy_timeout(db, 5000)
-	if !exec_sql(db, SCHEMA_SQL) {
+	if !exec_sql(db, SCHEMA_SQL) || !exec_sql(db, THREADS_SQL) {
 		sqlite3_close(db)
 		return nil, false
 	}
+	if column_exists(db, "reports", "comment_id") do _ = exec_sql(db, "ALTER TABLE reports RENAME COLUMN comment_id TO thread_id;")
+	if column_exists(db, "agents", "comment_id") do _ = exec_sql(db, "ALTER TABLE agents RENAME COLUMN comment_id TO thread_id;")
 	if !ensure_column(db, "jobs", "request_quote", "TEXT NOT NULL DEFAULT ''") ||
-	   !ensure_column(db, "comments", "target_page", "TEXT NOT NULL DEFAULT ''") ||
-	   !ensure_column(db, "comments", "target_content", "TEXT NOT NULL DEFAULT ''") ||
-	   !ensure_column(db, "agents", "comment_id", "INTEGER NOT NULL DEFAULT 0") {
+	   !ensure_column(db, "agents", "thread_id", "INTEGER NOT NULL DEFAULT 0") {
 		sqlite3_close(db)
 		return nil, false
 	}
@@ -419,195 +347,6 @@ reset_transient_state :: proc(db: ^DB) {
 		DELETE FROM agents;`)
 }
 
-// --- comments ---
-
-COMMENT_COLS :: "id, page, section, quote, kind, body, options, target_page, target_content, status, author, job_id, awaiting_agent, created_at, updated_at, " +
-	"COALESCE((SELECT j.status FROM jobs j WHERE j.id = comments.job_id), ''), " +
-	"(CASE WHEN status = 'answered' OR COALESCE((SELECT r.role FROM replies r WHERE r.comment_id = comments.id ORDER BY r.id DESC LIMIT 1), '') = 'answer' THEN 1 ELSE 0 END)"
-
-@(private)
-read_comment :: proc(stmt: ^Stmt, allocator: runtime.Allocator) -> Comment {
-	return Comment{
-		id             = col_i64(stmt, 0),
-		page           = col_str(stmt, 1, allocator),
-		section        = col_str(stmt, 2, allocator),
-		quote          = col_str(stmt, 3, allocator),
-		kind           = col_str(stmt, 4, allocator),
-		body           = col_str(stmt, 5, allocator),
-		options        = col_str(stmt, 6, allocator),
-		target_page    = col_str(stmt, 7, allocator),
-		target_content = col_str(stmt, 8, allocator),
-		status         = col_str(stmt, 9, allocator),
-		author         = col_str(stmt, 10, allocator),
-		job_id         = col_i64(stmt, 11),
-		awaiting_agent = col_i64(stmt, 12) != 0,
-		created_at     = col_i64(stmt, 13),
-		updated_at     = col_i64(stmt, 14),
-		job_status     = col_str(stmt, 15, allocator),
-		answered       = col_i64(stmt, 16) != 0,
-	}
-}
-
-add_comment :: proc(
-	db: ^DB,
-	page, section, quote, kind, body: string,
-	options := "",
-	author := "",
-	job_id: i64 = 0,
-	target_page := "",
-	target_content := "",
-) -> i64 {
-	now := now_ms()
-	if !exec_args(db,
-		"INSERT INTO comments (page, section, quote, kind, body, options, target_page, target_content, author, job_id, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11);",
-		page, section, quote, kind, body, options, target_page, target_content, author, job_id, now) {
-		return 0
-	}
-	return sqlite3_last_insert_rowid(db)
-}
-
-get_comment :: proc(db: ^DB, id: i64, allocator := context.allocator) -> (cm: Comment, ok: bool) {
-	stmt := prepare(db, "SELECT " + COMMENT_COLS + " FROM comments WHERE id = ?1;")
-	if stmt == nil do return {}, false
-	defer sqlite3_finalize(stmt)
-	sqlite3_bind_int64(stmt, 1, id)
-	if sqlite3_step(stmt) == SQLITE_ROW do return read_comment(stmt, allocator), true
-	return {}, false
-}
-
-// Open comments on a page (all pages when page is empty), oldest first.
-list_open_comments :: proc(db: ^DB, page: string, allocator := context.allocator) -> [dynamic]Comment {
-	out := make([dynamic]Comment, 0, 16, allocator)
-	stmt := prepare(db, "SELECT " + COMMENT_COLS + " FROM comments WHERE status = 'open' AND (?1 = '' OR page = ?1) ORDER BY id;")
-	if stmt == nil do return out
-	defer sqlite3_finalize(stmt)
-	bind_str(stmt, 1, page)
-	for sqlite3_step(stmt) == SQLITE_ROW do append(&out, read_comment(stmt, allocator))
-	return out
-}
-
-list_section_comments :: proc(db: ^DB, page, section: string, allocator := context.allocator) -> [dynamic]Comment {
-	out := make([dynamic]Comment, 0, 8, allocator)
-	stmt := prepare(db, "SELECT " + COMMENT_COLS + " FROM comments WHERE status = 'open' AND page = ?1 AND section = ?2 ORDER BY id;")
-	if stmt == nil do return out
-	defer sqlite3_finalize(stmt)
-	bind_str(stmt, 1, page)
-	bind_str(stmt, 2, section)
-	for sqlite3_step(stmt) == SQLITE_ROW do append(&out, read_comment(stmt, allocator))
-	return out
-}
-
-list_comments_awaiting_agent :: proc(db: ^DB, allocator := context.allocator) -> [dynamic]Comment {
-	out := make([dynamic]Comment, 0, 4, allocator)
-	stmt := prepare(db, "SELECT " + COMMENT_COLS + " FROM comments WHERE awaiting_agent = 1 ORDER BY updated_at;")
-	if stmt == nil do return out
-	defer sqlite3_finalize(stmt)
-	for sqlite3_step(stmt) == SQLITE_ROW do append(&out, read_comment(stmt, allocator))
-	return out
-}
-
-// Comments the human dismissed on a section, so reviewers don't raise them again.
-list_dismissed_comments :: proc(db: ^DB, page, section: string, limit := 20, allocator := context.allocator) -> [dynamic]Comment {
-	out := make([dynamic]Comment, 0, 4, allocator)
-	stmt := prepare(db, "SELECT " + COMMENT_COLS + " FROM comments WHERE status = 'dismissed' AND page = ?1 AND section = ?2 ORDER BY id DESC LIMIT ?3;")
-	if stmt == nil do return out
-	defer sqlite3_finalize(stmt)
-	bind_str(stmt, 1, page)
-	bind_str(stmt, 2, section)
-	sqlite3_bind_int64(stmt, 3, i64(limit))
-	for sqlite3_step(stmt) == SQLITE_ROW do append(&out, read_comment(stmt, allocator))
-	return out
-}
-
-Page_Count :: struct {
-	page:  string,
-	count: int,
-}
-
-open_comment_counts :: proc(db: ^DB, allocator := context.allocator) -> [dynamic]Page_Count {
-	out := make([dynamic]Page_Count, 0, 8, allocator)
-	stmt := prepare(db, "SELECT page, COUNT(*) FROM comments WHERE status = 'open' GROUP BY page;")
-	if stmt == nil do return out
-	defer sqlite3_finalize(stmt)
-	for sqlite3_step(stmt) == SQLITE_ROW {
-		append(&out, Page_Count{page = col_str(stmt, 0, allocator), count = int(col_i64(stmt, 1))})
-	}
-	return out
-}
-
-count_blocking_comments :: proc(db: ^DB, page, section: string) -> int {
-	stmt := prepare(db, "SELECT COUNT(*) FROM comments WHERE status = 'open' AND page = ?1 AND section = ?2 AND kind IN " + BLOCKING_KINDS_SQL + ";")
-	if stmt == nil do return 0
-	defer sqlite3_finalize(stmt)
-	bind_str(stmt, 1, page)
-	bind_str(stmt, 2, section)
-	if sqlite3_step(stmt) == SQLITE_ROW do return int(col_i64(stmt, 0))
-	return 0
-}
-
-count_open_comments :: proc(db: ^DB) -> int {
-	stmt := prepare(db, "SELECT COUNT(*) FROM comments WHERE status = 'open';")
-	if stmt == nil do return 0
-	defer sqlite3_finalize(stmt)
-	if sqlite3_step(stmt) == SQLITE_ROW do return int(col_i64(stmt, 0))
-	return 0
-}
-
-set_comment_status :: proc(db: ^DB, id: i64, status: string) {
-	_ = exec_args(db, "UPDATE comments SET status = ?2, awaiting_agent = 0, updated_at = ?3 WHERE id = ?1;", id, status, now_ms())
-}
-
-set_comment_awaiting :: proc(db: ^DB, id: i64, awaiting: bool) {
-	_ = exec_args(db, "UPDATE comments SET awaiting_agent = ?2, updated_at = ?3 WHERE id = ?1;", id, awaiting, now_ms())
-}
-
-set_comment_job :: proc(db: ^DB, id, job_id: i64) {
-	_ = exec_args(db, "UPDATE comments SET job_id = ?2, updated_at = ?3 WHERE id = ?1;", id, job_id, now_ms())
-}
-
-// The open thread a job does the work for, or 0.
-job_thread :: proc(db: ^DB, job_id: i64) -> i64 {
-	stmt := prepare(db, "SELECT id FROM comments WHERE job_id = ?1 AND kind = 'work' AND status = 'open' LIMIT 1;")
-	if stmt == nil do return 0
-	defer sqlite3_finalize(stmt)
-	sqlite3_bind_int64(stmt, 1, job_id)
-	if sqlite3_step(stmt) == SQLITE_ROW do return col_i64(stmt, 0)
-	return 0
-}
-
-// Re-anchors a comment after its quoted text moved to another section.
-set_comment_section :: proc(db: ^DB, id: i64, section: string) {
-	_ = exec_args(db, "UPDATE comments SET section = ?2 WHERE id = ?1;", id, section)
-}
-
-add_reply :: proc(db: ^DB, comment_id: i64, author, role, body: string) -> i64 {
-	if !exec_args(db, "INSERT INTO replies (comment_id, author, role, body, created_at) VALUES (?1, ?2, ?3, ?4, ?5);", comment_id, author, role, body, now_ms()) {
-		return 0
-	}
-	id := sqlite3_last_insert_rowid(db)
-	set_comment_awaiting(db, comment_id, role == "human" || role == "answer")
-	return id
-}
-
-list_replies :: proc(db: ^DB, comment_id: i64, allocator := context.allocator) -> [dynamic]Reply {
-	out := make([dynamic]Reply, 0, 4, allocator)
-	stmt := prepare(db, "SELECT id, comment_id, author, role, body, created_at FROM replies WHERE comment_id = ?1 ORDER BY id;")
-	if stmt == nil do return out
-	defer sqlite3_finalize(stmt)
-	sqlite3_bind_int64(stmt, 1, comment_id)
-	for sqlite3_step(stmt) == SQLITE_ROW {
-		append(&out, Reply{
-			id         = col_i64(stmt, 0),
-			comment_id = col_i64(stmt, 1),
-			author     = col_str(stmt, 2, allocator),
-			role       = col_str(stmt, 3, allocator),
-			body       = col_str(stmt, 4, allocator),
-			created_at = col_i64(stmt, 5),
-		})
-	}
-	return out
-}
-
 // --- sections ---
 
 get_section_state :: proc(db: ^DB, page, section: string, allocator := context.allocator) -> (st: Section_State, ok: bool) {
@@ -643,7 +382,7 @@ mark_worked :: proc(db: ^DB, page, section, text: string) {
 
 // Forgets review progress so every section is reviewed again.
 reset_reviews :: proc(db: ^DB) {
-	_ = exec_sql(db, "UPDATE sections SET reviewed_text = '', reviewed_at = 0; DELETE FROM kv WHERE key IN ('comments_validated_hash', 'comments_validated_at') OR key LIKE 'code_audit:%';")
+	_ = exec_sql(db, "UPDATE sections SET reviewed_text = '', reviewed_at = 0; DELETE FROM kv WHERE key IN ('threads_validated_hash', 'threads_validated_at') OR key LIKE 'code_audit:%';")
 }
 
 // --- jobs ---
@@ -681,24 +420,17 @@ enqueue_job :: proc(db: ^DB, page, section, section_text, base_text, summary, ta
 	return sqlite3_last_insert_rowid(db)
 }
 
-// Atomically claims the oldest queued job for an agent.
-// Bug-report jobs wait until all open questions on their report and section are answered.
+// Atomically claims the oldest queued job for an agent: one running job per page, and
+// only once every card before its work card in the thread is resolved.
 claim_job :: proc(db: ^DB, agent: string, allocator := context.allocator) -> (job: Job, ok: bool) {
 	stmt := prepare(db,
 		`UPDATE jobs SET status = 'running', agent = ?1, updated_at = ?2
 		 WHERE id = (SELECT id FROM jobs j WHERE status = 'queued'
 		   AND NOT EXISTS (SELECT 1 FROM jobs r WHERE r.status = 'running' AND r.page = j.page)
-		   AND (j.report_id = 0 OR (
-		     NOT EXISTS (
-		       SELECT 1 FROM comments c
-		       WHERE c.status = 'open' AND c.page = j.page AND c.section = j.section AND ` + UNANSWERED_SQL + `
-		     )
-		     AND NOT EXISTS (
-		       SELECT 1 FROM reports rp
-		       JOIN comments c ON c.id = rp.comment_id
-		       WHERE rp.id = j.report_id AND c.status = 'open' AND ` + UNANSWERED_SQL + `
-		     )
-		   ))
+		   AND NOT EXISTS (
+		     SELECT 1 FROM cards w JOIN cards c ON c.thread_id = w.thread_id AND c.id < w.id
+		     WHERE w.job_id = j.id AND w.kind = 'work' AND ` + UNRESOLVED_SQL + `
+		   )
 		   ORDER BY id LIMIT 1)
 		 RETURNING ` + JOB_COLS + ";")
 	if stmt == nil do return {}, false
@@ -726,11 +458,6 @@ set_job_plan :: proc(db: ^DB, id: i64, summary, section_text: string) {
 // Drops a proposed job the user denied or the page no longer calls for.
 withdraw_job :: proc(db: ^DB, id: i64, status: string) {
 	_ = exec_args(db, "UPDATE jobs SET status = ?2, updated_at = ?3 WHERE id = ?1 AND status = 'proposed';", id, status, now_ms())
-}
-
-// Resolves the work request a job came from.
-resolve_job_comments :: proc(db: ^DB, job_id: i64) {
-	_ = exec_args(db, "UPDATE comments SET status = 'resolved', awaiting_agent = 0, updated_at = ?2 WHERE job_id = ?1 AND kind = 'work' AND status = 'open';", job_id, now_ms())
 }
 
 has_active_job :: proc(db: ^DB, page, section: string) -> bool {
@@ -792,13 +519,8 @@ claim_report :: proc(db: ^DB, allocator := context.allocator) -> (r: Report, ok:
 	return {}, false
 }
 
-set_report :: proc(db: ^DB, id: i64, status, note, page: string, comment_id: i64 = 0) {
-	_ = exec_args(db, "UPDATE reports SET status = ?2, note = ?3, page = ?4, comment_id = ?5, updated_at = ?6 WHERE id = ?1;", id, status, note, page, comment_id, now_ms())
-}
-
-// A gap or spec-change report is done once the comment it raised is closed.
-resolve_reports_for_comment :: proc(db: ^DB, comment_id: i64) {
-	_ = exec_args(db, "UPDATE reports SET status = 'resolved', updated_at = ?2 WHERE comment_id = ?1 AND status IN ('gap', 'spec_change');", comment_id, now_ms())
+set_report :: proc(db: ^DB, id: i64, status, note, page: string, thread_id: i64 = 0) {
+	_ = exec_args(db, "UPDATE reports SET status = ?2, note = ?3, page = ?4, thread_id = ?5, updated_at = ?6 WHERE id = ?1;", id, status, note, page, thread_id, now_ms())
 }
 
 set_report_status :: proc(db: ^DB, id: i64, status: string) {
@@ -918,12 +640,12 @@ claim_stale_vis :: proc(db: ^DB, key: string) -> bool {
 
 // --- agents ---
 
-register_agent :: proc(db: ^DB, name, role, model, state, status: string, page := "", section := "", comment_id: i64 = 0) {
+register_agent :: proc(db: ^DB, name, role, model, state, status: string, page := "", section := "", thread_id: i64 = 0) {
 	_ = exec_args(db,
-		`INSERT INTO agents (name, role, model, state, status, page, section, comment_id, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+		`INSERT INTO agents (name, role, model, state, status, page, section, thread_id, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
 		 ON CONFLICT(name) DO UPDATE SET role = excluded.role, model = excluded.model, state = excluded.state,
-		   status = excluded.status, page = excluded.page, section = excluded.section, comment_id = excluded.comment_id, updated_at = excluded.updated_at;`,
-		name, role, model, state, status, page, section, comment_id, now_ms())
+		   status = excluded.status, page = excluded.page, section = excluded.section, thread_id = excluded.thread_id, updated_at = excluded.updated_at;`,
+		name, role, model, state, status, page, section, thread_id, now_ms())
 }
 
 unregister_agent :: proc(db: ^DB, name: string) {
@@ -932,7 +654,7 @@ unregister_agent :: proc(db: ^DB, name: string) {
 
 list_agents :: proc(db: ^DB, allocator := context.allocator) -> [dynamic]Agent_Record {
 	out := make([dynamic]Agent_Record, 0, 8, allocator)
-	stmt := prepare(db, "SELECT name, role, model, state, status, page, section, comment_id, updated_at FROM agents ORDER BY role, name;")
+	stmt := prepare(db, "SELECT name, role, model, state, status, page, section, thread_id, updated_at FROM agents ORDER BY role, name;")
 	if stmt == nil do return out
 	defer sqlite3_finalize(stmt)
 	for sqlite3_step(stmt) == SQLITE_ROW {
@@ -944,7 +666,7 @@ list_agents :: proc(db: ^DB, allocator := context.allocator) -> [dynamic]Agent_R
 			status     = col_str(stmt, 4, allocator),
 			page       = col_str(stmt, 5, allocator),
 			section    = col_str(stmt, 6, allocator),
-			comment_id = col_i64(stmt, 7),
+			thread_id  = col_i64(stmt, 7),
 			updated_at = col_i64(stmt, 8),
 		})
 	}

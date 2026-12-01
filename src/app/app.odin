@@ -104,7 +104,7 @@ Question_Option_Hit :: struct {
 
 // Comment anchored to a byte range in the current page (or to its section heading when the quote is gone).
 Anchor :: struct {
-	comment: int, // index into comments_cache
+	thread:  int, // index into threads_cache
 	start:   int,
 	end:     int,
 	found:   bool,
@@ -118,7 +118,7 @@ PANEL_MIN_EDITOR_W :: f32(200.0)
 PANEL_RESIZE_HIT   :: f32(5.0)
 
 Active_Diff_Preview :: struct {
-	comment_id:        i64,
+	card_id:           i64,
 	kind:              string,
 	start:             int,
 	end:               int,
@@ -141,7 +141,7 @@ Session_Snapshot :: struct {
 	explorer_open:    bool   `json:"explorer_open"`,
 	panel_open:       bool   `json:"panel_open"`,
 	panel_w:          f32    `json:"panel_w"`,
-	selected_comment: i64    `json:"selected_comment"`,
+	selected_thread: i64    `json:"selected_thread"`,
 	font_size_px:     f32    `json:"font_size_px"`,
 	font_size_custom: bool   `json:"font_size_custom"`,
 	compose_text:     string `json:"compose_text"`,
@@ -159,15 +159,15 @@ App_State :: struct {
 	// Everything read from disk/state.db for display lives in cache_arena and is rebuilt together.
 	cache_arena:              virtual.Arena,
 	pages_cache:              [dynamic]vault.Page_File,
-	comments_cache:           [dynamic]vault.Comment,
-	replies_cache:            [dynamic]vault.Reply,
+	threads_cache:           [dynamic]vault.Thread_View,
+	cards_cache:            [dynamic]vault.Card,
 	agents_cache:             [dynamic]vault.Agent_Record,
 	usage_cache:              [dynamic]vault.Provider_Usage_Summary,
 	reports_cache:            [dynamic]vault.Report,
 	jobs_cache:               [dynamic]vault.Job,
 	counts_cache:             [dynamic]vault.Page_Count,
 	headings_cache:           [dynamic]Picker_Entry,
-	replies_for:              i64,
+	cards_for:              i64,
 	last_db_version:          i64,
 	last_refresh_ms:          i64,
 
@@ -195,9 +195,10 @@ App_State :: struct {
 	compose_mode:             Compose_Mode,
 	compose_buf:              [4096]u8,
 	compose_len:              i32,
-	selected_comment:         i64,
+	selected_thread:         i64,
 	panel_thread_id:          i64,
 	panel_section_sel:        int,
+	question_card_idx:        int, // the card whose answer options the panel drew, or -1
 	panel_scroll:             f32,
 	panel_scroll_to_sel:      bool,
 	question_item_sel:        int,
@@ -323,7 +324,7 @@ app_init :: proc "c" (host: ^shared.Host_API) -> rawptr {
 		app.explorer_open = snap.explorer_open
 		app.panel_open = snap.panel_open
 		if snap.panel_w > 0 do app.panel_w = snap.panel_w
-		app.selected_comment = snap.selected_comment
+		app.selected_thread = snap.selected_thread
 		shared.set_fixed_str(app.compose_buf[:], &app.compose_len, snap.compose_text)
 		if snap.font_size_custom && snap.font_size_px > 0 {
 			_ = ui.atlas_set_base_size(&app.renderer.atlas, snap.font_size_px, host.dpi_scale)
@@ -381,7 +382,7 @@ save_reload_snapshot :: proc(app: ^App_State, host: ^shared.Host_API) {
 		explorer_open    = app.explorer_open,
 		panel_open       = app.panel_open,
 		panel_w          = app.panel_w,
-		selected_comment = app.selected_comment,
+		selected_thread = app.selected_thread,
 		font_size_px     = app.renderer.atlas.base_px,
 		font_size_custom = app.font_size_custom,
 		compose_text     = shared.get_fixed_str(app.compose_buf[:], app.compose_len),
@@ -431,7 +432,7 @@ open_page :: proc(app: ^App_State, slug: string, offset := -1) {
 	}
 	editor.buffer_load(&app.buf, slug, text)
 	app.saved_mtime = vault.page_mtime_ms(app.root, slug)
-	app.selected_comment = 0
+	app.selected_thread = 0
 	reset_panel_thread_state(app)
 	clear(&app.panel_section_hits)
 	clear(&app.question_opt_hits)
@@ -477,14 +478,14 @@ refresh_caches :: proc(app: ^App_State) {
 	virtual.arena_free_all(&app.cache_arena)
 	a := virtual.arena_allocator(&app.cache_arena)
 	app.pages_cache = vault.list_pages(app.root, a)
-	app.comments_cache = vault.list_open_comments(app.db, app.buf.slug, a)
+	app.threads_cache = vault.list_open_threads(app.db, app.buf.slug, a)
 	app.agents_cache = vault.list_agents(app.db, a)
 	app.usage_cache = vault.list_provider_usage(app.db, a)
 	app.reports_cache = vault.list_active_reports(app.db, a)
 	app.jobs_cache = vault.list_jobs(app.db, 8, a)
-	app.counts_cache = vault.open_comment_counts(app.db, a)
-	app.replies_cache = vault.list_replies(app.db, app.selected_comment, a)
-	app.replies_for = app.selected_comment
+	app.counts_cache = vault.open_thread_counts(app.db, a)
+	app.cards_cache = vault.list_cards(app.db, app.selected_thread, a)
+	app.cards_for = app.selected_thread
 	app.headings_cache = make([dynamic]Picker_Entry, 0, 64, a)
 	for p in app.pages_cache {
 		append(&app.headings_cache, Picker_Entry{slug = p.slug, offset = -1, label = p.title, sublabel = "page"})
@@ -532,9 +533,9 @@ sync_external_changes :: proc(app: ^App_State, host: ^shared.Host_API) {
 	if ver != app.last_db_version || vault.now_ms() - app.last_refresh_ms > 3000 {
 		refresh_caches(app)
 		host.needs_redraw = true
-	} else if app.replies_for != app.selected_comment {
-		app.replies_cache = vault.list_replies(app.db, app.selected_comment, virtual.arena_allocator(&app.cache_arena))
-		app.replies_for = app.selected_comment
+	} else if app.cards_for != app.selected_thread {
+		app.cards_cache = vault.list_cards(app.db, app.selected_thread, virtual.arena_allocator(&app.cache_arena))
+		app.cards_for = app.selected_thread
 	}
 	check_external_edit(app, host)
 }
@@ -568,24 +569,27 @@ cursor_section :: proc(app: ^App_State, secs: []vault.Section) -> (vault.Section
 @(private)
 compute_anchors :: proc(app: ^App_State, secs: []vault.Section) -> [dynamic]Anchor {
 	text := editor.buffer_text(&app.buf)
-	out := make([dynamic]Anchor, 0, len(app.comments_cache), context.temp_allocator)
-	for cm, i in app.comments_cache {
-		ss, se := 0, len(text)
-		if si := vault.find_section(secs, cm.section); si >= 0 {
-			ss, se = secs[si].start, secs[si].end
-		}
-		if s, e, ok := vault.find_quote(text, cm.quote, ss, se); ok {
-			append(&out, Anchor{comment = i, start = s, end = e, found = true})
-		} else {
-			append(&out, Anchor{comment = i, start = ss, end = ss})
+	out := make([dynamic]Anchor, 0, len(app.threads_cache), context.temp_allocator)
+	for v, i in app.threads_cache {
+		for l in v.links {
+			if l.page != app.buf.slug do continue
+			ss, se := 0, len(text)
+			if si := vault.find_section(secs, l.section); si >= 0 {
+				ss, se = secs[si].start, secs[si].end
+			}
+			if s, e, ok := vault.find_quote(text, l.quote, ss, se); ok && len(strings.trim_space(l.quote)) > 0 {
+				append(&out, Anchor{thread = i, start = s, end = e, found = true})
+			} else {
+				append(&out, Anchor{thread = i, start = ss, end = ss})
+			}
 		}
 	}
 	return out
 }
 
-// Comments ordered by where they sit in the page.
+// Thread links ordered by where they sit in the page.
 @(private)
-ordered_comments :: proc(anchors: []Anchor) -> []Anchor {
+ordered_anchors :: proc(anchors: []Anchor) -> []Anchor {
 	out := make([]Anchor, len(anchors), context.temp_allocator)
 	copy(out, anchors)
 	for i in 1 ..< len(out) {
@@ -597,9 +601,9 @@ ordered_comments :: proc(anchors: []Anchor) -> []Anchor {
 }
 
 @(private)
-comment_by_id :: proc(app: ^App_State, id: i64) -> (vault.Comment, int, bool) {
-	for c, i in app.comments_cache {
-		if c.id == id do return c, i, true
+thread_by_id :: proc(app: ^App_State, id: i64) -> (vault.Thread_View, int, bool) {
+	for v, i in app.threads_cache {
+		if v.id == id do return v, i, true
 	}
 	return {}, -1, false
 }
@@ -613,11 +617,11 @@ anchor_distance :: proc(a: Anchor, cursor: int) -> int {
 	return 0
 }
 
-// While the editor has focus, select the comment under the cursor, or the closest one on the page.
+// While the editor has focus, select the thread under the cursor, or the closest one on the page.
 @(private)
-follow_cursor_comment :: proc(app: ^App_State, anchors: []Anchor) {
+follow_cursor_thread :: proc(app: ^App_State, anchors: []Anchor) {
 	if app.focus != .Editor do return
-	ordered := ordered_comments(anchors)
+	ordered := ordered_anchors(anchors)
 	if len(ordered) == 0 do return
 
 	cursor := app.buf.cursor
@@ -643,11 +647,11 @@ follow_cursor_comment :: proc(app: ^App_State, anchors: []Anchor) {
 				continue
 			}
 		}
-		if app.comments_cache[a.comment].id == app.selected_comment {
+		if app.threads_cache[a.thread].id == app.selected_thread {
 			best = a
 		}
 	}
-	app.selected_comment = app.comments_cache[best.comment].id
+	app.selected_thread = app.threads_cache[best.thread].id
 }
 
 @(private)
@@ -789,16 +793,16 @@ vis_card_width :: proc(pane_w: f32) -> f32 {
 }
 
 // ============================================================================
-// Comment actions
+// Thread actions
 // ============================================================================
 
 @(private)
-is_text_suggestion :: proc(kind: string) -> bool {
-	return kind == "suggestion" || kind == "grammar" || kind == "edit" || kind == "move"
+is_text_card :: proc(kind: string) -> bool {
+	return kind == "edit" || kind == "move"
 }
 
 @(private)
-comment_options :: proc(options: string, allocator := context.temp_allocator) -> [dynamic]string {
+card_options :: proc(options: string, allocator := context.temp_allocator) -> [dynamic]string {
 	out := make([dynamic]string, 0, 4, allocator)
 	if len(options) == 0 do return out
 	for line in strings.split_lines(options, allocator) {
@@ -809,70 +813,50 @@ comment_options :: proc(options: string, allocator := context.temp_allocator) ->
 	return out
 }
 
+// The card the panel is on, or the thread's live card when the input box is focused.
 @(private)
-comment_options_for :: proc(cm: vault.Comment, allocator := context.temp_allocator) -> [dynamic]string {
-	if cm.kind == "move" {
-		out := make([dynamic]string, 0, 1, allocator)
-		if len(strings.trim_space(cm.target_page)) > 0 && len(strings.trim_space(cm.target_content)) > 0 {
-			append(&out, "")
-		}
-		return out
+focused_card :: proc(app: ^App_State) -> (vault.Card, bool) {
+	if app.cards_for != app.selected_thread do return {}, false
+	if app.panel_section_sel >= 0 && app.panel_section_sel < len(app.cards_cache) {
+		return app.cards_cache[app.panel_section_sel], true
 	}
-	if cm.kind == "edit" {
-		out := make([dynamic]string, 0, 1, allocator)
-		if len(strings.trim_space(cm.options)) > 0 {
-			append(&out, cm.options)
-		}
-		return out
-	}
-	return comment_options(cm.options, allocator)
+	if v, _, ok := thread_by_id(app, app.selected_thread); ok && v.has_live do return v.live, true
+	return {}, false
 }
 
+// The edit or move whose diff the editor shows: the focused one, else the live one.
 @(private)
-comment_option :: proc(options: string, opt_idx: int) -> (string, bool) {
-	if len(options) == 0 || opt_idx < 0 do return "", false
-	idx := 0
-	for line in strings.split_lines(options, context.temp_allocator) {
-		opt := strings.trim_space(line)
-		if len(opt) == 0 do continue
-		if idx == opt_idx do return opt, true
-		idx += 1
-	}
-	return "", false
-}
-
-@(private)
-comment_option_for :: proc(cm: vault.Comment, opt_idx: int) -> (string, bool) {
-	if cm.kind == "move" {
-		if opt_idx == 0 && len(strings.trim_space(cm.target_page)) > 0 && len(strings.trim_space(cm.target_content)) > 0 {
-			return "", true
-		}
-		return "", false
-	}
-	if cm.kind == "edit" {
-		if opt_idx == 0 && len(strings.trim_space(cm.options)) > 0 {
-			return cm.options, true
-		}
-		return "", false
-	}
-	return comment_option(cm.options, opt_idx)
+preview_card :: proc(app: ^App_State) -> (vault.Card, bool) {
+	if c, ok := focused_card(app); ok && is_text_card(c.kind) && c.state == "pending" do return c, true
+	if v, _, ok := thread_by_id(app, app.selected_thread); ok && v.has_live && is_text_card(v.live.kind) do return v.live, true
+	return {}, false
 }
 
 @(private)
 active_diff_preview :: proc(app: ^App_State, r: ^ui.Renderer, pane_w, pane_h: f32, text: string, anchors: []Anchor) -> (Active_Diff_Preview, bool) {
 	if !app.panel_open || app.focus != .Panel do return {}, false
-	cm, _, ok := comment_by_id(app, app.selected_comment)
-	if !ok || !is_text_suggestion(cm.kind) do return {}, false
-	opts := comment_options_for(cm, context.temp_allocator)
-	if len(opts) == 0 do return {}, false
+	cm, ok := preview_card(app)
+	if !ok || cm.page != app.buf.slug do return {}, false
+	opts := make([dynamic]string, 0, 1, context.temp_allocator)
+	if cm.kind == "move" {
+		if len(strings.trim_space(cm.target_page)) == 0 || len(strings.trim_space(cm.target_content)) == 0 do return {}, false
+		append(&opts, "")
+	} else {
+		if len(strings.trim_space(cm.options)) == 0 do return {}, false
+		append(&opts, cm.options)
+	}
 
+	secs0 := vault.parse_sections(text, context.temp_allocator)
 	anchor: Anchor
 	found_anchor := false
-	for a in anchors {
-		if app.comments_cache[a.comment].id == cm.id {
-			anchor = a
-			found_anchor = a.found && a.end > a.start && a.end <= len(text)
-			break
+	{
+		ss, se := 0, len(text)
+		if si := vault.find_section(secs0[:], cm.section); si >= 0 do ss, se = secs0[si].start, secs0[si].end
+		if len(strings.trim_space(cm.quote)) > 0 {
+			if qs, qe, qok := vault.find_quote(text, cm.quote, ss, se); qok {
+				anchor = Anchor{start = qs, end = qe, found = true}
+				found_anchor = qe > qs && qe <= len(text)
+			}
 		}
 	}
 
@@ -952,7 +936,7 @@ active_diff_preview :: proc(app: ^App_State, r: ^ui.Renderer, pane_w, pane_h: f3
 		)
 	}
 	return Active_Diff_Preview{
-		comment_id        = cm.id,
+		card_id           = cm.id,
 		kind              = cm.kind,
 		start             = anchor_start,
 		end               = anchor_end,
@@ -1001,11 +985,10 @@ diff_extra_height :: proc(b: ^editor.Doc_Buffer, diff: Active_Diff_Preview, has_
 }
 
 @(private)
-accept_suggestion :: proc(app: ^App_State, cm: vault.Comment, opt_idx := 0) -> bool {
-	if !is_text_suggestion(cm.kind) do return false
-	replacement, has_opt := comment_option_for(cm, opt_idx)
-	if !has_opt {
-		set_toast(app, "no replacement option — press a to edit")
+accept_card :: proc(app: ^App_State, cm: vault.Card) -> bool {
+	if !is_text_card(cm.kind) || cm.state != "pending" do return false
+	if cm.page != app.buf.slug {
+		set_toast(app, fmt.tprintf("open %s.md to apply this", cm.page))
 		return false
 	}
 	text := editor.buffer_text(&app.buf)
@@ -1015,12 +998,8 @@ accept_suggestion :: proc(app: ^App_State, cm: vault.Comment, opt_idx := 0) -> b
 
 	if cm.kind == "move" {
 		target_slug := vault.slugify(cm.target_page, context.temp_allocator)
-		if len(target_slug) == 0 || len(strings.trim_space(cm.target_content)) == 0 {
-			set_toast(app, "move suggestion is missing target page content")
-			return false
-		}
-		if target_slug == app.buf.slug {
-			set_toast(app, "cannot move section to the same page")
+		if len(target_slug) == 0 || len(strings.trim_space(cm.target_content)) == 0 || target_slug == app.buf.slug {
+			set_toast(app, "this move has no usable target page")
 			return false
 		}
 		qs, qe, found := vault.find_quote(text, cm.quote, ss, se)
@@ -1030,102 +1009,140 @@ accept_suggestion :: proc(app: ^App_State, cm: vault.Comment, opt_idx := 0) -> b
 		}
 		existed := vault.page_exists(app.root, target_slug)
 		new_text := cm.target_content
-		if !strings.has_suffix(new_text, "\n") {
-			new_text = fmt.tprintf("%s\n", new_text)
-		}
+		if !strings.has_suffix(new_text, "\n") do new_text = fmt.tprintf("%s\n", new_text)
 		if !vault.write_page(app.root, target_slug, new_text) {
-			action := existed ? "update" : "create"
-			set_toast(app, fmt.tprintf("couldn't %s %s.md", action, target_slug))
+			set_toast(app, fmt.tprintf("couldn't %s %s.md", existed ? "update" : "create", target_slug))
 			return false
 		}
 		rs, re := editor.move_removal_range(text, qs, qe)
 		editor.buffer_replace_at(&app.buf, rs, re, "")
 		save_page(app)
-		vault.add_reply(app.db, cm.id, "You", "human", fmt.tprintf("Moved to %s.md", target_slug))
-		vault.set_comment_status(app.db, cm.id, "resolved")
-		vault.resolve_reports_for_comment(app.db, cm.id)
 		set_toast(app, fmt.tprintf("moved section to %s.md", target_slug))
-		return true
-	}
-
-	if cm.kind == "edit" && len(strings.trim_space(cm.quote)) == 0 {
-		pos := se
-		for pos > ss && text[pos - 1] == '\n' do pos -= 1
-		editor.buffer_insert_at(&app.buf, pos, fmt.tprintf("\n\n%s", replacement))
 	} else {
-		qs, qe, found := vault.find_quote(text, cm.quote, ss, se)
-		if !found || len(strings.trim_space(cm.quote)) == 0 {
-			set_toast(app, "quoted text not found in page")
-			return false
+		if len(strings.trim_space(cm.quote)) == 0 {
+			pos := se
+			for pos > ss && text[pos - 1] == '\n' do pos -= 1
+			editor.buffer_insert_at(&app.buf, pos, fmt.tprintf("\n\n%s", cm.options))
+		} else {
+			qs, qe, found := vault.find_quote(text, cm.quote, ss, se)
+			if !found {
+				set_toast(app, "quoted text not found in page")
+				return false
+			}
+			editor.buffer_replace_at(&app.buf, qs, qe, cm.options)
 		}
-		editor.buffer_replace_at(&app.buf, qs, qe, replacement)
+		save_page(app)
+		set_toast(app, "edit applied")
 	}
-	save_page(app)
-	vault.add_reply(app.db, cm.id, "You", "human", fmt.tprintf("Accepted: %s", replacement))
-	vault.set_comment_status(app.db, cm.id, "resolved")
-	vault.resolve_reports_for_comment(app.db, cm.id)
-	switch cm.kind {
-	case "grammar": set_toast(app, "fixed in the page")
-	case "edit":    set_toast(app, "edit request applied")
-	case:           set_toast(app, "suggestion applied")
-	}
+	vault.set_card_state(app.db, cm.id, "accepted")
+	_ = vault.request_close_if_settled(app.db, cm.thread_id, "Specify", "Everything in this thread is settled. Close it?")
 	return true
 }
 
 @(private)
-submit_answer :: proc(app: ^App_State, cm: vault.Comment, raw_answer: string) {
-	answer := strings.trim_space(raw_answer)
-	if n, ok := strconv.parse_int(answer); ok && len(cm.options) > 0 {
-		if opt, has_opt := comment_option_for(cm, n - 1); has_opt do answer = opt
-	}
-	if len(answer) == 0 do return
-	vault.add_reply(app.db, cm.id, "You", "answer", answer)
-	set_toast(app, "answer sent — an agent will draft an edit request")
-}
-
-@(private)
-approve_work :: proc(app: ^App_State, cm: vault.Comment) {
+approve_work :: proc(app: ^App_State, cm: vault.Card) {
 	if cm.kind != "work" || cm.job_id == 0 do return
 	if cm.job_status != "proposed" && cm.job_status != "failed" && cm.job_status != "stopped" {
 		set_toast(app, vault.is_locked(cm) ? "already being worked on" : "nothing to approve")
 		return
 	}
-	text := editor.buffer_text(&app.buf)
-	secs := vault.parse_sections(text, context.temp_allocator)
-	si := vault.find_section(secs[:], cm.section)
-	if si < 0 do return
-	vault.approve_job(app.db, cm.job_id, text[secs[si].start:secs[si].end])
+	section_text := ""
+	if text, ok := vault.read_page(app.root, cm.page, context.temp_allocator); ok {
+		secs := vault.parse_sections(text, context.temp_allocator)
+		if si := vault.find_section(secs[:], cm.section); si >= 0 do section_text = text[secs[si].start:secs[si].end]
+	}
+	vault.approve_job(app.db, cm.job_id, section_text)
 	set_toast(app, cm.job_status == "proposed" ? "work approved" : "work retried")
 }
 
+// y on a card: accept the edit or move, approve or retry the work, settle a flag, close the thread.
 @(private)
-dismiss_comment :: proc(app: ^App_State, cm: vault.Comment) {
-	if vault.is_locked(cm) {
-		set_toast(app, "being worked on; it closes when the work lands")
-		return
-	}
-	vault.set_comment_status(app.db, cm.id, "dismissed")
-	if cm.kind == "work" && cm.job_id > 0 do vault.withdraw_job(app.db, cm.job_id, "denied")
-	vault.resolve_reports_for_comment(app.db, cm.id)
-	if vault.is_blocking_kind(cm.kind) {
-		// The question no longer holds work back, so look at the section again.
-		vault.mark_reviewed(app.db, cm.page, cm.section, "")
+card_yes :: proc(app: ^App_State, cm: vault.Card) -> bool {
+	v, _, ok := thread_by_id(app, cm.thread_id)
+	if !ok do return false
+	if !v.has_live || v.live.id != cm.id {
+		set_toast(app, vault.is_unresolved(cm) ? "waiting on an earlier card in this thread" : "already settled")
+		return false
 	}
 	switch cm.kind {
-	case "work":     set_toast(app, "work denied")
-	case "edit":     set_toast(app, "edit request rejected")
-	case "move":     set_toast(app, "page move rejected")
-	case:            set_toast(app, "comment dismissed")
+	case "edit", "move":
+		return accept_card(app, cm)
+	case "work":
+		approve_work(app, cm)
+		return true
+	case "contradiction", "disagreement", "suggestion":
+		vault.set_card_state(app.db, cm.id, "settled")
+		_ = vault.request_close_if_settled(app.db, cm.thread_id, "Specify", "Everything in this thread is settled. Close it?")
+		set_toast(app, "settled")
+		return true
+	case "close":
+		if !vault.set_thread_status(app.db, cm.thread_id, "closed") {
+			set_toast(app, "work is running; it closes when the work lands")
+			return false
+		}
+		set_toast(app, "thread closed")
+		return true
+	case "question":
+		set_toast(app, "i to pick an answer, a to type one")
 	}
+	return false
+}
+
+// n on a card: reject the edit or move, deny the work, dismiss the question or flag,
+// keep the thread open. The thread's agent follows up.
+@(private)
+card_no :: proc(app: ^App_State, cm: vault.Card) -> bool {
+	v, _, ok := thread_by_id(app, cm.thread_id)
+	if !ok do return false
+	if !v.has_live || v.live.id != cm.id {
+		set_toast(app, vault.is_unresolved(cm) ? "waiting on an earlier card in this thread" : "already settled")
+		return false
+	}
+	switch cm.kind {
+	case "edit", "move":
+		vault.set_card_state(app.db, cm.id, "rejected")
+		set_toast(app, "rejected")
+	case "work":
+		if vault.is_locked(cm) {
+			set_toast(app, "being worked on; stop it from the work agents list")
+			return false
+		}
+		vault.finish_job(app.db, cm.job_id, "denied", "")
+		set_toast(app, "work denied")
+	case "question":
+		vault.set_card_state(app.db, cm.id, "dismissed")
+		set_toast(app, "question dismissed")
+	case "contradiction", "disagreement", "suggestion":
+		vault.set_card_state(app.db, cm.id, "settled")
+		set_toast(app, "dismissed")
+	case "close":
+		vault.set_card_state(app.db, cm.id, "declined")
+		set_toast(app, "thread stays open")
+		return true
+	case:
+		return false
+	}
+	vault.set_thread_awaiting(app.db, cm.thread_id, true)
+	return true
+}
+
+// Drops the whole thread; agents won't raise it again.
+@(private)
+dismiss_thread :: proc(app: ^App_State, id: i64) {
+	if !vault.set_thread_status(app.db, id, "dismissed") {
+		set_toast(app, "work is running; it closes when the work lands")
+		return
+	}
+	set_toast(app, "thread dismissed")
 }
 
 @(private)
 reset_panel_thread_state :: proc(app: ^App_State) {
-	app.panel_thread_id = app.selected_comment
-	app.panel_section_sel = 0
+	app.panel_thread_id = app.selected_thread
+	app.panel_section_sel = -1 // set to the live card once the cards load
 	app.panel_mode = .Sections
 	app.panel_scroll = 0
-	app.panel_scroll_to_sel = false
+	app.panel_scroll_to_sel = true
 	app.question_item_sel = 0
 	app.question_chosen_opt = -1
 	app.question_ctx_len = 0
@@ -1133,37 +1150,44 @@ reset_panel_thread_state :: proc(app: ^App_State) {
 
 @(private)
 sync_panel_thread_state :: proc(app: ^App_State) {
-	if app.panel_thread_id != app.selected_comment {
+	if app.panel_thread_id != app.selected_thread {
 		reset_panel_thread_state(app)
 	}
 }
 
 @(private)
-panel_reply_count :: proc(app: ^App_State) -> int {
-	if app.replies_for != app.selected_comment do return 0
-	return len(app.replies_cache)
+panel_card_count :: proc(app: ^App_State) -> int {
+	if app.cards_for != app.selected_thread do return 0
+	return len(app.cards_cache)
 }
 
 @(private)
 panel_bottom_input_idx :: proc(app: ^App_State) -> int {
-	return 1 + panel_reply_count(app)
+	return panel_card_count(app)
+}
+
+// Index of the thread's live card in the panel, or the input box when nothing is live.
+@(private)
+live_card_idx :: proc(app: ^App_State) -> int {
+	if v, _, ok := thread_by_id(app, app.selected_thread); ok && v.has_live && app.cards_for == v.id {
+		for c, i in app.cards_cache do if c.id == v.live.id do return i
+	}
+	return panel_bottom_input_idx(app)
 }
 
 @(private)
 has_active_thread_agents :: proc(app: ^App_State) -> bool {
-	if !app.panel_open || app.selected_comment == 0 do return false
+	if !app.panel_open || app.selected_thread == 0 do return false
 	for ag in app.agents_cache {
-		if ag.state != "idle" && ag.comment_id == app.selected_comment do return true
+		if ag.state != "looking" && ag.thread_id == app.selected_thread do return true
 	}
-	if cm, _, ok := comment_by_id(app, app.selected_comment); ok && cm.awaiting_agent {
-		return true
-	}
+	if v, _, ok := thread_by_id(app, app.selected_thread); ok && v.awaiting_agent do return true
 	return false
 }
 
 @(private)
-submit_question_box :: proc(app: ^App_State, cm: vault.Comment) {
-	opts := comment_options(cm.options, context.temp_allocator)
+submit_question_box :: proc(app: ^App_State, cm: vault.Card) {
+	opts := card_options(cm.options, context.temp_allocator)
 	ctx := strings.trim_space(shared.get_fixed_str(app.question_ctx_buf[:], app.question_ctx_len))
 	has_chosen := app.question_chosen_opt >= 0 && app.question_chosen_opt < len(opts)
 	answer := ""
@@ -1178,8 +1202,8 @@ submit_question_box :: proc(app: ^App_State, cm: vault.Comment) {
 		set_toast(app, "select an answer with Space or add context")
 		return
 	}
-	vault.add_reply(app.db, cm.id, "You", "answer", answer)
-	set_toast(app, "answer sent — an agent will draft an edit request")
+	vault.answer_question(app.db, cm.id, answer)
+	set_toast(app, "answered")
 	app.question_chosen_opt = -1
 	app.question_ctx_len = 0
 	app.panel_mode = .Sections
@@ -1190,7 +1214,7 @@ submit_question_box :: proc(app: ^App_State, cm: vault.Comment) {
 
 @(private)
 start_compose :: proc(app: ^App_State, mode: Compose_Mode) {
-	if _, _, ok := comment_by_id(app, app.selected_comment); !ok do return
+	if _, _, ok := thread_by_id(app, app.selected_thread); !ok do return
 	app.focus = .Panel
 	app.panel_open = true
 	app.panel_mode = .Bottom_Input
@@ -1202,19 +1226,26 @@ start_compose :: proc(app: ^App_State, mode: Compose_Mode) {
 	if app.buf.mode != .Normal do set_mode(app, .Normal)
 }
 
+// Sends the input box: a reply to the thread, or the answer to its live question.
 @(private)
 submit_compose :: proc(app: ^App_State, as_reply: bool) {
 	txt := strings.trim_space(shared.get_fixed_str(app.compose_buf[:], app.compose_len))
-	cm, _, ok := comment_by_id(app, app.selected_comment)
+	v, _, ok := thread_by_id(app, app.selected_thread)
 	if !ok || len(txt) == 0 {
 		app.panel_mode = .Sections
 		return
 	}
-	if as_reply {
-		vault.add_reply(app.db, cm.id, "You", "human", txt)
-		set_toast(app, "reply sent")
+	if !as_reply && v.has_live && v.live.kind == "question" {
+		answer := txt
+		if n, is_num := strconv.parse_int(txt); is_num {
+			opts := card_options(v.live.options, context.temp_allocator)
+			if n >= 1 && n <= len(opts) do answer = opts[n - 1]
+		}
+		vault.answer_question(app.db, v.live.id, answer)
+		set_toast(app, "answered")
 	} else {
-		submit_answer(app, cm, txt)
+		vault.add_message(app.db, v.id, "You", "human", txt)
+		set_toast(app, "reply sent")
 	}
 	app.compose_len = 0
 	app.panel_mode = .Sections
@@ -1224,10 +1255,10 @@ submit_compose :: proc(app: ^App_State, as_reply: bool) {
 }
 
 @(private)
-jump_to_comment :: proc(app: ^App_State, host: ^shared.Host_API, delta: int) {
+jump_to_thread :: proc(app: ^App_State, host: ^shared.Host_API, delta: int) {
 	text := editor.buffer_text(&app.buf)
 	secs := vault.parse_sections(text, context.temp_allocator)
-	anchors := ordered_comments(compute_anchors(app, secs[:])[:])
+	anchors := ordered_anchors(compute_anchors(app, secs[:])[:])
 	if len(anchors) == 0 do return
 	if delta > 0 {
 		for a in anchors {
@@ -1250,7 +1281,7 @@ jump_to_comment :: proc(app: ^App_State, host: ^shared.Host_API, delta: int) {
 
 @(private)
 select_anchor :: proc(app: ^App_State, host: ^shared.Host_API, a: Anchor) {
-	app.selected_comment = app.comments_cache[a.comment].id
+	app.selected_thread = app.threads_cache[a.thread].id
 	sync_panel_thread_state(app)
 	editor.buffer_jump_to(&app.buf, a.start)
 	app.panel_open = true
@@ -1267,30 +1298,37 @@ select_anchor :: proc(app: ^App_State, host: ^shared.Host_API, a: Anchor) {
 }
 
 @(private)
-select_comment_by_id :: proc(app: ^App_State, host: ^shared.Host_API, id: i64) {
+select_thread_by_id :: proc(app: ^App_State, host: ^shared.Host_API, id: i64) {
 	text := editor.buffer_text(&app.buf)
 	secs := vault.parse_sections(text, context.temp_allocator)
 	anchors := compute_anchors(app, secs[:])
 	for a in anchors {
-		if app.comments_cache[a.comment].id == id {
+		if app.threads_cache[a.thread].id == id {
 			select_anchor(app, host, a)
 			return
 		}
 	}
 }
 
-// Moves the panel selection through comments in page order.
+// Moves the panel through threads in page order.
 @(private)
 step_selection :: proc(app: ^App_State, host: ^shared.Host_API, delta: int) {
 	text := editor.buffer_text(&app.buf)
 	secs := vault.parse_sections(text, context.temp_allocator)
-	anchors := ordered_comments(compute_anchors(app, secs[:])[:])
+	anchors := ordered_anchors(compute_anchors(app, secs[:])[:])
 	if len(anchors) == 0 do return
 	cur := -1
 	for a, i in anchors {
-		if app.comments_cache[a.comment].id == app.selected_comment do cur = i
+		if app.threads_cache[a.thread].id == app.selected_thread {
+			cur = i
+			break
+		}
 	}
-	next := cur < 0 ? 0 : clamp(cur + delta, 0, len(anchors) - 1)
+	next := cur
+	for {
+		next = cur < 0 ? 0 : clamp(next + delta, 0, len(anchors) - 1)
+		if app.threads_cache[anchors[next].thread].id != app.selected_thread || next == 0 || next == len(anchors) - 1 do break
+	}
 	select_anchor(app, host, anchors[next])
 }
 
@@ -1544,10 +1582,11 @@ app_event :: proc "c" (state: rawptr, host: ^shared.Host_API, event: ^sdl.Event)
 				app.compose_mode = .Reply
 				return
 			}
-			if cm, _, ok := comment_by_id(app, app.selected_comment); ok && cm.kind == "question" {
+			if app.question_card_idx >= 0 && app.question_card_idx < panel_card_count(app) {
+				cm := app.cards_cache[app.question_card_idx]
 				for opt in app.question_opt_hits {
 					if point_in_rect(mx, my, opt.rect) {
-						app.panel_section_sel = 0
+						app.panel_section_sel = app.question_card_idx
 						app.panel_mode = .In_Section
 						app.question_item_sel = opt.opt_idx
 						app.question_chosen_opt = app.question_chosen_opt == opt.opt_idx ? -1 : opt.opt_idx
@@ -1555,8 +1594,8 @@ app_event :: proc "c" (state: rawptr, host: ^shared.Host_API, event: ^sdl.Event)
 					}
 				}
 				if point_in_rect(mx, my, app.question_ctx_rect) {
-					opts := comment_options(cm.options, context.temp_allocator)
-					app.panel_section_sel = 0
+					opts := card_options(cm.options, context.temp_allocator)
+					app.panel_section_sel = app.question_card_idx
 					app.question_item_sel = len(opts)
 					app.panel_mode = .Question_Input
 					return
@@ -1899,16 +1938,16 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 			case sdl.K_RETURN, sdl.K_KP_ENTER:
 				if shift {
 					append_to_fixed_buf(app.question_ctx_buf[:], &app.question_ctx_len, "\n")
-				} else if cm, _, ok := comment_by_id(app, app.selected_comment); ok {
+				} else if cm, ok := focused_card(app); ok && cm.kind == "question" {
 					submit_question_box(app, cm)
 				} else {
 					app.panel_mode = .Sections
 				}
 			}
 		case .In_Section:
-			cm, _, has_cm := comment_by_id(app, app.selected_comment)
-			if has_cm && app.panel_section_sel == 0 && cm.kind == "question" {
-				opts := comment_options(cm.options, context.temp_allocator)
+			cm, has_cm := focused_card(app)
+			if has_cm && cm.kind == "question" && cm.state == "open" {
+				opts := card_options(cm.options, context.temp_allocator)
 				ctx_idx := len(opts)
 				app.question_item_sel = clamp(app.question_item_sel, 0, ctx_idx)
 				switch key {
@@ -1934,40 +1973,7 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 					submit_question_box(app, cm)
 				}
 			} else {
-				switch key {
-				case sdl.K_ESCAPE:
-					app.panel_mode = .Sections
-				case sdl.K_Y:
-					if has_cm {
-						if cm.kind == "work" {
-							approve_work(app, cm)
-							step_selection(app, host, 1)
-							refresh_caches(app)
-						} else if accept_suggestion(app, cm, 0) {
-							step_selection(app, host, 1)
-							refresh_caches(app)
-						}
-					}
-				case sdl.K_N:
-					if has_cm && (cm.kind == "work" || is_text_suggestion(cm.kind)) {
-						dismiss_comment(app, cm)
-						step_selection(app, host, 1)
-						refresh_caches(app)
-					}
-				case sdl.K_1 ..= sdl.K_9:
-					if !ctrl && has_cm && is_text_suggestion(cm.kind) {
-						if accept_suggestion(app, cm, int(key - sdl.K_1)) {
-							step_selection(app, host, 1)
-							refresh_caches(app)
-						}
-					}
-				case sdl.K_X:
-					if has_cm {
-						dismiss_comment(app, cm)
-						step_selection(app, host, 1)
-						refresh_caches(app)
-					}
-				}
+				app.panel_mode = .Sections
 			}
 		case .Sections:
 			bottom_idx := panel_bottom_input_idx(app)
@@ -1976,35 +1982,33 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 			case sdl.K_ESCAPE:
 				app.focus = .Editor
 			case sdl.K_J, sdl.K_DOWN:
-				if _, _, ok := comment_by_id(app, app.selected_comment); ok {
+				if _, _, ok := thread_by_id(app, app.selected_thread); ok {
 					app.panel_section_sel = min(app.panel_section_sel + 1, bottom_idx)
 					app.panel_scroll_to_sel = true
 				}
 			case sdl.K_K, sdl.K_UP:
-				if _, _, ok := comment_by_id(app, app.selected_comment); ok {
+				if _, _, ok := thread_by_id(app, app.selected_thread); ok {
 					app.panel_section_sel = max(app.panel_section_sel - 1, 0)
 					app.panel_scroll_to_sel = true
 				}
 			case sdl.K_G:
-				if _, _, ok := comment_by_id(app, app.selected_comment); ok {
+				if _, _, ok := thread_by_id(app, app.selected_thread); ok {
 					app.panel_section_sel = shift ? bottom_idx : 0
 					app.panel_scroll_to_sel = true
 				}
 			case sdl.K_I:
-				if cm, _, ok := comment_by_id(app, app.selected_comment); ok {
+				if _, _, ok := thread_by_id(app, app.selected_thread); ok {
 					if app.panel_section_sel == bottom_idx {
 						app.panel_mode = .Bottom_Input
 						app.compose_mode = .Reply
 						app.panel_scroll = 0
 						app.panel_scroll_to_sel = false
 						app.suppress_next_text_input = true
-					} else {
+					} else if c, cok := focused_card(app); cok && c.kind == "question" && c.state == "open" {
 						app.panel_mode = .In_Section
 						app.panel_scroll_to_sel = true
-						if app.panel_section_sel == 0 && cm.kind == "question" {
-							opts := comment_options(cm.options, context.temp_allocator)
-							app.question_item_sel = clamp(app.question_item_sel, 0, len(opts))
-						}
+						opts := card_options(c.options, context.temp_allocator)
+						app.question_item_sel = clamp(app.question_item_sel, 0, len(opts))
 					}
 				}
 			case sdl.K_RETURN, sdl.K_KP_ENTER, sdl.K_O:
@@ -2022,36 +2026,20 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 			case sdl.K_RIGHTBRACKET:
 				step_selection(app, host, 1)
 			case sdl.K_Y:
-				if cm, _, ok := comment_by_id(app, app.selected_comment); ok {
-					if cm.kind == "work" {
-						approve_work(app, cm)
-						step_selection(app, host, 1)
-						refresh_caches(app)
-					} else if accept_suggestion(app, cm, 0) {
-						step_selection(app, host, 1)
-						refresh_caches(app)
-					}
+				if cm, ok := focused_card(app); ok && card_yes(app, cm) {
+					refresh_caches(app)
+					app.panel_section_sel = live_card_idx(app)
+					app.panel_scroll_to_sel = true
 				}
 			case sdl.K_N:
-				if cm, _, ok := comment_by_id(app, app.selected_comment); ok {
-					if cm.kind == "work" || is_text_suggestion(cm.kind) {
-						dismiss_comment(app, cm)
-						step_selection(app, host, 1)
-						refresh_caches(app)
-					}
-				}
-			case sdl.K_1 ..= sdl.K_9:
-				if !ctrl {
-					if cm, _, ok := comment_by_id(app, app.selected_comment); ok && is_text_suggestion(cm.kind) {
-						if accept_suggestion(app, cm, int(key - sdl.K_1)) {
-							step_selection(app, host, 1)
-							refresh_caches(app)
-						}
-					}
+				if cm, ok := focused_card(app); ok && card_no(app, cm) {
+					refresh_caches(app)
+					app.panel_section_sel = live_card_idx(app)
+					app.panel_scroll_to_sel = true
 				}
 			case sdl.K_X:
-				if cm, _, ok := comment_by_id(app, app.selected_comment); ok {
-					dismiss_comment(app, cm)
+				if _, _, ok := thread_by_id(app, app.selected_thread); ok {
+					dismiss_thread(app, app.selected_thread)
 					step_selection(app, host, 1)
 					refresh_caches(app)
 				}
@@ -2402,7 +2390,7 @@ handle_pending :: proc(app: ^App_State, host: ^shared.Host_API, pk: Pending_Key,
 		case sdl.K_RIGHTBRACKET, sdl.K_LEFTBRACKET, sdl.K_H:
 			editor.buffer_jump_heading(b, delta)
 		case sdl.K_C:
-			jump_to_comment(app, host, delta)
+			jump_to_thread(app, host, delta)
 		}
 	case .D:
 		if key == sdl.K_D {
@@ -2802,11 +2790,11 @@ app_step :: proc "c" (state: rawptr, host: ^shared.Host_API) {
 	text := editor.buffer_text(&app.buf)
 	secs := vault.parse_sections(text, context.temp_allocator)
 	anchors := compute_anchors(app, secs[:])
-	follow_cursor_comment(app, anchors[:])
+	follow_cursor_thread(app, anchors[:])
 	sync_panel_thread_state(app)
-	if app.replies_for != app.selected_comment {
-		app.replies_cache = vault.list_replies(app.db, app.selected_comment, virtual.arena_allocator(&app.cache_arena))
-		app.replies_for = app.selected_comment
+	if app.cards_for != app.selected_thread {
+		app.cards_cache = vault.list_cards(app.db, app.selected_thread, virtual.arena_allocator(&app.cache_arena))
+		app.cards_for = app.selected_thread
 	}
 
 	if editor.buffer_needs_layout(&app.buf, pw) do editor.buffer_relayout(&app.buf, r, pw)
@@ -2837,28 +2825,51 @@ app_step :: proc "c" (state: rawptr, host: ^shared.Host_API) {
 }
 
 @(private)
-comment_style :: proc(cm: vault.Comment) -> (sign: string, col: ui.Color) {
-	switch cm.kind {
-	case "edit", "grammar", "structure": return "~", ui.COL_SPRING_BLUE
-	case "move":                         return "→", ui.COL_SPRING_BLUE
-	case "duplicate":                    return "=", ui.COL_SPRING_BLUE
-	case "note":                         return "·", ui.COL_SPRING_BLUE
-	case "answer":                       return "»", ui.COL_SPRING_BLUE
-	case "suggestion":                   return "~", ui.COL_ONI_VIOLET
-	case "disagreement":                 return "≠", ui.COL_ONI_VIOLET
+card_style :: proc(c: vault.Card) -> (sign: string, col: ui.Color) {
+	switch c.kind {
+	case "edit":          return "~", ui.COL_SPRING_BLUE
+	case "move":          return "→", ui.COL_SPRING_BLUE
+	case "suggestion":    return "~", ui.COL_ONI_VIOLET
+	case "disagreement":  return "≠", ui.COL_ONI_VIOLET
+	case "contradiction": return "!", ui.COL_PEACH_RED
+	case "close":         return "✓", ui.COL_SPRING_GREEN
 	case "question":
-		if cm.answered || cm.status == "answered" {
-			return "✓", ui.COL_CARP_YELLOW
-		}
+		if c.state == "answered" do return "✓", ui.COL_CARP_YELLOW
 		return "?", ui.COL_CARP_YELLOW
 	case "work":
-		if cm.job_status == "running" {
-			return "▶", ui.COL_SURIMI_ORANGE
-		}
+		if c.job_status == "running" do return "▶", ui.COL_SURIMI_ORANGE
 		return "+", ui.COL_SURIMI_ORANGE
-	case "contradiction":                return "!", ui.COL_PEACH_RED
 	}
+	if c.role == "human" do return "·", ui.COL_SPRING_GREEN
 	return "·", ui.COL_SPRING_BLUE
+}
+
+// A thread shows as its live card; a thread with nothing pending as a quiet note.
+@(private)
+thread_style :: proc(v: vault.Thread_View) -> (sign: string, col: ui.Color) {
+	if v.has_live do return card_style(v.live)
+	if v.awaiting_agent do return "…", ui.COL_SPRING_BLUE
+	return "·", ui.COL_FUJI_GRAY
+}
+
+@(private)
+card_status :: proc(c: vault.Card) -> string {
+	switch c.kind {
+	case "work":
+		switch c.job_status {
+		case "proposed": return "awaiting approval"
+		case "queued":   return "queued"
+		case "running":  return "in progress"
+		case "failed":   return "failed"
+		case "stopped":  return "stopped"
+		case "landed":   return "landed"
+		case "denied":   return "denied"
+		case "withdrawn": return "withdrawn"
+		}
+	case "message":
+		return ""
+	}
+	return c.state
 }
 
 @(private)
@@ -2867,7 +2878,7 @@ agent_state_color :: proc(state: string) -> ui.Color {
 	case "reviewing":    return ui.COL_ONI_VIOLET
 	case "implementing": return ui.COL_SURIMI_ORANGE
 	case "drawing":      return ui.COL_WAVE_AQUA
-	case "idle":         return ui.COL_FUJI_GRAY
+	case "looking":      return ui.COL_FUJI_GRAY
 	}
 	return ui.COL_SPRING_BLUE
 }
@@ -2927,7 +2938,7 @@ render_page :: proc(
 	// Sections agents are working on, keyed by heading line.
 	working := make(map[int]ui.Color, 4, context.temp_allocator)
 	for ag in app.agents_cache {
-		if ag.state == "idle" || ag.page != b.slug do continue
+		if ag.state == "looking" || ag.page != b.slug do continue
 		if i := vault.find_section(secs, ag.section); i >= 0 do working[secs[i].start] = agent_state_color(ag.state)
 	}
 
@@ -3011,12 +3022,12 @@ render_page :: proc(
 			}
 		}
 
-		// Comment signs and underlines.
+		// Thread signs and underlines.
 		sign_drawn := false
 		for a in anchors {
-			cm := app.comments_cache[a.comment]
-			sign, col := comment_style(cm)
-			selected := cm.id == app.selected_comment
+			tv := app.threads_cache[a.thread]
+			sign, col := thread_style(tv)
+			selected := tv.id == app.selected_thread
 			if a.found && !in_diff_replace {
 				lo := max(a.start, vl.byte_start)
 				hi := min(a.end, vl.byte_end)
@@ -3301,12 +3312,12 @@ render_explorer_agent :: proc(r: ^ui.Renderer, w: f32, y: ^f32, ag: vault.Agent_
 	m_sm := r.atlas.metrics[.Small]
 	name_x := 12 + m_sm.cell_w + 6
 	col := agent_state_color(ag.state)
-	ui.draw_text(r, 12, y^, ag.state == "idle" ? "○" : "●", col, .Small)
-	ui.draw_text(r, name_x, y^, ag.name, ag.state == "idle" ? ui.COL_OLD_WHITE : ui.COL_FUJI_WHITE, .Small)
+	ui.draw_text(r, 12, y^, ag.state == "looking" ? "○" : "●", col, .Small)
+	ui.draw_text(r, name_x, y^, ag.name, ag.state == "looking" ? ui.COL_OLD_WHITE : ui.COL_FUJI_WHITE, .Small)
 	badge := agent_model_badge(ag.model)
 	ui.draw_text(r, w - ui.measure_text(r, badge, .Small) - 12, y^, badge, ui.COL_FUJI_GRAY, .Small)
 	y^ += m_sm.line_height
-	if ag.state != "idle" && len(ag.status) > 0 {
+	if ag.state != "looking" && len(ag.status) > 0 {
 		max_chars := max(int((w - name_x - 12) / max(m_sm.cell_w, 1.0)), 8)
 		ui.draw_text(r, name_x, y^, truncate(ag.status, max_chars), col, .Small)
 		y^ += m_sm.line_height
@@ -3319,8 +3330,8 @@ render_explorer_work_agent :: proc(app: ^App_State, r: ^ui.Renderer, w: f32, y: 
 	m_sm := r.atlas.metrics[.Small]
 	name_x := 12 + m_sm.cell_w + 6
 	col := agent_state_color(ag.state)
-	ui.draw_text(r, 12, y^, ag.state == "idle" ? "○" : "●", col, .Small)
-	ui.draw_text(r, name_x, y^, ag.name, ag.state == "idle" ? ui.COL_OLD_WHITE : ui.COL_FUJI_WHITE, .Small)
+	ui.draw_text(r, 12, y^, ag.state == "looking" ? "○" : "●", col, .Small)
+	ui.draw_text(r, name_x, y^, ag.name, ag.state == "looking" ? ui.COL_OLD_WHITE : ui.COL_FUJI_WHITE, .Small)
 
 	stop_label := "Stop"
 	sw := ui.measure_text(r, stop_label, .Small) + 10
@@ -3542,21 +3553,21 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 	ui.push_clip(r, x + 1, 0, w - 1, h)
 	defer ui.pop_clip(r)
 
-	ordered := ordered_comments(anchors)
+	ordered := ordered_anchors(anchors)
 	cur_idx := -1
 	for a, i in ordered {
-		if app.comments_cache[a.comment].id == app.selected_comment {
+		if app.threads_cache[a.thread].id == app.selected_thread {
 			cur_idx = i
 			break
 		}
 	}
 	if cur_idx < 0 && len(ordered) > 0 {
 		cur_idx = 0
-		app.selected_comment = app.comments_cache[ordered[0].comment].id
+		app.selected_thread = app.threads_cache[ordered[0].thread].id
 		sync_panel_thread_state(app)
-		if app.replies_for != app.selected_comment {
-			app.replies_cache = vault.list_replies(app.db, app.selected_comment, virtual.arena_allocator(&app.cache_arena))
-			app.replies_for = app.selected_comment
+		if app.cards_for != app.selected_thread {
+			app.cards_cache = vault.list_cards(app.db, app.selected_thread, virtual.arena_allocator(&app.cache_arena))
+			app.cards_for = app.selected_thread
 		}
 	}
 
@@ -3597,8 +3608,8 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 	sec, has_sec := cursor_section(app, secs)
 	title := has_sec && len(sec.key) > 0 ? sec.key : app.buf.slug
 	if cur_idx >= 0 {
-		cm_hdr := app.comments_cache[ordered[cur_idx].comment]
-		if len(cm_hdr.section) > 0 do title = cm_hdr.section
+		tv_hdr := app.threads_cache[ordered[cur_idx].thread]
+		if len(tv_hdr.title) > 0 do title = tv_hdr.title
 	}
 	title_chars := max(int((inner - right_reserved) / max(m_sm.cell_w, 1.0)), 8)
 	ui.draw_text(r, x + pad, hdr_ty, truncate(fmt.tprintf("THREADS · %s", title), title_chars), focused ? ui.COL_SPRING_BLUE : ui.COL_CRYSTAL_BLUE, .Small)
@@ -3606,7 +3617,7 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 
 	footer_y := h - m_sm.line_height - 6
 	if cur_idx < 0 {
-		msg := agent.pool_count(&app.pool) > 0 ? "No open threads on this page. Agents comment after you stop editing a section." : "No open threads. Agents are paused (:agents N or + in the explorer)."
+		msg := agent.pool_count(&app.pool) > 0 ? "No open threads on this page. Agents open threads after you stop editing a section." : "No open threads. Agents are paused (:agents N or + in the explorer)."
 		msg_lines := wrap_input_lines(r, msg, inner, .Regular)
 		my := content_top
 		for ln in msg_lines {
@@ -3618,20 +3629,27 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 		return
 	}
 
-	cm := app.comments_cache[ordered[cur_idx].comment]
-	replies: []vault.Reply
-	if app.replies_for == cm.id do replies = app.replies_cache[:]
-	bottom_idx := 1 + len(replies)
+	tv := app.threads_cache[ordered[cur_idx].thread]
+	cards: []vault.Card
+	if app.cards_for == tv.id do cards = app.cards_cache[:]
+	bottom_idx := len(cards)
+	live_idx := -1
+	for c, i in cards do if tv.has_live && c.id == tv.live.id do live_idx = i
+	if app.panel_section_sel < 0 {
+		app.panel_section_sel = live_idx >= 0 ? live_idx : bottom_idx
+		app.panel_scroll_to_sel = true
+	}
 	app.panel_section_sel = clamp(app.panel_section_sel, 0, bottom_idx)
+	app.question_card_idx = -1
 
 	// Collect agents actively working on this thread.
 	working_agents := make([dynamic]vault.Agent_Record, 0, 4, context.temp_allocator)
 	for ag in app.agents_cache {
-		if ag.state != "idle" && ag.comment_id == cm.id {
+		if ag.state != "looking" && ag.thread_id == tv.id {
 			append(&working_agents, ag)
 		}
 	}
-	show_waiting := len(working_agents) == 0 && cm.awaiting_agent
+	show_waiting := len(working_agents) == 0 && tv.awaiting_agent
 
 	// Compute bottom-up heights: footer hint, pinned input box, active agents strip.
 	compose_txt := shared.get_fixed_str(app.compose_buf[:], app.compose_len)
@@ -3654,76 +3672,59 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 	content_bottom := list_bottom - 4
 	CARD_GAP :: f32(8)
 
-	// Measure message sections first so cards anchor to the bottom above the agents strip and input box.
+	// Lay out every card first so the list anchors to the bottom above the agents strip and input box.
 	opt_indent := m.cell_w + 8
 	opt_wrap_w := max(inner - 24 - opt_indent, m.cell_w * 6)
-
-	is_question := cm.kind == "question"
-	body_lines := wrap_input_lines(r, cm.body, inner - 18, .Regular)
-	root_h := m_sm.line_height + m.line_height * f32(max(len(body_lines), 1)) + 14
-	if len(cm.quote) > 0 do root_h += m.line_height + 3
-
-	q_opts: [dynamic]string
-	q_opt_wrapped: [dynamic][]string
-	q_ctx_lines: []string
-	q_ctx_box_h := f32(0)
-	opt_lines := make([dynamic]string, 0, 4, context.temp_allocator)
-
-	if is_question {
-		q_opts = comment_options(cm.options, context.temp_allocator)
-		q_opt_wrapped = make([dynamic][]string, 0, len(q_opts), context.temp_allocator)
-		if len(q_opts) > 0 {
-			root_h += 6
-			for o in q_opts {
-				wlines := wrap_input_lines(r, o, opt_wrap_w, .Regular)
-				append(&q_opt_wrapped, wlines[:])
-				root_h += f32(max(len(wlines), 1)) * m.line_height + 6
-			}
-		}
-		ctx_txt := shared.get_fixed_str(app.question_ctx_buf[:], app.question_ctx_len)
-		q_ctx_lines = wrap_input_lines(r, ctx_txt, inner - 32, .Regular)[:]
-		ctx_vis := clamp(len(q_ctx_lines), 1, 4)
-		q_ctx_box_h = f32(ctx_vis) * m.line_height + 10
-		root_h += q_ctx_box_h + 10
-	} else if cm.kind == "move" && len(strings.trim_space(cm.target_page)) > 0 {
-		target_slug := vault.slugify(cm.target_page, context.temp_allocator)
-		label := vault.page_exists(app.root, target_slug) ? "existing page" : "new page"
-		for ln in wrap_input_lines(r, fmt.tprintf("→ %s: %s.md", label, target_slug), inner - 24, .Regular) {
-			append(&opt_lines, ln)
-		}
-		if len(opt_lines) > 0 do root_h += f32(len(opt_lines)) * m.line_height + 6
-	} else if len(cm.options) > 0 {
-		if cm.kind == "edit" {
-			for raw_ln, idx in strings.split_lines(cm.options, context.temp_allocator) {
-				prefix := idx == 0 ? "→ " : "  "
-				for ln in wrap_input_lines(r, fmt.tprintf("%s%s", prefix, raw_ln), inner - 24, .Regular) {
-					append(&opt_lines, ln)
-				}
-			}
-		} else {
-			opt_num := 1
-			for raw_opt in strings.split_lines(cm.options, context.temp_allocator) {
-				o := strings.trim_space(raw_opt)
-				if len(o) == 0 do continue
-				line := is_text_suggestion(cm.kind) ? fmt.tprintf("%d. → %s", opt_num, o) : fmt.tprintf("%d. %s", opt_num, o)
-				for ln in wrap_input_lines(r, line, inner - 24, .Regular) {
-					append(&opt_lines, ln)
-				}
-				opt_num += 1
-			}
-		}
-		if len(opt_lines) > 0 do root_h += f32(len(opt_lines)) * m.line_height + 6
+	Card_Layout :: struct {
+		body:      []string,
+		extra:     [dynamic]string, // replacement, target, options or answer lines
+		opts:      [dynamic][]string, // interactive answer options of the live question
+		ctx_lines: []string,
+		ctx_box_h: f32,
+		h:         f32,
 	}
-
-	reply_lines := make([][]string, len(replies), context.temp_allocator)
-	reply_heights := make([]f32, len(replies), context.temp_allocator)
-	total_h := root_h
-	for rp, ridx in replies {
-		rp_lines := wrap_input_lines(r, rp.body, inner - 18, .Regular)
-		reply_lines[ridx] = rp_lines[:]
-		rh := m_sm.line_height + m.line_height * f32(max(len(rp_lines), 1)) + 14
-		reply_heights[ridx] = rh
-		total_h += CARD_GAP + rh
+	layouts := make([]Card_Layout, len(cards), context.temp_allocator)
+	total_h := f32(0)
+	for c, ci in cards {
+		lay := &layouts[ci]
+		lay.body = wrap_input_lines(r, c.body, inner - 18, .Regular)[:]
+		lay.extra = make([dynamic]string, 0, 4, context.temp_allocator)
+		h := m_sm.line_height + m.line_height * f32(max(len(lay.body), 1)) + 14
+		if len(c.quote) > 0 && c.kind != "message" do h += m.line_height + 3
+		interactive := c.kind == "question" && c.state == "open" && ci == live_idx
+		switch {
+		case interactive:
+			app.question_card_idx = ci
+			lay.opts = make([dynamic][]string, 0, 4, context.temp_allocator)
+			q_opts := card_options(c.options, context.temp_allocator)
+			if len(q_opts) > 0 do h += 6
+			for o in q_opts {
+				wl := wrap_input_lines(r, o, opt_wrap_w, .Regular)
+				append(&lay.opts, wl[:])
+				h += f32(max(len(wl), 1)) * m.line_height + 6
+			}
+			ctx_txt := shared.get_fixed_str(app.question_ctx_buf[:], app.question_ctx_len)
+			lay.ctx_lines = wrap_input_lines(r, ctx_txt, inner - 32, .Regular)[:]
+			lay.ctx_box_h = f32(clamp(len(lay.ctx_lines), 1, 4)) * m.line_height + 10
+			h += lay.ctx_box_h + 10
+		case c.kind == "edit":
+			for raw_ln, idx in strings.split_lines(c.options, context.temp_allocator) {
+				for ln in wrap_input_lines(r, fmt.tprintf("%s%s", idx == 0 ? "→ " : "  ", raw_ln), inner - 24, .Regular) do append(&lay.extra, ln)
+			}
+		case c.kind == "move":
+			target := vault.slugify(c.target_page, context.temp_allocator)
+			label := vault.page_exists(app.root, target) ? "existing page" : "new page"
+			for ln in wrap_input_lines(r, fmt.tprintf("→ %s: %s.md", label, target), inner - 24, .Regular) do append(&lay.extra, ln)
+		case c.kind == "question" && len(c.answer) > 0:
+			for ln in wrap_input_lines(r, fmt.tprintf("» %s", c.answer), inner - 24, .Regular) do append(&lay.extra, ln)
+		case c.kind != "message" && c.kind != "work" && len(c.options) > 0:
+			for o, oi in card_options(c.options, context.temp_allocator) {
+				for ln in wrap_input_lines(r, fmt.tprintf("%d. %s", oi + 1, o), inner - 24, .Regular) do append(&lay.extra, ln)
+			}
+		}
+		if len(lay.extra) > 0 do h += f32(len(lay.extra)) * m.line_height + 6
+		lay.h = h
+		total_h += h + (ci > 0 ? CARD_GAP : 0)
 	}
 
 	// Bottom-aligned scroll: panel_scroll == 0 pins the newest card to content_bottom;
@@ -3736,19 +3737,10 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 			app.panel_scroll = 0
 		} else if content_bottom > content_top {
 			sel_rel_y0 := f32(0)
-			sel_card_h := root_h
-			if app.panel_section_sel > 0 {
-				sel_rel_y0 = root_h + CARD_GAP
-				for i in 0 ..< min(app.panel_section_sel - 1, len(reply_heights)) {
-					sel_rel_y0 += reply_heights[i] + CARD_GAP
-				}
-				if app.panel_section_sel - 1 < len(reply_heights) {
-					sel_card_h = reply_heights[app.panel_section_sel - 1]
-				}
-			}
+			for i in 0 ..< app.panel_section_sel do sel_rel_y0 += layouts[i].h + CARD_GAP
 			base_y := content_bottom - total_h + app.panel_scroll
 			sel_y0 := base_y + sel_rel_y0
-			sel_y1 := sel_y0 + sel_card_h
+			sel_y1 := sel_y0 + layouts[app.panel_section_sel].h
 			if sel_y0 < content_top {
 				app.panel_scroll += content_top - sel_y0
 			} else if sel_y1 > content_bottom {
@@ -3759,70 +3751,55 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 		app.panel_scroll_to_sel = false
 	}
 
-	// Scrollable message sections for this single thread, anchored to the bottom.
 	ui.push_clip(r, x + 1, clip_top, w - 1, max(list_bottom - clip_top, 0))
 	y := content_bottom - total_h + app.panel_scroll
-
-	// --- Section 0: Root message ---
-	{
-		sign, col := comment_style(cm)
-		accent_col := is_question ? ui.COL_CARP_YELLOW : col
-		is_sel := focused && app.panel_section_sel == 0
+	for c, ci in cards {
+		lay := layouts[ci]
+		card_h := lay.h
+		sign, col := card_style(c)
+		is_live := ci == live_idx
+		waiting := !is_live && vault.is_unresolved(c)
+		is_sel := focused && app.panel_section_sel == ci
 		in_sec := is_sel && (app.panel_mode == .In_Section || app.panel_mode == .Question_Input)
-		card_h := root_h
+		accent := waiting ? ui.with_alpha(col, 0.5) : col
 
 		hit_y0 := max(y, clip_top)
 		hit_y1 := min(y + card_h, list_bottom)
 		if hit_y1 > hit_y0 {
-			append(&app.panel_section_hits, Panel_Section_Hit{section_idx = 0, y0 = hit_y0, y1 = hit_y1})
+			append(&app.panel_section_hits, Panel_Section_Hit{section_idx = ci, y0 = hit_y0, y1 = hit_y1})
 		}
 
-		if is_question {
-			ui.draw_rect(r, x + pad, y, inner, card_h, is_sel ? ui.COL_SUMI3 : ui.COL_SUMI1)
-			ui.draw_rect(r, x + pad, y, inner, card_h, ui.with_alpha(ui.COL_CARP_YELLOW, in_sec ? 0.11 : (is_sel ? 0.08 : 0.05)))
-			ui.draw_rect(r, x + pad, y, 3, card_h, ui.COL_CARP_YELLOW)
-			if is_sel || in_sec {
-				ui.draw_box(r, x + pad, y, inner, card_h, ui.COL_TRANSPARENT, in_sec ? ui.COL_CARP_YELLOW : ui.with_alpha(ui.COL_CARP_YELLOW, 0.55), 1)
-			}
-		} else {
-			ui.draw_rect(r, x + pad, y, inner, card_h, is_sel ? ui.COL_SUMI3 : ui.COL_SUMI1)
-			ui.draw_rect(r, x + pad, y, is_sel ? 3 : 2, card_h, accent_col)
-			if in_sec {
-				ui.draw_box(r, x + pad, y, inner, card_h, ui.COL_TRANSPARENT, accent_col, 1)
-			}
+		ui.draw_rect(r, x + pad, y, inner, card_h, is_sel ? ui.COL_SUMI3 : ui.COL_SUMI1)
+		if is_live do ui.draw_rect(r, x + pad, y, inner, card_h, ui.with_alpha(col, in_sec ? 0.11 : (is_sel ? 0.08 : 0.05)))
+		ui.draw_rect(r, x + pad, y, is_sel || is_live ? 3 : 2, card_h, accent)
+		if in_sec || (is_live && is_sel) {
+			ui.draw_box(r, x + pad, y, inner, card_h, ui.COL_TRANSPARENT, in_sec ? col : ui.with_alpha(col, 0.55), 1)
 		}
 
-		header := fmt.tprintf("%s %s", sign, cm.kind)
-		if cm.kind == "question" && (cm.answered || cm.status == "answered") {
-			header = fmt.tprintf("%s · answered", header)
-		}
-		switch cm.job_status {
-		case "proposed": header = fmt.tprintf("%s · awaiting approval", header)
-		case "queued":   header = fmt.tprintf("%s · queued", header)
-		case "running":  header = fmt.tprintf("%s · in progress", header)
-		case "failed":   header = fmt.tprintf("%s · failed", header)
-		case "stopped":  header = fmt.tprintf("%s · stopped", header)
-		}
-		au := cm.author
+		header := c.kind == "message" ? (c.role == "human" ? "you" : "") : fmt.tprintf("%s %s", sign, c.kind)
+		if st := card_status(c); len(st) > 0 do header = fmt.tprintf("%s · %s", header, st)
+		if waiting do header = fmt.tprintf("%s · waiting", header)
+		au := c.role == "human" ? "You" : c.author
 		au_w := ui.measure_text(r, au, .Small)
 		hdr_chars := max(int((inner - au_w - 24) / max(m_sm.cell_w, 1.0)), 6)
-		ui.draw_text(r, x + pad + 10, y + 6, truncate(header, hdr_chars), accent_col, .Small)
+		ui.draw_text(r, x + pad + 10, y + 6, truncate(header, hdr_chars), accent, .Small)
 		ui.draw_text(r, x + pad + inner - au_w - 8, y + 6, au, ui.COL_FUJI_GRAY, .Small)
 		ly := y + 8 + m_sm.line_height
-		if len(cm.quote) > 0 {
+		if len(c.quote) > 0 && c.kind != "message" {
 			quote_chars := max(int((inner - 20) / max(m.cell_w, 1.0)), 8)
-			ui.draw_text(r, x + pad + 10, ly, truncate(fmt.tprintf("“%s”", cm.quote), quote_chars), ui.with_alpha(accent_col, 0.85), .Regular)
+			ui.draw_text(r, x + pad + 10, ly, truncate(fmt.tprintf("“%s”", c.quote), quote_chars), ui.with_alpha(accent, 0.85), .Regular)
 			ly += m.line_height + 3
 		}
-		for ln in body_lines {
-			ui.draw_text(r, x + pad + 10, ly, ln, ui.COL_FUJI_WHITE, .Regular)
+		body_col := waiting ? ui.COL_FUJI_GRAY : ui.COL_FUJI_WHITE
+		for ln in lay.body {
+			ui.draw_text(r, x + pad + 10, ly, ln, body_col, .Regular)
 			ly += m.line_height
 		}
 
-		if is_question {
-			if len(q_opts) > 0 {
+		if ci == app.question_card_idx {
+			if len(lay.opts) > 0 {
 				ly += 6
-				for wlines, opt_idx in q_opt_wrapped {
+				for wlines, opt_idx in lay.opts {
 					row_h := f32(max(len(wlines), 1)) * m.line_height + 4
 					chosen := opt_idx == app.question_chosen_opt
 					cursor_on := in_sec && app.panel_mode == .In_Section && app.question_item_sel == opt_idx
@@ -3843,81 +3820,43 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 					oy0 := max(ly, clip_top)
 					oy1 := min(ly + row_h, list_bottom)
 					if oy1 > oy0 {
-						append(&app.question_opt_hits, Question_Option_Hit{
-							opt_idx = opt_idx,
-							rect    = {x + pad + 8, oy0, inner - 16, oy1 - oy0},
-						})
+						append(&app.question_opt_hits, Question_Option_Hit{opt_idx = opt_idx, rect = {x + pad + 8, oy0, inner - 16, oy1 - oy0}})
 					}
 					ly += row_h + 2
 				}
 			}
-
-			// Context text input box pinned to the bottom of every question section.
+			// Context text input at the bottom of the question.
 			ly += 4
 			ctx_x := x + pad + 10
 			ctx_w := inner - 20
-			ctx_focused := in_sec && app.question_item_sel == len(q_opts)
+			ctx_focused := in_sec && app.question_item_sel == len(lay.opts)
 			ctx_insert := focused && app.panel_mode == .Question_Input
 			ctx_border := ctx_insert ? ui.COL_SPRING_GREEN : (ctx_focused ? ui.COL_CARP_YELLOW : ui.COL_SUMI4)
-			ui.draw_box(r, ctx_x, ly, ctx_w, q_ctx_box_h, ui.COL_SUMI0, ctx_border, 1)
+			ui.draw_box(r, ctx_x, ly, ctx_w, lay.ctx_box_h, ui.COL_SUMI0, ctx_border, 1)
 			cy0 := max(ly, clip_top)
-			cy1 := min(ly + q_ctx_box_h, list_bottom)
-			if cy1 > cy0 {
-				app.question_ctx_rect = {ctx_x, cy0, ctx_w, cy1 - cy0}
-			}
+			cy1 := min(ly + lay.ctx_box_h, list_bottom)
+			if cy1 > cy0 do app.question_ctx_rect = {ctx_x, cy0, ctx_w, cy1 - cy0}
 			if app.question_ctx_len == 0 && !ctx_insert {
 				ph_txt := ctx_focused ? "Add context… (i to type, Enter to send)" : "Add context…"
 				ph_chars := max(int((ctx_w - 12) / max(m.cell_w, 1.0)), 6)
 				ui.draw_text(r, ctx_x + 6, ly + 5, truncate(ph_txt, ph_chars), ui.COL_FUJI_GRAY, .Regular)
 			} else {
-				cstart := max(len(q_ctx_lines) - 4, 0)
+				cstart := max(len(lay.ctx_lines) - 4, 0)
 				cy := ly + 5
 				last_w := f32(0)
-				for ln in q_ctx_lines[cstart:] {
+				for ln in lay.ctx_lines[cstart:] {
 					last_w = ui.draw_text(r, ctx_x + 6, cy, ln, ui.COL_FUJI_WHITE, .Regular)
 					cy += m.line_height
 				}
-				if ctx_insert {
-					ui.draw_rect(r, ctx_x + 7 + last_w, cy - m.line_height + 1, 2, m.line_height - 2, ui.COL_SPRING_GREEN)
-				}
+				if ctx_insert do ui.draw_rect(r, ctx_x + 7 + last_w, cy - m.line_height + 1, 2, m.line_height - 2, ui.COL_SPRING_GREEN)
 			}
-		} else if len(opt_lines) > 0 {
-			opt_col := is_text_suggestion(cm.kind) ? ui.COL_SPRING_GREEN : ui.COL_CARP_YELLOW
-			for ln in opt_lines {
-				ui.draw_text(r, x + pad + 14, ly + 3, ln, opt_col, .Regular)
+		} else if len(lay.extra) > 0 {
+			extra_col := is_text_card(c.kind) ? ui.COL_SPRING_GREEN : ui.COL_CARP_YELLOW
+			if waiting || (c.kind != "question" && !vault.is_unresolved(c)) do extra_col = ui.with_alpha(extra_col, 0.6)
+			for ln in lay.extra {
+				ui.draw_text(r, x + pad + 14, ly + 3, ln, extra_col, .Regular)
 				ly += m.line_height
 			}
-		}
-
-		y += card_h + CARD_GAP
-	}
-
-	// --- Sections 1..N: Individual reply sections ---
-	for rp, ridx in replies {
-		sec_idx := 1 + ridx
-		is_sel := focused && app.panel_section_sel == sec_idx
-		in_sec := is_sel && app.panel_mode == .In_Section
-		who_col := (rp.role == "human" || rp.role == "answer") ? ui.COL_SPRING_GREEN : ui.COL_SPRING_BLUE
-		who_lbl := rp.role == "answer" ? fmt.tprintf("%s · answer", rp.author) : rp.author
-		rp_lines := reply_lines[ridx]
-		card_h := reply_heights[ridx]
-
-		hit_y0 := max(y, clip_top)
-		hit_y1 := min(y + card_h, list_bottom)
-		if hit_y1 > hit_y0 {
-			append(&app.panel_section_hits, Panel_Section_Hit{section_idx = sec_idx, y0 = hit_y0, y1 = hit_y1})
-		}
-
-		ui.draw_rect(r, x + pad, y, inner, card_h, is_sel ? ui.COL_SUMI3 : ui.COL_SUMI1)
-		ui.draw_rect(r, x + pad, y, is_sel ? 3 : 2, card_h, who_col)
-		if in_sec {
-			ui.draw_box(r, x + pad, y, inner, card_h, ui.COL_TRANSPARENT, who_col, 1)
-		}
-		ui.draw_text(r, x + pad + 10, y + 6, who_lbl, who_col, .Small)
-		ly := y + 8 + m_sm.line_height
-		for ln in rp_lines {
-			ui.draw_text(r, x + pad + 10, ly, ln, ui.COL_FUJI_WHITE, .Regular)
-			ly += m.line_height
 		}
 		y += card_h + CARD_GAP
 	}
@@ -3954,7 +3893,7 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 	lbl := "Reply to thread"
 	lbl_col := ui.COL_FUJI_GRAY
 	if in_bottom {
-		lbl = app.compose_mode == .Answer ? "Answer (agent drafts edit)" : "Reply to thread"
+		lbl = app.compose_mode == .Answer ? "Answer the question" : "Reply to thread"
 		lbl_col = ui.COL_SPRING_GREEN
 	} else if sel_bottom {
 		lbl = "Reply to thread (i to type)"
@@ -3990,31 +3929,35 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 	} else {
 		switch app.panel_mode {
 		case .Sections:
+			hint = "j/k: cards  r: reply  x: dismiss thread  Esc"
 			if app.panel_section_sel == bottom_idx {
-				hint = "i: type reply  k: sections  H/L: thread  Esc"
-			} else if cm.kind == "question" && app.panel_section_sel == 0 {
-				hint = "j/k: sections  i: answer  r: reply  x: dismiss  Esc"
-			} else if cm.kind == "edit" {
-				hint = "j/k: sections  y approve  n reject  a edit  r reply  Esc"
-			} else if cm.kind == "move" {
-				hint = "j/k: sections  y accept move  n reject  r reply  Esc"
-			} else if is_text_suggestion(cm.kind) {
-				hint = "j/k: sections  y/1-9 apply  n/x dismiss  r reply  Esc"
-			} else if vault.is_locked(cm) {
-				hint = "j/k: sections  r reply  Esc  (being worked on)"
-			} else if cm.kind == "work" && (cm.job_status == "failed" || cm.job_status == "stopped") {
-				hint = "j/k: sections  y retry  n/x drop  r reply  Esc"
-			} else if cm.kind == "work" {
-				hint = "j/k: sections  y approve  n/x deny  r reply  Esc"
-			} else {
-				hint = "j/k: sections  i: enter  r: reply  x: dismiss  Esc"
+				hint = "i: type reply  k: cards  H/L: thread  Esc"
+			} else if app.panel_section_sel < len(cards) {
+				c := cards[app.panel_section_sel]
+				switch {
+				case app.panel_section_sel != live_idx && vault.is_unresolved(c):
+					hint = "waiting on an earlier card  j/k: cards  r: reply  Esc"
+				case app.panel_section_sel != live_idx:
+				case c.kind == "question":
+					hint = "i: answer  a: type answer  n: dismiss  r: reply  Esc"
+				case c.kind == "edit":
+					hint = "y: apply  n: reject  r: reply  j/k: cards  Esc"
+				case c.kind == "move":
+					hint = "y: move  n: reject  r: reply  j/k: cards  Esc"
+				case vault.is_locked(c):
+					hint = "being worked on  r: reply  j/k: cards  Esc"
+				case c.kind == "work" && (c.job_status == "failed" || c.job_status == "stopped"):
+					hint = "y: retry  n: drop  r: reply  j/k: cards  Esc"
+				case c.kind == "work":
+					hint = "y: approve  n: deny  r: reply  j/k: cards  Esc"
+				case c.kind == "close":
+					hint = "y: close thread  n: keep open  r: reply  Esc"
+				case vault.is_flag_kind(c.kind):
+					hint = "y: settled  n: dismiss  r: reply  j/k: cards  Esc"
+				}
 			}
 		case .In_Section:
-			if app.panel_section_sel == 0 && cm.kind == "question" {
-				hint = "j/k: answers/context  Space: select  i: type  Enter: send  Esc"
-			} else {
-				hint = "Esc: back to sections"
-			}
+			hint = "j/k: answers/context  Space: select  i: type  Enter: send  Esc"
 		case .Question_Input:
 			hint = "Enter: send answer  Shift+Enter: newline  Esc: normal"
 		case .Bottom_Input:
@@ -4057,7 +4000,7 @@ render_status_bar :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_A
 
 	busy := make([dynamic]string, 0, 4, context.temp_allocator)
 	for ag in app.agents_cache {
-		if ag.state != "idle" do append(&busy, ag.name)
+		if ag.state != "looking" do append(&busy, ag.name)
 	}
 	if len(busy) > 0 {
 		lx += ui.draw_text(r, lx, ty_sm, fmt.tprintf("● %s", strings.join(busy[:], ", ", context.temp_allocator)), ui.COL_SPRING_BLUE, .Small) + 12
@@ -4090,8 +4033,8 @@ render_status_bar :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_A
 	}
 
 	vi, col := editor.cursor_visual_pos(&app.buf)
-	open_n := len(app.comments_cache)
-	right := fmt.tprintf("%s?help  %d:%d", open_n > 0 ? fmt.tprintf("comments:%d  ", open_n) : "", max(vi + 1, 1), col + 1)
+	open_n := len(app.threads_cache)
+	right := fmt.tprintf("%s?help  %d:%d", open_n > 0 ? fmt.tprintf("threads:%d  ", open_n) : "", max(vi + 1, 1), col + 1)
 	rw := ui.measure_text(r, right, .Small)
 	ui.draw_text(r, w - rw - 12, ty_sm, right, open_n > 0 ? ui.COL_SPRING_BLUE : ui.COL_FUJI_GRAY, .Small)
 
@@ -4326,10 +4269,10 @@ render_help_float :: proc(r: ^ui.Renderer, host: ^shared.Host_API) {
 		{"c{w e b 0 $ l c iw aw} C D x", "change / delete"},
 		{"dd  yy  p P  u  Ctrl+r", "line delete / yank / put, undo / redo"},
 		{"```vis + a description", "ask agents for a diagram of it"},
-		{"]c / [c", "next / previous comment"},
+		{"]c / [c", "next / previous thread"},
 		{"Tab  or  <Space>t / <Space>T", "threads panel: focus / toggle"},
-		{"panel: j/k  i  Space  Enter", "sections, focus section, select answer, send"},
-		{"panel: y / n / 1-9 / r / x / H L", "approve / reject / option / reply / dismiss / prev-next thread"},
+		{"panel: j/k  i  Space  Enter", "cards, open a question, select answer, send"},
+		{"panel: y / n / r / x / H L", "accept / reject the live card, reply, dismiss thread, prev-next thread"},
 		{"panel: Ctrl+d / Ctrl+u", "scroll editor while in threads panel"},
 		{"<Space>c", "report a problem"},
 		{"<Space><Space>", "jump to a page or heading"},

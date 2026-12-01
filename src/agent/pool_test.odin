@@ -154,8 +154,8 @@ test_work_agent_summary_and_stop_or_requeue :: proc(t: ^testing.T) {
 	defer vault.close(db)
 
 	jid := vault.enqueue_job(db, "specify", "Specify > Work", "## Work\n", "", "Add stop button", "/repo")
-	cid := vault.add_comment(db, "specify", "Specify > Work", "", "work", "Add stop button", author = "Clara", job_id = jid)
-	testing.expect(t, cid > 0)
+	tid := vault.open_thread(db, "Stop button", "Clara")
+	_ = vault.add_card(db, vault.Card{thread_id = tid, kind = "work", author = "Clara", body = "Add stop button", page = "specify", section = "Specify > Work", job_id = jid})
 
 	claimed, cok := vault.claim_job(db, "Iris", context.temp_allocator)
 	testing.expect(t, cok)
@@ -167,7 +167,7 @@ test_work_agent_summary_and_stop_or_requeue :: proc(t: ^testing.T) {
 	testing.expect(t, rok)
 	testing.expect_value(t, reclaimed.id, jid)
 
-	// Explicit stop (cancel_job == true) marks job stopped and posts a thread reply.
+	// Explicit stop (cancel_job == true) marks job stopped and posts a message on the thread.
 	stop_slot := Work_Slot{name = "Iris", stop_flag = true, cancel_job = true}
 	testing.expect(t, stop_or_requeue_job(&stop_slot, db, reclaimed))
 	_, should_not_claim := vault.claim_job(db, "Owen", context.temp_allocator)
@@ -177,6 +177,7 @@ test_work_agent_summary_and_stop_or_requeue :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(jobs), 1)
 	testing.expect_value(t, jobs[0].status, "stopped")
 
-	replies := vault.list_replies(db, cid, context.temp_allocator)
-	testing.expect_value(t, len(replies), 1)
+	cards := vault.list_cards(db, tid, context.temp_allocator)
+	testing.expect_value(t, len(cards), 2)
+	testing.expect_value(t, cards[1].kind, "message")
 }

@@ -288,9 +288,7 @@ run_agent_structured :: proc(pool: ^Pool, work_dir: string, backend: Agent_Backe
 			"--json-schema", schema_json,
 			"--permission-mode", "plan",
 		)
-		if len(model_override) > 0 {
-			append(&cmd, "--model", model_override)
-		}
+		append_claude_model(&cmd, model_override)
 		stdout_str, stderr_str, exit_code, cancelled, ok = run_cmd_cancelable(work_dir, stop_flag, cmd[:], allocator)
 
 	case .Codex:
@@ -355,9 +353,7 @@ run_agent_work :: proc(pool: ^Pool, backend: Agent_Backend, model_override: stri
 			"-p", prompt,
 			"--dangerously-skip-permissions",
 		)
-		if len(model_override) > 0 {
-			append(&cmd, "--model", model_override)
-		}
+		append_claude_model(&cmd, model_override)
 		stdout_str, stderr_str, exit_code, cancelled, ok = run_cmd_cancelable(wt_path, stop_flag, cmd[:], allocator)
 
 	case .Codex:
@@ -403,7 +399,7 @@ extract_structured_object :: proc(raw_stdout: string, allocator := context.temp_
 				return so, true
 			}
 			// A bare answer in one of Specify's schemas.
-			for key in ([?]string{"comments", "outcome", "reply", "source"}) {
+			for key in ([?]string{"posts", "findings", "outcome", "reply", "close", "replacement", "source"}) {
 				if _, has := root[key]; has do return root, true
 			}
 			for key in ([?]string{"response", "result", "text"}) {
@@ -418,3 +414,13 @@ extract_structured_object :: proc(raw_stdout: string, allocator := context.temp_
 	return extract_json_from_text(trimmed, allocator)
 }
 
+
+// Claude models may carry an effort level: "opus@medium".
+@(private)
+append_claude_model :: proc(cmd: ^[dynamic]string, model: string) {
+	if len(model) == 0 do return
+	name, effort := model, ""
+	if i := strings.index_byte(model, '@'); i >= 0 do name, effort = model[:i], model[i + 1:]
+	if len(name) > 0 do append(cmd, "--model", name)
+	if len(effort) > 0 do append(cmd, "--effort", effort)
+}

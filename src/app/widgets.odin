@@ -823,7 +823,7 @@ render_usage_float :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_
 		// Overlay live active agent count from agents_cache so active runs show immediately
 		live_active: i32 = 0
 		for ag in app.agents_cache {
-			if ag.state != "idle" && agent_provider_name(ag.model) == name {
+			if ag.state != "looking" && agent_provider_name(ag.model) == name {
 				live_active += 1
 			}
 		}
