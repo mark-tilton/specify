@@ -521,3 +521,63 @@ test_settle_text_card_with_context :: proc(t: ^testing.T) {
 	v2, _ := get_thread_view(db, tid2, context.temp_allocator)
 	testing.expect(t, !v2.awaiting_agent)
 }
+
+@(test)
+test_card_options_with_edits :: proc(t: ^testing.T) {
+	root := temp_root(t)
+	defer os.remove_all(root)
+	db, ok := open(state_db_path(root, context.temp_allocator))
+	testing.expect(t, ok)
+	defer close(db)
+
+	// Plain options stay newline-separated and parse back without edits.
+	plain := encode_card_options({
+		{label = "Option A"},
+		{label = "Option B"},
+	}, context.temp_allocator)
+	testing.expect_value(t, plain, "Option A\nOption B")
+	parsed_plain := parse_card_options(plain, context.temp_allocator)
+	testing.expect_value(t, len(parsed_plain), 2)
+	testing.expect_value(t, parsed_plain[0].label, "Option A")
+	testing.expect_value(t, parsed_plain[0].quote, "")
+	testing.expect_value(t, parsed_plain[0].replacement, "")
+
+	// Plain lines starting with '[' fall back cleanly instead of failing JSON parse.
+	bracketed := parse_card_options("[t / ]t\n[c / ]c", context.temp_allocator)
+	testing.expect_value(t, len(bracketed), 2)
+	testing.expect_value(t, bracketed[0].label, "[t / ]t")
+	testing.expect_value(t, bracketed[1].label, "[c / ]c")
+
+	// Options with quote/replacement round-trip through SQLite card storage.
+	encoded := encode_card_options({
+		{label = "Cards have types", quote = "Threads have a type.", replacement = "Cards have types."},
+		{label = "Append clarification", quote = "", replacement = "Line 1\nLine 2"},
+		{label = "Keep as is", quote = "Threads have a type.", replacement = "Threads have a type."},
+	}, context.temp_allocator)
+	tid := open_thread(db, "Typed cards", "Clara")
+	qid := add_card(db, Card{
+		thread_id = tid,
+		kind      = "question",
+		author    = "Clara",
+		body      = "How should types live?",
+		options   = encoded,
+		page      = "spec",
+		section   = "Spec > Threads",
+		quote     = "Threads have a type.",
+		wave      = 1,
+	})
+	c, found := get_card(db, qid, context.temp_allocator)
+	testing.expect(t, found)
+	opts := parse_card_options(c.options, context.temp_allocator)
+	testing.expect_value(t, len(opts), 3)
+	testing.expect_value(t, opts[0].label, "Cards have types")
+	testing.expect_value(t, opts[0].quote, "Threads have a type.")
+	testing.expect_value(t, opts[0].replacement, "Cards have types.")
+	testing.expect_value(t, opts[1].label, "Append clarification")
+	testing.expect_value(t, opts[1].quote, "")
+	testing.expect_value(t, opts[1].replacement, "Line 1\nLine 2")
+	// No-op edit (replacement == quote) is normalized to no edit.
+	testing.expect_value(t, opts[2].label, "Keep as is")
+	testing.expect_value(t, opts[2].quote, "")
+	testing.expect_value(t, opts[2].replacement, "")
+}

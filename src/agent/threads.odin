@@ -15,13 +15,22 @@ import vault "specify:vault"
 // coordinate through notes: one never posts into another's thread, it sends the
 // owner a note that the owner works in or declines.
 
+OPTION_ITEMS_SCHEMA :: `{ "type": "array", "items": {
+          "type": "object", "additionalProperties": false,
+          "required": ["label", "quote", "replacement"],
+          "properties": {
+            "label": { "type": "string" },
+            "quote": { "type": "string" },
+            "replacement": { "type": "string" }
+          } } }`
+
 // The fields every posted card shares in the agents' JSON.
 CARD_ITEM_PROPS :: `
         "round": { "type": "integer" },
         "kind": { "type": "string", "enum": ["message", "question", "edit", "move", "work", "contradiction", "disagreement", "suggestion"] },
         "quote": { "type": "string" },
         "body": { "type": "string" },
-        "options": { "type": "array", "items": { "type": "string" } },
+        "options": ` + OPTION_ITEMS_SCHEMA + `,
         "from_request": { "type": "boolean" },
         "target_page": { "type": "string" },
         "target_content": { "type": "string" }`
@@ -47,9 +56,11 @@ SEND_SCHEMA :: `"send": { "type": "array", "items": {
 // What each card kind means and how rounds work, shared by every prompt that posts cards.
 CARD_GUIDE :: "Cards are what a thread is made of. Each has its own kind:\n" +
 	"- `message`: something worth saying that asks nothing of the user: an answer to their question, context, a duplicate elsewhere.\n" +
-	"- `question`: the text leaves open a decision that would change the code, and reasonable readings diverge. Offer natural `options`.\n" +
+	"- `question`: the text leaves open a decision that would change the code, and reasonable readings diverge. Offer natural `options`: each has a short `label`, " +
+	"and when the choice corresponds to a spec edit, its own `quote` (exact text replaced, or \"\" to append to the section) and `replacement` so hovering it previews the diff " +
+	"(leave `quote` and `replacement` \"\" when the option has no edit).\n" +
 	"- `edit`: a concrete rewrite of the user's text for them to accept or reject: `quote` is the exact text replaced (empty appends to the section), " +
-	"`options` holds exactly one replacement, `body` says in one sentence what changes. Use it for typos, inconsistent punctuation, clearer wording " +
+	"`options` holds one item with `replacement` set to the new text (`label` and `quote` \"\"), `body` says in one sentence what changes. Use it for typos, inconsistent punctuation, clearer wording " +
 	"and for recording a settled answer as a statement.\n" +
 	"- `move`: move a self-contained section to a new or existing page: `quote` is the exact section text, `target_page` the destination slug, " +
 	"`target_content` the full Markdown the target page will have, `options` empty.\n" +
@@ -57,7 +68,7 @@ CARD_GUIDE :: "Cards are what a thread is made of. Each has its own kind:\n" +
 	"a mismatch is work, never a question about whether they meant it. Set `from_request` when the text is a request rather than a statement.\n" +
 	"- `contradiction`: two statements in the pages can't both hold.\n" +
 	"- `disagreement`: a change goes against the spirit of the spec or sacrifices elegance; explain the tradeoff.\n" +
-	"- `suggestion`: a design idea the user should weigh; offer alternatives in `options` when helpful.\n" +
+	"- `suggestion`: a design idea the user should weigh; offer alternatives in `options` (with `label`, and optional `quote`/`replacement` to preview each edit) when helpful.\n" +
 	"`quote` is exact text from the section the card is about (empty for the whole section). Leave unused strings \"\" and arrays [].\n\n" +
 	"You plan cards in rounds. Round 1 is what the user can act on now: every card in it at once, in any order. Once all of it is resolved, " +
 	"you get a turn and round 2 opens. Put a card in a later round when it depends on how the user responds to an earlier one, " +
@@ -85,7 +96,21 @@ card_line :: proc(sb: ^strings.Builder, c: vault.Card, base: int) {
 	case "move":
 		fmt.sbprintf(sb, "    to page `%s`\n", c.target_page)
 	case "question", "suggestion", "disagreement", "contradiction":
-		if len(c.options) > 0 do fmt.sbprintf(sb, "    options: %s\n", strings.join(strings.split_lines(c.options, context.temp_allocator), " | ", context.temp_allocator))
+		opts := vault.parse_card_options(c.options, context.temp_allocator)
+		if len(opts) > 0 {
+			strings.write_string(sb, "    options:\n")
+			for o in opts {
+				if len(o.replacement) > 0 {
+					if len(o.quote) > 0 {
+						fmt.sbprintf(sb, "      - %s (replaces \"%s\" with \"%s\")\n", o.label, o.quote, o.replacement)
+					} else {
+						fmt.sbprintf(sb, "      - %s (appends \"%s\")\n", o.label, o.replacement)
+					}
+				} else {
+					fmt.sbprintf(sb, "      - %s\n", o.label)
+				}
+			}
+		}
 	}
 	if len(c.answer) > 0 {
 		label := (c.kind == "edit" || c.kind == "move") ? "user's note" : "user's answer"
@@ -160,22 +185,73 @@ write_linked_sections :: proc(sb: ^strings.Builder, p: ^Pool, links: []vault.Lin
 Card_Post :: struct {
 	kind, quote, body, options, target_page, target_content: string,
 	first_option:                                            string,
+	option_items:                                            []vault.Card_Option,
 	from_request:                                            bool,
 	round:                                                   int,
 }
 
 @(private)
+parse_option_items :: proc(val: json.Value) -> []vault.Card_Option {
+	arr, ok := val.(json.Array)
+	if !ok || len(arr) == 0 do return nil
+	out := make([dynamic]vault.Card_Option, 0, len(arr), context.temp_allocator)
+	for item in arr {
+		switch v in item {
+		case json.String:
+			s := strings.trim_space(v)
+			if len(s) > 0 do append(&out, vault.Card_Option{label = s})
+		case json.Object:
+			lbl := json_str(v, "label")
+			q := json_str(v, "quote")
+			rep := json_str(v, "replacement")
+			if len(lbl) > 0 || len(rep) > 0 {
+				append(&out, vault.Card_Option{label = lbl, quote = q, replacement = rep})
+			}
+		case json.Null, json.Integer, json.Float, json.Boolean, json.Array:
+		}
+	}
+	return out[:]
+}
+
+@(private)
+first_edit_option :: proc(items: []vault.Card_Option) -> string {
+	if len(items) == 0 do return ""
+	if len(items[0].replacement) > 0 do return items[0].replacement
+	return items[0].label
+}
+
+@(private)
+encode_validated_options :: proc(items: []vault.Card_Option, sec_text: string) -> string {
+	if len(items) == 0 do return ""
+	out := make([dynamic]vault.Card_Option, 0, len(items), context.temp_allocator)
+	for item in items {
+		o := item
+		if len(o.label) == 0 do continue
+		if len(o.quote) > 0 && !strings.contains(sec_text, o.quote) {
+			o.quote = ""
+			o.replacement = ""
+		}
+		if len(o.replacement) == 0 || o.replacement == o.quote {
+			o.quote = ""
+			o.replacement = ""
+		}
+		append(&out, o)
+	}
+	return vault.encode_card_options(out[:], context.temp_allocator)
+}
+
+@(private)
 parse_card_post :: proc(c: json.Object) -> Card_Post {
+	items := parse_option_items(c["options"])
 	post := Card_Post{
 		kind           = json_str(c, "kind"),
 		quote          = json_str(c, "quote"),
 		body           = json_str(c, "body"),
-		options        = json_strs(c, "options"),
+		options        = vault.encode_card_options(items, context.temp_allocator),
+		first_option   = first_edit_option(items),
+		option_items   = items,
 		target_page    = json_str(c, "target_page"),
 		target_content = json_str(c, "target_content"),
-	}
-	if arr, ok := c["options"].(json.Array); ok && len(arr) > 0 {
-		post.first_option = strings.trim_space(arr[0].(json.String) or_else "")
 	}
 	post.from_request, _ = c["from_request"].(json.Boolean)
 	if r, ok := json_int(c["round"]); ok do post.round = int(r)
@@ -240,6 +316,9 @@ post_card :: proc(db: ^vault.DB, ctx: Post_Context, thread_id: i64, slug, sec_ke
 			report_id = ctx.report_id, status = ctx.auto_start ? "queued" : "proposed", request_quote = post.from_request ? quote : "")
 	case:
 		if len(body) == 0 do return 0
+		if len(post.option_items) > 0 {
+			c.options = encode_validated_options(post.option_items, sec_text)
+		}
 	}
 	return vault.add_card(db, c)
 }
@@ -260,7 +339,7 @@ post_items :: proc(db: ^vault.DB, ctx: Post_Context, thread_id: i64, items: json
 
 // Applies revisions to the thread's cards that are still open for revision.
 @(private)
-apply_revisions :: proc(db: ^vault.DB, thread_id: i64, base: int, items: json.Value) {
+apply_revisions :: proc(p: ^Pool, db: ^vault.DB, thread_id: i64, base: int, items: json.Value) {
 	arr, ok := items.(json.Array)
 	if !ok do return
 	for v in arr {
@@ -275,8 +354,17 @@ apply_revisions :: proc(db: ^vault.DB, thread_id: i64, base: int, items: json.Va
 		quote := json_str(r, "quote")
 		if len(quote) == 0 do quote = c.quote
 		options := c.options
-		if arr2, has := r["options"].(json.Array); has && len(arr2) > 0 {
-			options = c.kind == "edit" ? strings.trim_space(arr2[0].(json.String) or_else "") : json_strs(r, "options")
+		if opt_items := parse_option_items(r["options"]); len(opt_items) > 0 {
+			if c.kind == "edit" {
+				options = first_edit_option(opt_items)
+			} else {
+				sec_text := ""
+				if text, rok := vault.read_page(p.root, c.page, context.temp_allocator); rok {
+					secs := vault.parse_sections(text, context.temp_allocator)
+					if si := vault.find_section(secs[:], c.section); si >= 0 do sec_text = text[secs[si].start:secs[si].end]
+				}
+				options = len(sec_text) > 0 ? encode_validated_options(opt_items, sec_text) : vault.encode_card_options(opt_items, context.temp_allocator)
+			}
 		}
 		if c.kind == "edit" && (len(options) == 0 || options == quote) do continue
 		wave := 0
@@ -535,7 +623,7 @@ TURN_SCHEMA :: `{
         "round": { "type": "integer" },
         "quote": { "type": "string" },
         "body": { "type": "string" },
-        "options": { "type": "array", "items": { "type": "string" } }
+        "options": ` + OPTION_ITEMS_SCHEMA + `
       } } },
     "withdraw": { "type": "array", "items": { "type": "integer" } },
     "received": { "type": "array", "items": {
@@ -633,7 +721,7 @@ apply_turn :: proc(p: ^Pool, db: ^vault.DB, author: string, v: vault.Thread_View
 		vault.add_card(db, vault.Card{thread_id = v.id, kind = "message", author = author, body = reply})
 	}
 	if title := json_str(obj, "title"); len(title) > 0 do vault.set_thread_title(db, v.id, title)
-	apply_revisions(db, v.id, base, obj["revise"])
+	apply_revisions(p, db, v.id, base, obj["revise"])
 	if arr, ok := obj["withdraw"].(json.Array); ok {
 		for x in arr {
 			id, id_ok := json_int(x)

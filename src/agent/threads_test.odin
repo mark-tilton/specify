@@ -245,3 +245,81 @@ free_handed_names :: proc(p: ^Pool) {
 	for k in p.handed_names do delete(k)
 	delete(p.handed_names)
 }
+
+@(test)
+test_question_option_edits :: proc(t: ^testing.T) {
+	root, db := threads_fixture(t)
+	defer os.remove_all(root)
+	defer vault.close(db)
+	p := Pool{root = root}
+
+	tid, _ := apply_scout(&p, db, "Clara", jobj(`{
+		"decision": "open", "adopt": 0, "title": "Option edits", "summary": "", "target_repo": "",
+		"posts": [
+			{
+				"page": "spec", "section": "Spec > Threads", "round": 1, "kind": "question",
+				"quote": "Threads have a type.", "body": "How should types work?",
+				"options": [
+					{"label": "Cards have types", "quote": "Threads have a type.", "replacement": "Cards have a type."},
+					{"label": "Append detail", "quote": "", "replacement": "Each card carries its own type."},
+					{"label": "Bad quote", "quote": "not in the section", "replacement": "Should be stripped."},
+					{"label": "Leave as is", "quote": "", "replacement": ""}
+				],
+				"from_request": false, "target_page": "", "target_content": ""
+			},
+			{
+				"page": "spec", "section": "Spec > Threads", "round": 1, "kind": "edit",
+				"quote": "Answers can change it.", "body": "Tighten",
+				"options": [{"label": "", "quote": "", "replacement": "Answers settle it."}],
+				"from_request": false, "target_page": "", "target_content": ""
+			}
+		],
+		"send": [], "retire": []
+	}`))
+	testing.expect(t, tid > 0)
+	cards := vault.list_cards(db, tid, context.temp_allocator)
+	testing.expect_value(t, len(cards), 2)
+
+	// Question card preserves valid option edits and strips unanchored option quotes.
+	q := cards[0]
+	opts := vault.parse_card_options(q.options, context.temp_allocator)
+	testing.expect_value(t, len(opts), 4)
+	testing.expect_value(t, opts[0].label, "Cards have types")
+	testing.expect_value(t, opts[0].quote, "Threads have a type.")
+	testing.expect_value(t, opts[0].replacement, "Cards have a type.")
+	testing.expect_value(t, opts[1].label, "Append detail")
+	testing.expect_value(t, opts[1].quote, "")
+	testing.expect_value(t, opts[1].replacement, "Each card carries its own type.")
+	testing.expect_value(t, opts[2].label, "Bad quote")
+	testing.expect_value(t, opts[2].quote, "")
+	testing.expect_value(t, opts[2].replacement, "")
+	testing.expect_value(t, opts[3].label, "Leave as is")
+	testing.expect_value(t, opts[3].quote, "")
+	testing.expect_value(t, opts[3].replacement, "")
+
+	// Edit card extracts replacement from object option.
+	testing.expect_value(t, cards[1].kind, "edit")
+	testing.expect_value(t, cards[1].options, "Answers settle it.")
+
+	// card_line renders option edits into the agent's prompt context.
+	sb := strings.builder_make(context.temp_allocator)
+	card_line(&sb, q, 1)
+	rendered := strings.to_string(sb)
+	testing.expect(t, strings.contains(rendered, "Cards have types (replaces \"Threads have a type.\" with \"Cards have a type.\")"))
+	testing.expect(t, strings.contains(rendered, "Append detail (appends \"Each card carries its own type.\")"))
+
+	// Revising a question card updates option edits and validates quotes.
+	v, _ := vault.get_thread_view(db, tid, context.temp_allocator)
+	apply_turn(&p, db, "Clara", v, {}, turn_json(strings.concatenate({`, "revise": [{
+		"card": `, fmt.tprint(q.id), `, "round": 0, "quote": "", "body": "",
+		"options": [
+			{"label": "Updated", "quote": "Answers can change it.", "replacement": "Answers decide it."}
+		]
+	}]`}, context.temp_allocator)))
+	q2, _ := vault.get_card(db, q.id, context.temp_allocator)
+	opts2 := vault.parse_card_options(q2.options, context.temp_allocator)
+	testing.expect_value(t, len(opts2), 1)
+	testing.expect_value(t, opts2[0].label, "Updated")
+	testing.expect_value(t, opts2[0].quote, "Answers can change it.")
+	testing.expect_value(t, opts2[0].replacement, "Answers decide it.")
+}

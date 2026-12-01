@@ -204,6 +204,7 @@ App_State :: struct {
 	panel_scroll_to_sel:      bool,
 	question_item_sel:        int,
 	question_chosen_opt:      int,
+	question_hover_opt:       int,
 	question_ctx_buf:         [2048]u8,
 	question_ctx_len:         i32,
 	last_spinner_tick:        i64,
@@ -307,6 +308,7 @@ app_init :: proc "c" (host: ^shared.Host_API) -> rawptr {
 	_ = virtual.arena_init_growing(&app.global_search_arena)
 	app.panel_w = ui.AUX_W
 	app.question_chosen_opt = -1
+	app.question_hover_opt = -1
 	app.cursor_resize_ew = sdl.CreateSystemCursor(.EW_RESIZE)
 
 	agent.pool_start(&app.pool, app.root, shared.get_fixed_str(host.shader_dir[:], host.shader_dir_len))
@@ -801,25 +803,13 @@ is_text_card :: proc(kind: string) -> bool {
 	return kind == "edit" || kind == "move"
 }
 
-@(private)
-card_options :: proc(options: string, allocator := context.temp_allocator) -> [dynamic]string {
-	out := make([dynamic]string, 0, 4, allocator)
-	if len(options) == 0 do return out
-	for line in strings.split_lines(options, allocator) {
-		opt := strings.trim_space(line)
-		if len(opt) == 0 do continue
-		append(&out, opt)
-	}
-	return out
-}
-
 // Whether a card works like a question (selectable options + context box + stored answer):
 // all questions, and suggestions with two or more options.
 @(private)
 is_choice_card :: proc(c: vault.Card) -> bool {
 	if c.kind == "question" do return true
 	if c.kind == "suggestion" {
-		return len(card_options(c.options, context.temp_allocator)) >= 2
+		return len(vault.parse_card_options(c.options, context.temp_allocator)) >= 2
 	}
 	return false
 }
@@ -841,17 +831,56 @@ card_actionable :: proc(v: vault.Thread_View, c: vault.Card) -> bool {
 	return vault.needs_user(c) && c.wave == v.wave
 }
 
-// The edit or move whose diff the editor shows: the focused one, else the first waiting on the user.
+// The option index currently hovered or focused on a live choice card, or -1.
+@(private)
+previewed_option_idx :: proc(app: ^App_State, opt_count: int) -> int {
+	if opt_count <= 0 do return -1
+	if app.question_hover_opt >= 0 && app.question_hover_opt < opt_count {
+		return app.question_hover_opt
+	}
+	if app.focus == .Panel {
+		if app.panel_mode == .In_Section && app.question_item_sel >= 0 && app.question_item_sel < opt_count {
+			return app.question_item_sel
+		}
+		if app.question_chosen_opt >= 0 && app.question_chosen_opt < opt_count {
+			return app.question_chosen_opt
+		}
+	}
+	return -1
+}
+
+// The card whose inline diff the editor shows: a hovered/focused option edit on a live
+// choice card, a pending edit/move card, or the first pending edit/move waiting on the user.
 @(private)
 preview_card :: proc(app: ^App_State) -> (vault.Card, bool) {
-	if c, ok := focused_card(app); ok && is_text_card(c.kind) && c.state == "pending" do return c, true
-	if v, _, ok := thread_by_id(app, app.selected_thread); ok && v.needs_you > 0 && is_text_card(v.first.kind) do return v.first, true
+	if c, ok := focused_card(app); ok {
+		if is_choice_card(c) {
+			if v, _, vok := thread_by_id(app, app.selected_thread); vok && card_actionable(v, c) {
+				opts := vault.parse_card_options(c.options, context.temp_allocator)
+				if idx := previewed_option_idx(app, len(opts)); idx >= 0 {
+					opt := opts[idx]
+					if len(strings.trim_space(opt.replacement)) > 0 {
+						pc := c
+						pc.kind = "edit"
+						pc.quote = opt.quote
+						pc.options = opt.replacement
+						return pc, true
+					}
+					return {}, false
+				}
+			}
+		}
+		if app.focus == .Panel && is_text_card(c.kind) && c.state == "pending" do return c, true
+	}
+	if app.focus == .Panel {
+		if v, _, ok := thread_by_id(app, app.selected_thread); ok && v.needs_you > 0 && is_text_card(v.first.kind) do return v.first, true
+	}
 	return {}, false
 }
 
 @(private)
 active_diff_preview :: proc(app: ^App_State, r: ^ui.Renderer, pane_w, pane_h: f32, text: string, anchors: []Anchor) -> (Active_Diff_Preview, bool) {
-	if !app.panel_open || app.focus != .Panel do return {}, false
+	if !app.panel_open || app.buf.mode == .Insert || (app.focus != .Panel && app.question_hover_opt < 0) do return {}, false
 	cm, ok := preview_card(app)
 	if !ok || cm.page != app.buf.slug do return {}, false
 	opts := make([dynamic]string, 0, 1, context.temp_allocator)
@@ -1166,6 +1195,7 @@ dismiss_thread :: proc(app: ^App_State, id: i64) {
 reset_card_input :: proc(app: ^App_State) {
 	app.question_item_sel = 0
 	app.question_chosen_opt = -1
+	app.question_hover_opt = -1
 	app.question_ctx_len = 0
 }
 
@@ -1218,14 +1248,14 @@ has_active_thread_agents :: proc(app: ^App_State) -> bool {
 
 @(private)
 submit_question_box :: proc(app: ^App_State, cm: vault.Card) {
-	opts := card_options(cm.options, context.temp_allocator)
+	opts := vault.parse_card_options(cm.options, context.temp_allocator)
 	ctx := strings.trim_space(shared.get_fixed_str(app.question_ctx_buf[:], app.question_ctx_len))
 	has_chosen := app.question_chosen_opt >= 0 && app.question_chosen_opt < len(opts)
 	answer := ""
 	if has_chosen && len(ctx) > 0 {
-		answer = fmt.tprintf("%s\n\n%s", opts[app.question_chosen_opt], ctx)
+		answer = fmt.tprintf("%s\n\n%s", opts[app.question_chosen_opt].label, ctx)
 	} else if has_chosen {
-		answer = opts[app.question_chosen_opt]
+		answer = opts[app.question_chosen_opt].label
 	} else if len(ctx) > 0 {
 		answer = ctx
 	}
@@ -1236,6 +1266,7 @@ submit_question_box :: proc(app: ^App_State, cm: vault.Card) {
 	vault.answer_question(app.db, cm.id, answer)
 	set_toast(app, "answered")
 	app.question_chosen_opt = -1
+	app.question_hover_opt = -1
 	app.question_ctx_len = 0
 	app.panel_mode = .Sections
 	app.panel_scroll = 0
@@ -1281,8 +1312,8 @@ submit_compose :: proc(app: ^App_State, as_reply: bool) {
 	if !as_reply && has_q {
 		answer := txt
 		if n, is_num := strconv.parse_int(txt); is_num {
-			opts := card_options(q.options, context.temp_allocator)
-			if n >= 1 && n <= len(opts) do answer = opts[n - 1]
+			opts := vault.parse_card_options(q.options, context.temp_allocator)
+			if n >= 1 && n <= len(opts) do answer = opts[n - 1].label
 		}
 		vault.answer_question(app.db, q.id, answer)
 		set_toast(app, "answered")
@@ -1579,6 +1610,10 @@ app_event :: proc "c" (state: rawptr, host: ^shared.Host_API, event: ^sdl.Event)
 		}
 
 	case .WINDOW_FOCUS_LOST:
+		if app.question_hover_opt >= 0 {
+			app.question_hover_opt = -1
+			host.needs_redraw = true
+		}
 		if app.panel_resizing || app.panel_resize_hover {
 			stop_panel_resize(app)
 			host.needs_redraw = true
@@ -1603,6 +1638,25 @@ app_event :: proc "c" (state: rawptr, host: ^shared.Host_API, event: ^sdl.Event)
 			if hover != app.panel_resize_hover {
 				app.panel_resize_hover = hover
 				update_resize_cursor(app)
+				host.needs_redraw = true
+			}
+			opt_hover := -1
+			if app.panel_open && !hover {
+				for opt in app.question_opt_hits {
+					if point_in_rect(mx, my, opt.rect) {
+						opt_hover = opt.opt_idx
+						break
+					}
+				}
+			}
+			if opt_hover != app.question_hover_opt {
+				app.question_hover_opt = opt_hover
+				if opt_hover >= 0 && app.question_card_idx >= 0 && app.question_card_idx < panel_card_count(app) {
+					opts := vault.parse_card_options(app.cards_cache[app.question_card_idx].options, context.temp_allocator)
+					if opt_hover < len(opts) && len(strings.trim_space(opts[opt_hover].replacement)) > 0 {
+						center_highlighted_card(app, host)
+					}
+				}
 				host.needs_redraw = true
 			}
 		}
@@ -1722,13 +1776,13 @@ app_event :: proc "c" (state: rawptr, host: ^shared.Host_API, event: ^sdl.Event)
 						app.panel_mode = .In_Section
 						app.question_item_sel = opt.opt_idx
 						app.question_chosen_opt = app.question_chosen_opt == opt.opt_idx ? -1 : opt.opt_idx
-						if !was_focused || app.panel_section_sel != prev_sel do center_highlighted_card(app, host)
+						center_highlighted_card(app, host)
 						return
 					}
 				}
 				if point_in_rect(mx, my, app.question_ctx_rect) {
 					app.panel_section_sel = app.question_card_idx
-					app.question_item_sel = is_choice_card(cm) ? len(card_options(cm.options, context.temp_allocator)) : 0
+					app.question_item_sel = is_choice_card(cm) ? len(vault.parse_card_options(cm.options, context.temp_allocator)) : 0
 					app.panel_mode = .Question_Input
 					if !was_focused || app.panel_section_sel != prev_sel do center_highlighted_card(app, host)
 					return
@@ -2088,18 +2142,26 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 			v, _, has_v := thread_by_id(app, app.selected_thread)
 			cm, has_cm := focused_card(app)
 			if has_v && has_cm && is_choice_card(cm) && card_actionable(v, cm) {
-				opts := card_options(cm.options, context.temp_allocator)
+				opts := vault.parse_card_options(cm.options, context.temp_allocator)
 				ctx_idx := len(opts)
 				app.question_item_sel = clamp(app.question_item_sel, 0, ctx_idx)
 				switch key {
 				case sdl.K_ESCAPE:
 					app.panel_mode = .Sections
+					app.question_hover_opt = -1
+					center_highlighted_card(app, host)
 				case sdl.K_J, sdl.K_DOWN:
+					prev := app.question_item_sel
 					app.question_item_sel = min(app.question_item_sel + 1, ctx_idx)
+					app.question_hover_opt = -1
 					app.panel_scroll_to_sel = true
+					if app.question_item_sel != prev do center_highlighted_card(app, host)
 				case sdl.K_K, sdl.K_UP:
+					prev := app.question_item_sel
 					app.question_item_sel = max(app.question_item_sel - 1, 0)
+					app.question_hover_opt = -1
 					app.panel_scroll_to_sel = true
+					if app.question_item_sel != prev do center_highlighted_card(app, host)
 				case sdl.K_SPACE:
 					if app.question_item_sel < len(opts) {
 						app.question_chosen_opt = app.question_chosen_opt == app.question_item_sel ? -1 : app.question_item_sel
@@ -2164,8 +2226,10 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 						if is_choice_card(c) {
 							app.panel_mode = .In_Section
 							app.panel_scroll_to_sel = true
-							opts := card_options(c.options, context.temp_allocator)
+							opts := vault.parse_card_options(c.options, context.temp_allocator)
 							app.question_item_sel = clamp(app.question_item_sel, 0, len(opts))
+							app.question_hover_opt = -1
+							center_highlighted_card(app, host)
 						} else if is_text_card(c.kind) {
 							app.panel_mode = .Question_Input
 							app.panel_scroll_to_sel = true
@@ -3950,10 +4014,10 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 		switch {
 		case live_choice:
 			lay.opts = make([dynamic][]string, 0, 4, context.temp_allocator)
-			q_opts := card_options(c.options, context.temp_allocator)
+			q_opts := vault.parse_card_options(c.options, context.temp_allocator)
 			if len(q_opts) > 0 do h += 6
 			for o in q_opts {
-				wl := wrap_input_lines(r, o, opt_wrap_w, .Regular)
+				wl := wrap_input_lines(r, o.label, opt_wrap_w, .Regular)
 				append(&lay.opts, wl[:])
 				h += f32(max(len(wl), 1)) * m.line_height + 6
 			}
@@ -3968,8 +4032,8 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 		case is_choice_card(c) && len(c.answer) > 0:
 			for ln in wrap_input_lines(r, fmt.tprintf("» %s", c.answer), inner - 24, .Regular) do append(&lay.extra, ln)
 		case c.kind != "message" && c.kind != "work" && len(c.options) > 0:
-			for o, oi in card_options(c.options, context.temp_allocator) {
-				for ln in wrap_input_lines(r, fmt.tprintf("%d. %s", oi + 1, o), inner - 24, .Regular) do append(&lay.extra, ln)
+			for o, oi in vault.parse_card_options(c.options, context.temp_allocator) {
+				for ln in wrap_input_lines(r, fmt.tprintf("%d. %s", oi + 1, o.label), inner - 24, .Regular) do append(&lay.extra, ln)
 			}
 		}
 		if len(lay.extra) > 0 do h += f32(len(lay.extra)) * m.line_height + 6
@@ -4096,15 +4160,18 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 					row_h := f32(max(len(wlines), 1)) * m.line_height + 4
 					chosen := opt_idx == app.question_chosen_opt
 					cursor_on := in_sec && app.panel_mode == .In_Section && app.question_item_sel == opt_idx
+					hovered := opt_idx == app.question_hover_opt
 					if cursor_on {
 						ui.draw_rect(r, x + pad + 8, ly, inner - 16, row_h, ui.COL_SUMI5)
+					} else if hovered {
+						ui.draw_rect(r, x + pad + 8, ly, inner - 16, row_h, ui.COL_SUMI4)
 					} else if chosen {
 						ui.draw_rect(r, x + pad + 8, ly, inner - 16, row_h, ui.with_alpha(col, 0.14))
 					}
 					marker := chosen ? "●" : "○"
-					marker_col := chosen ? col : (cursor_on ? ui.COL_FUJI_WHITE : ui.COL_FUJI_GRAY)
+					marker_col := chosen ? col : ((cursor_on || hovered) ? ui.COL_FUJI_WHITE : ui.COL_FUJI_GRAY)
 					ui.draw_text(r, x + pad + 13, ly + 2, marker, marker_col, .Regular)
-					txt_col := chosen ? col : (cursor_on ? ui.COL_FUJI_WHITE : ui.COL_OLD_WHITE)
+					txt_col := chosen ? col : ((cursor_on || hovered) ? ui.COL_FUJI_WHITE : ui.COL_OLD_WHITE)
 					oy := ly + 2
 					for ln in wlines {
 						ui.draw_text(r, x + pad + 13 + opt_indent, oy, ln, txt_col, .Regular)

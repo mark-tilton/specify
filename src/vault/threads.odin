@@ -1,6 +1,7 @@
 package specify_vault
 
 import "base:runtime"
+import "core:encoding/json"
 import "core:fmt"
 import "core:strings"
 
@@ -90,9 +91,97 @@ Link :: struct {
 	quote:     string, // empty: the whole section
 }
 
+// One selectable option on a question or multi-option suggestion card.
+// An option may carry its own spec edit (quote + replacement) to preview on hover/cursor.
+Card_Option :: struct {
+	label:       string,
+	quote:       string,
+	replacement: string,
+}
+
+// Encodes choice-card options for Card.options. Stores JSON when any option carries
+// a spec edit (or multi-line label), otherwise plain newline-separated labels.
+encode_card_options :: proc(opts: []Card_Option, allocator := context.temp_allocator) -> string {
+	clean := make([dynamic]Card_Option, 0, len(opts), context.temp_allocator)
+	structured := false
+	for o in opts {
+		lbl := strings.trim_space(o.label)
+		if len(lbl) == 0 do continue
+		q := strings.trim_space(o.quote)
+		rep := strings.trim_space(o.replacement)
+		if len(rep) == 0 || rep == q {
+			q = ""
+			rep = ""
+		}
+		if len(q) > 0 || len(rep) > 0 || strings.contains_any(lbl, "\r\n") do structured = true
+		append(&clean, Card_Option{label = lbl, quote = q, replacement = rep})
+	}
+	if len(clean) == 0 do return ""
+	if !structured {
+		sb := strings.builder_make(allocator)
+		for o, i in clean {
+			if i > 0 do strings.write_byte(&sb, '\n')
+			strings.write_string(&sb, o.label)
+		}
+		return strings.to_string(sb)
+	}
+	data, err := json.marshal(clean[:], {}, allocator)
+	if err != nil do return ""
+	return string(data)
+}
+
+// Parses choice-card options from Card.options, accepting either the JSON array
+// written by encode_card_options or legacy newline-separated option labels.
+parse_card_options :: proc(options: string, allocator := context.temp_allocator) -> [dynamic]Card_Option {
+	out := make([dynamic]Card_Option, 0, 4, allocator)
+	trimmed := strings.trim_space(options)
+	if len(trimmed) == 0 do return out
+	if strings.has_prefix(trimmed, "[") {
+		if val, err := json.parse_string(trimmed, allocator = context.temp_allocator); err == .None {
+			if arr, ok := val.(json.Array); ok && len(arr) > 0 {
+				all_objs := true
+				for item in arr {
+					if _, is_obj := item.(json.Object); !is_obj {
+						all_objs = false
+						break
+					}
+				}
+				if all_objs {
+					for item in arr {
+						obj := item.(json.Object)
+						lbl := ""
+						if s, sok := obj["label"].(json.String); sok do lbl = strings.trim_space(s)
+						if len(lbl) == 0 do continue
+						q := ""
+						if s, sok := obj["quote"].(json.String); sok do q = strings.trim_space(s)
+						rep := ""
+						if s, sok := obj["replacement"].(json.String); sok do rep = strings.trim_space(s)
+						if len(rep) == 0 || rep == q {
+							q = ""
+							rep = ""
+						}
+						append(&out, Card_Option{
+							label       = strings.clone(lbl, allocator),
+							quote       = strings.clone(q, allocator),
+							replacement = strings.clone(rep, allocator),
+						})
+					}
+					return out
+				}
+			}
+		}
+	}
+	for line in strings.split_lines(options, context.temp_allocator) {
+		opt := strings.trim_space(line)
+		if len(opt) == 0 do continue
+		append(&out, Card_Option{label = strings.clone(opt, allocator)})
+	}
+	return out
+}
+
 // kind and state:
 //   message                                    — no state; role is human or agent
-//   question                                   — open | answered | dismissed; options are choices, answer is the user's
+//   question                                   — open | answered | dismissed; options are choices (plain lines or JSON Card_Option[]), answer is the user's
 //   edit                                       — pending | accepted | rejected | withdrawn; options is the replacement
 //   move                                       — pending | accepted | rejected | withdrawn
 //   work                                       — follows its job's status
