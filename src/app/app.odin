@@ -813,6 +813,17 @@ card_options :: proc(options: string, allocator := context.temp_allocator) -> [d
 	return out
 }
 
+// Whether a card works like a question (selectable options + context box + stored answer):
+// all questions, and suggestions with two or more options.
+@(private)
+is_choice_card :: proc(c: vault.Card) -> bool {
+	if c.kind == "question" do return true
+	if c.kind == "suggestion" {
+		return len(card_options(c.options, context.temp_allocator)) >= 2
+	}
+	return false
+}
+
 // The card the panel is on, or the first card waiting on the user when the input box is focused.
 @(private)
 focused_card :: proc(app: ^App_State) -> (vault.Card, bool) {
@@ -1086,6 +1097,10 @@ card_yes :: proc(app: ^App_State, cm: vault.Card) -> bool {
 		approve_work(app, cm)
 		return true
 	case "contradiction", "disagreement", "suggestion":
+		if is_choice_card(cm) {
+			set_toast(app, "i to pick an answer, a to type one")
+			return false
+		}
 		vault.set_card_state(app.db, cm.id, "settled")
 		vault.card_settled(app.db, cm)
 		set_toast(app, "settled")
@@ -1115,8 +1130,13 @@ card_no :: proc(app: ^App_State, cm: vault.Card) -> bool {
 		vault.set_card_state(app.db, cm.id, "dismissed")
 		set_toast(app, "question dismissed")
 	case "contradiction", "disagreement", "suggestion":
-		vault.set_card_state(app.db, cm.id, "settled")
-		set_toast(app, "dismissed")
+		if is_choice_card(cm) {
+			vault.set_card_state(app.db, cm.id, "dismissed")
+			set_toast(app, "suggestion dismissed")
+		} else {
+			vault.set_card_state(app.db, cm.id, "settled")
+			set_toast(app, "dismissed")
+		}
 	case:
 		return false
 	}
@@ -1234,11 +1254,11 @@ submit_compose :: proc(app: ^App_State, as_reply: bool) {
 		return
 	}
 	q, has_q := focused_card(app)
-	if !has_q || q.kind != "question" || !card_actionable(v, q) {
+	if !has_q || !is_choice_card(q) || !card_actionable(v, q) {
 		has_q = false
 		if app.cards_for == v.id {
 			for c in app.cards_cache {
-				if c.kind == "question" && card_actionable(v, c) {
+				if is_choice_card(c) && card_actionable(v, c) {
 					q, has_q = c, true
 					break
 				}
@@ -2040,15 +2060,16 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 			case sdl.K_RETURN, sdl.K_KP_ENTER:
 				if shift {
 					append_to_fixed_buf(app.question_ctx_buf[:], &app.question_ctx_len, "\n")
-				} else if cm, ok := focused_card(app); ok && cm.kind == "question" {
+				} else if cm, ok := focused_card(app); ok && is_choice_card(cm) {
 					submit_question_box(app, cm)
 				} else {
 					app.panel_mode = .Sections
 				}
 			}
 		case .In_Section:
+			v, _, has_v := thread_by_id(app, app.selected_thread)
 			cm, has_cm := focused_card(app)
-			if has_cm && cm.kind == "question" && cm.state == "open" {
+			if has_v && has_cm && is_choice_card(cm) && card_actionable(v, cm) {
 				opts := card_options(cm.options, context.temp_allocator)
 				ctx_idx := len(opts)
 				app.question_item_sel = clamp(app.question_item_sel, 0, ctx_idx)
@@ -2105,14 +2126,14 @@ handle_key_down :: proc(app: ^App_State, host: ^shared.Host_API, ke: sdl.Keyboar
 					if app.panel_section_sel != prev do center_highlighted_card(app, host)
 				}
 			case sdl.K_I:
-				if _, _, ok := thread_by_id(app, app.selected_thread); ok {
+				if v, _, ok := thread_by_id(app, app.selected_thread); ok {
 					if app.panel_section_sel == bottom_idx {
 						app.panel_mode = .Bottom_Input
 						app.compose_mode = .Reply
 						app.panel_scroll = 0
 						app.panel_scroll_to_sel = false
 						app.suppress_next_text_input = true
-					} else if c, cok := focused_card(app); cok && c.kind == "question" && c.state == "open" {
+					} else if c, cok := focused_card(app); cok && is_choice_card(c) && card_actionable(v, c) {
 						app.panel_mode = .In_Section
 						app.panel_scroll_to_sel = true
 						opts := card_options(c.options, context.temp_allocator)
@@ -3891,7 +3912,7 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 		lay.body = wrap_input_lines(r, c.body, inner - 18, .Regular)[:]
 		h := m_sm.line_height + m.line_height * f32(max(len(lay.body), 1)) + 14
 		if len(c.quote) > 0 && c.kind != "message" do h += m.line_height + 3
-		interactive := c.kind == "question" && card_actionable(tv, c) && ci == app.panel_section_sel
+		interactive := is_choice_card(c) && card_actionable(tv, c) && ci == app.panel_section_sel
 		switch {
 		case interactive:
 			app.question_card_idx = ci
@@ -3915,7 +3936,7 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 			target := vault.slugify(c.target_page, context.temp_allocator)
 			label := vault.page_exists(app.root, target) ? "existing page" : "new page"
 			for ln in wrap_input_lines(r, fmt.tprintf("→ %s: %s.md", label, target), inner - 24, .Regular) do append(&lay.extra, ln)
-		case c.kind == "question" && len(c.answer) > 0:
+		case is_choice_card(c) && len(c.answer) > 0:
 			for ln in wrap_input_lines(r, fmt.tprintf("» %s", c.answer), inner - 24, .Regular) do append(&lay.extra, ln)
 		case c.kind != "message" && c.kind != "work" && len(c.options) > 0:
 			for o, oi in card_options(c.options, context.temp_allocator) {
@@ -3977,7 +3998,7 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 			line := fmt.tprintf("%s %s · %s", c.kind, card_status(c), first_line(c.body))
 			ui.draw_text(r, sx, y + 3, truncate(line, max(int((x + pad + inner - sx - 4) / max(m.cell_w, 1.0)), 6)), ui.COL_FUJI_GRAY, .Regular)
 			for ln, li in lay.extra {
-				ui.draw_text(r, sx, y + 3 + m.line_height * f32(li + 1), truncate(ln, max(int((x + pad + inner - sx - 4) / max(m.cell_w, 1.0)), 6)), ui.with_alpha(ui.COL_CARP_YELLOW, 0.6), .Regular)
+				ui.draw_text(r, sx, y + 3 + m.line_height * f32(li + 1), truncate(ln, max(int((x + pad + inner - sx - 4) / max(m.cell_w, 1.0)), 6)), ui.with_alpha(col, 0.6), .Regular)
 			}
 			y += card_h + CARD_GAP
 			continue
@@ -4033,12 +4054,12 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 					if cursor_on {
 						ui.draw_rect(r, x + pad + 8, ly, inner - 16, row_h, ui.COL_SUMI5)
 					} else if chosen {
-						ui.draw_rect(r, x + pad + 8, ly, inner - 16, row_h, ui.with_alpha(ui.COL_CARP_YELLOW, 0.14))
+						ui.draw_rect(r, x + pad + 8, ly, inner - 16, row_h, ui.with_alpha(col, 0.14))
 					}
 					marker := chosen ? "●" : "○"
-					marker_col := chosen ? ui.COL_CARP_YELLOW : (cursor_on ? ui.COL_FUJI_WHITE : ui.COL_FUJI_GRAY)
+					marker_col := chosen ? col : (cursor_on ? ui.COL_FUJI_WHITE : ui.COL_FUJI_GRAY)
 					ui.draw_text(r, x + pad + 13, ly + 2, marker, marker_col, .Regular)
-					txt_col := chosen ? ui.COL_CARP_YELLOW : (cursor_on ? ui.COL_FUJI_WHITE : ui.COL_OLD_WHITE)
+					txt_col := chosen ? col : (cursor_on ? ui.COL_FUJI_WHITE : ui.COL_OLD_WHITE)
 					oy := ly + 2
 					for ln in wlines {
 						ui.draw_text(r, x + pad + 13 + opt_indent, oy, ln, txt_col, .Regular)
@@ -4058,7 +4079,7 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 			ctx_w := inner - 20
 			ctx_focused := in_sec && app.question_item_sel == len(lay.opts)
 			ctx_insert := focused && app.panel_mode == .Question_Input
-			ctx_border := ctx_insert ? ui.COL_SPRING_GREEN : (ctx_focused ? ui.COL_CARP_YELLOW : ui.COL_SUMI4)
+			ctx_border := ctx_insert ? ui.COL_SPRING_GREEN : (ctx_focused ? col : ui.COL_SUMI4)
 			ui.draw_box(r, ctx_x, ly, ctx_w, lay.ctx_box_h, ui.COL_SUMI0, ctx_border, 1)
 			cy0 := max(ly, clip_top)
 			cy1 := min(ly + lay.ctx_box_h, list_bottom)
@@ -4167,7 +4188,7 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 				case vault.is_unresolved(c) && !card_actionable(tv, c):
 					hint = "planned for a later round  j/k: cards  r: reply  Esc"
 				case !card_actionable(tv, c):
-				case c.kind == "question":
+				case is_choice_card(c):
 					hint = "i: answer  a: type answer  n: dismiss  r: reply  Esc"
 				case c.kind == "edit":
 					hint = "y: apply  n: reject  r: reply  j/k: cards  Esc"

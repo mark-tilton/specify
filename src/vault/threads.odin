@@ -96,7 +96,7 @@ Link :: struct {
 //   edit                                       — pending | accepted | rejected | withdrawn; options is the replacement
 //   move                                       — pending | accepted | rejected | withdrawn
 //   work                                       — follows its job's status
-//   contradiction | disagreement | suggestion  — open | settled
+//   contradiction | disagreement | suggestion  — open | settled (or answered | dismissed for multi-option suggestions)
 // wave orders the agent's plan; the lowest wave with anything unresolved is current.
 Card :: struct {
 	id:             i64,
@@ -546,7 +546,7 @@ revise_card :: proc(db: ^DB, id: i64, body, quote, options: string, wave := 0) -
 	return true
 }
 
-// Records the user's answer to a question.
+// Records the user's answer to a question or multi-option suggestion.
 answer_question :: proc(db: ^DB, id: i64, answer: string) {
 	c, ok := get_card(db, id, context.temp_allocator)
 	if !ok do return

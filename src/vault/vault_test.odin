@@ -433,3 +433,43 @@ test_cards_resolve_in_waves :: proc(t: ^testing.T) {
 	testing.expect(t, set_thread_status(db, tid, "closed"))
 	testing.expect_value(t, len(list_open_threads(db, "p", context.temp_allocator)), 0)
 }
+
+@(test)
+test_answer_suggestion_with_options :: proc(t: ^testing.T) {
+	root := temp_root(t)
+	defer os.remove_all(root)
+	db, ok := open(state_db_path(root, context.temp_allocator))
+	testing.expect(t, ok)
+	defer close(db)
+
+	tid := open_thread(db, "Layout options", "Clara")
+	sid := add_card(db, Card{
+		thread_id = tid,
+		kind      = "suggestion",
+		author    = "Clara",
+		body      = "How should we present alternatives?",
+		options   = "Option A\nOption B",
+		page      = "p",
+		section   = "S",
+		quote     = "present alternatives",
+		wave      = 1,
+	})
+
+	v, vok := get_thread_view(db, tid, context.temp_allocator)
+	testing.expect(t, vok)
+	testing.expect_value(t, v.needs_you, 1)
+	testing.expect(t, !v.awaiting_agent)
+
+	answer_question(db, sid, "Option B\n\nKeep it compact")
+	c, cok := get_card(db, sid, context.temp_allocator)
+	testing.expect(t, cok)
+	testing.expect_value(t, c.state, "answered")
+	testing.expect_value(t, c.answer, "Option B\n\nKeep it compact")
+	testing.expect(t, !is_unresolved(c))
+	testing.expect(t, !needs_user(c))
+	testing.expect(t, !is_revisable(c))
+
+	v, _ = get_thread_view(db, tid, context.temp_allocator)
+	testing.expect_value(t, v.needs_you, 0)
+	testing.expect(t, v.awaiting_agent)
+}
