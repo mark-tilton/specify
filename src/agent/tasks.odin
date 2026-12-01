@@ -1237,9 +1237,11 @@ apply_reply_result :: proc(p: ^Pool, db: ^vault.DB, cm: vault.Comment, author: s
 }
 
 // Tells the user their reply wasn't processed, so it isn't dropped silently.
+// A call cancelled by a stop or reload leaves the thread waiting for the next agent.
 @(private)
-report_reply_failure :: proc(db: ^vault.DB, cm: vault.Comment, author: string) {
-	vault.add_reply(db, cm.id, author, "agent", "My agent call failed, so I couldn't process your reply. Reply again to retry.")
+report_reply_failure :: proc(slot: ^Agent_Slot, db: ^vault.DB, cm: vault.Comment) {
+	if sync.atomic_load(&slot.stop_flag) do return
+	vault.add_reply(db, cm.id, slot.name, "agent", "My agent call failed, so I couldn't process your reply. Reply again to retry.")
 }
 
 // Whether an agent replied to the thread after the user's last message.
@@ -1304,7 +1306,7 @@ reply_to_comment :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
 
 			obj, ok := ask(slot, db, .Edit_Request, strings.to_string(sb))
 			if !ok {
-				report_reply_failure(db, cm, slot.name)
+				report_reply_failure(slot, db, cm)
 				return true
 			}
 			if !apply_edit_request_result(p, db, cm, slot.name, obj) && !answered_since(db, cm) {
@@ -1339,7 +1341,7 @@ reply_to_comment :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
 
 		obj, ok := ask(slot, db, .Reply, strings.to_string(sb))
 		if !ok {
-			report_reply_failure(db, cm, slot.name)
+			report_reply_failure(slot, db, cm)
 			return true
 		}
 		apply_reply_result(p, db, cm, slot.name, obj)
