@@ -717,9 +717,9 @@ finish_job :: proc(db: ^DB, id: i64, status: string, result: string) {
 	_ = exec_args(db, "UPDATE jobs SET status = ?2, result = ?3, updated_at = ?4 WHERE id = ?1;", id, status, result, now_ms())
 }
 
-// Queues a proposed or failed job against the section's current text.
+// Queues a proposed, failed, or stopped job against the section's current text.
 approve_job :: proc(db: ^DB, id: i64, section_text: string) {
-	_ = exec_args(db, "UPDATE jobs SET status = 'queued', agent = '', result = '', section_text = ?2, updated_at = ?3 WHERE id = ?1 AND status IN ('proposed', 'failed');", id, section_text, now_ms())
+	_ = exec_args(db, "UPDATE jobs SET status = 'queued', agent = '', result = '', section_text = ?2, updated_at = ?3 WHERE id = ?1 AND status IN ('proposed', 'failed', 'stopped');", id, section_text, now_ms())
 }
 
 // Revises a job still waiting for approval.

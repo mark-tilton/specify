@@ -513,3 +513,27 @@ test_disagreement_blocking :: proc(t: ^testing.T) {
 	testing.expect(t, unblocked)
 	testing.expect_value(t, job.id, bug_jid)
 }
+
+@(test)
+test_approve_job_retries_stopped_job :: proc(t: ^testing.T) {
+	root := temp_root(t)
+	defer os.remove_all(root)
+	db, ok := open(state_db_path(root, context.temp_allocator))
+	testing.expect(t, ok)
+	defer close(db)
+
+	jid := enqueue_job(db, "p", "S", "# S\nbody\n", "", "build feature", "/repo")
+	job, claimed := claim_job(db, "Iris", context.temp_allocator)
+	testing.expect(t, claimed)
+	testing.expect_value(t, job.id, jid)
+
+	finish_job(db, jid, "stopped", "stopped by user")
+	_, reclaimed := claim_job(db, "Owen", context.temp_allocator)
+	testing.expect(t, !reclaimed)
+
+	approve_job(db, jid, "# S\nupdated body\n")
+	retried, rok := claim_job(db, "Owen", context.temp_allocator)
+	testing.expect(t, rok)
+	testing.expect_value(t, retried.id, jid)
+	testing.expect_value(t, retried.section_text, "# S\nupdated body\n")
+}

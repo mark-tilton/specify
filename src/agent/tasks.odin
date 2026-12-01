@@ -8,6 +8,7 @@ import "core:path/filepath"
 import "core:slice"
 import "core:strconv"
 import "core:strings"
+import "core:sync"
 
 import vault "specify:vault"
 
@@ -1793,16 +1794,36 @@ job_section_text :: proc(root: string, job: vault.Job, allocator := context.temp
 }
 
 @(private)
+work_agent_summary :: proc(job: vault.Job, title: string, allocator := context.temp_allocator) -> string {
+	s := strings.trim_space(job.summary)
+	if len(s) > 0 do return s
+	return fmt.aprintf("implementing %s", title, allocator = allocator)
+}
+
+@(private)
+stop_or_requeue_job :: proc(slot: ^Work_Slot, db: ^vault.DB, job: vault.Job) -> bool {
+	if sync.atomic_load(&slot.cancel_job) {
+		vault.finish_job(db, job.id, "stopped", "stopped by user")
+		if id := vault.job_thread(db, job.id); id > 0 {
+			vault.add_reply(db, id, slot.name, "agent", "Work stopped by user. Press y to retry.")
+		}
+		return true
+	}
+	vault.finish_job(db, job.id, "queued", "")
+	return false
+}
+
+@(private)
 run_job :: proc(slot: ^Work_Slot, db: ^vault.DB, job: vault.Job) {
 	p := slot.pool
 	title, section_text := job_section_text(p.root, job, context.temp_allocator)
-	set_agent_busy(p, db, slot.name, .Work, "implementing", fmt.tprintf("implementing %s", title), job.page, job.section)
+	set_agent_busy(p, db, slot.name, .Work, "implementing", work_agent_summary(job, title), job.page, job.section)
 	commit_pages(p, fmt.tprintf("%s: %s", title, job.section))
 
 	is_specify := job.target_repo == p.repo_root
 	wt, branch, wt_err, cancelled, resumed, wt_ok := create_work_worktree(job.target_repo, slot.name, fmt.tprintf("job%d", job.id), &slot.stop_flag)
 	if cancelled {
-		vault.finish_job(db, job.id, "queued", "")
+		stop_or_requeue_job(slot, db, job)
 		return
 	}
 	if !wt_ok {
@@ -1817,8 +1838,7 @@ run_job :: proc(slot: ^Work_Slot, db: ^vault.DB, job: vault.Job) {
 	if resumed {
 		conflicts, ic, iok := integrate_target(wt, job.target_repo, fmt.tprintf("Job %d: earlier attempt", job.id), &slot.stop_flag)
 		if ic {
-			preserve = true
-			vault.finish_job(db, job.id, "queued", "")
+			preserve = !stop_or_requeue_job(slot, db, job)
 			return
 		}
 		if !iok {
@@ -1882,7 +1902,7 @@ run_job :: proc(slot: ^Work_Slot, db: ^vault.DB, job: vault.Job) {
 	status := run_cancelled ? "cancelled" : (ran && code == 0 ? "ok" : "error")
 	record_invocation_usage(db, provider, model, slot.name, "work", out, dur, status)
 	if run_cancelled {
-		vault.finish_job(db, job.id, "queued", "")
+		stop_or_requeue_job(slot, db, job)
 		return
 	}
 	if !ran || code != 0 {
@@ -1910,8 +1930,7 @@ run_job :: proc(slot: ^Work_Slot, db: ^vault.DB, job: vault.Job) {
 		switch result {
 		case .Landed:
 		case .Cancelled:
-			preserve = true
-			vault.finish_job(db, job.id, "queued", "")
+			preserve = !stop_or_requeue_job(slot, db, job)
 			return
 		case .Failed:
 			preserve = true
@@ -1925,7 +1944,7 @@ run_job :: proc(slot: ^Work_Slot, db: ^vault.DB, job: vault.Job) {
 			}
 			if ok, why := integrate_and_fix(slot, db, job, wt, msg, result, detail); !ok {
 				if why == "cancelled" {
-					vault.finish_job(db, job.id, "queued", "")
+					preserve = !stop_or_requeue_job(slot, db, job)
 				} else {
 					fail_job(db, job, slot.name, fmt.tprintf("%s; branch `%s` kept", why, branch))
 				}
@@ -2045,7 +2064,9 @@ propose_request_statement_edit :: proc(slot: ^Work_Slot, db: ^vault.DB, job: vau
 @(private)
 integrate_and_fix :: proc(slot: ^Work_Slot, db: ^vault.DB, job: vault.Job, wt, msg: string, result: Land_Result, detail: string) -> (ok: bool, why: string) {
 	p := slot.pool
-	set_agent_busy(p, db, slot.name, .Work, "integrating", fmt.tprintf("integrating job %d with newer code", job.id), job.page, job.section)
+	summary := strings.trim_space(job.summary)
+	status := len(summary) > 0 ? fmt.tprintf("integrating: %s", summary) : fmt.tprintf("integrating job %d with newer code", job.id)
+	set_agent_busy(p, db, slot.name, .Work, "integrating", status, job.page, job.section)
 	conflicts, cancelled, iok := integrate_target(wt, job.target_repo, msg, &slot.stop_flag)
 	if cancelled do return false, "cancelled"
 	if !iok do return false, "couldn't merge the latest code into the branch"

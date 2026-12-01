@@ -60,13 +60,14 @@ Work_State :: enum {
 }
 
 Work_Slot :: struct {
-	pool:      ^Pool,
-	name:      string,
-	state:     Work_State,
-	stop_flag: bool,
-	done:      bool,
-	th:        ^thread.Thread,
-	job:       vault.Job,
+	pool:       ^Pool,
+	name:       string,
+	state:      Work_State,
+	stop_flag:  bool,
+	cancel_job: bool,
+	done:       bool,
+	th:         ^thread.Thread,
+	job:        vault.Job,
 }
 
 Pool :: struct {
@@ -79,6 +80,7 @@ Pool :: struct {
 	backends:      [Agent_Role]Role_Backend,
 	slots:         [MAX_AGENTS]Agent_Slot,
 	work_slots:    [dynamic]^Work_Slot,
+	work_paused:   bool,
 	count:         int,
 	tmp_seq:       int,
 
@@ -189,6 +191,9 @@ pool_start :: proc(p: ^Pool, root: string, shader_dir: string) {
 		if s, found := vault.kv_get(db, "agents", context.temp_allocator); found {
 			count, _ = strconv.parse_int(s)
 		}
+		if s, found := vault.kv_get(db, "work_paused", context.temp_allocator); found {
+			p.work_paused = s == "1" || s == "true"
+		}
 		vault.close(db)
 	}
 	ensure_pages_repo(p)
@@ -211,6 +216,50 @@ pool_count :: proc(p: ^Pool) -> int {
 	sync.mutex_lock(&p.mu)
 	defer sync.mutex_unlock(&p.mu)
 	return p.count
+}
+
+pool_work_paused :: proc(p: ^Pool) -> bool {
+	sync.mutex_lock(&p.mu)
+	defer sync.mutex_unlock(&p.mu)
+	return p.work_paused
+}
+
+pool_set_work_paused :: proc(p: ^Pool, paused: bool, persist := true) {
+	sync.mutex_lock(&p.mu)
+	p.work_paused = paused
+	if paused {
+		for slot in p.work_slots {
+			if slot.state == .Running || slot.state == .Reserved {
+				sync.atomic_store(&slot.stop_flag, true)
+			}
+		}
+	}
+	sync.mutex_unlock(&p.mu)
+	reap_finished_workers(p)
+	if persist && len(p.db_path) > 0 {
+		if db, ok := vault.open(p.db_path); ok {
+			vault.kv_set(db, "work_paused", paused ? "1" : "0")
+			vault.close(db)
+		}
+	}
+	push_ui_wakeup()
+}
+
+pool_stop_work_agent :: proc(p: ^Pool, name: string) -> bool {
+	found := false
+	sync.mutex_lock(&p.mu)
+	for slot in p.work_slots {
+		if slot.name == name && (slot.state == .Running || slot.state == .Reserved) {
+			sync.atomic_store(&slot.cancel_job, true)
+			sync.atomic_store(&slot.stop_flag, true)
+			found = true
+			break
+		}
+	}
+	sync.mutex_unlock(&p.mu)
+	reap_finished_workers(p)
+	if found do push_ui_wakeup()
+	return found
 }
 
 pool_scale :: proc(p: ^Pool, new_count: int, persist := true) {
@@ -447,7 +496,7 @@ spawn_next_job :: proc(p: ^Pool, db: ^vault.DB) -> bool {
 
 	slot: ^Work_Slot
 	sync.mutex_lock(&p.mu)
-	if p.count > 0 {
+	if p.count > 0 && !p.work_paused {
 		slot = new(Work_Slot)
 		slot.pool = p
 		slot.name = next_work_name_locked(p)
@@ -467,10 +516,16 @@ spawn_next_job :: proc(p: ^Pool, db: ^vault.DB) -> bool {
 	}
 
 	sync.mutex_lock(&p.mu)
-	if p.count == 0 {
+	cancelled_job := sync.atomic_load(&slot.cancel_job)
+	stopped := sync.atomic_load(&slot.stop_flag)
+	if p.count == 0 || p.work_paused || stopped {
 		remove_work_slot_locked(p, slot)
 		sync.mutex_unlock(&p.mu)
-		vault.finish_job(db, job.id, "queued", "")
+		if cancelled_job {
+			vault.finish_job(db, job.id, "stopped", "stopped by user")
+		} else {
+			vault.finish_job(db, job.id, "queued", "")
+		}
 		free_job(job)
 		destroy_work_slot(slot)
 		return false

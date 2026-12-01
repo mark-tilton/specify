@@ -238,7 +238,15 @@ App_State :: struct {
 	comment_cards:            [dynamic]Comment_Card_Hit,
 	btn_agent_minus:          [4]f32,
 	btn_agent_plus:           [4]f32,
+	btn_work_pause:           [4]f32,
+	work_stop_btns:           [dynamic]Work_Stop_Hit,
 	btn_usage:                [4]f32,
+}
+
+Work_Stop_Hit :: struct {
+	name:     [64]u8,
+	name_len: int,
+	rect:     [4]f32,
 }
 
 // ============================================================================
@@ -314,6 +322,7 @@ app_shutdown :: proc "c" (state: rawptr, host: ^shared.Host_API, for_reload: boo
 	delete(app.global_search_docs)
 	delete(app.global_search_matches)
 	delete(app.page_rows)
+	delete(app.work_stop_btns)
 	delete(app.comment_cards)
 	delete(app.vis_card_hits)
 	delete(app.video_controls)
@@ -1041,7 +1050,7 @@ submit_answer :: proc(app: ^App_State, cm: vault.Comment, raw_answer: string) {
 @(private)
 approve_work :: proc(app: ^App_State, cm: vault.Comment) {
 	if cm.kind != "work" || cm.job_id == 0 do return
-	if cm.job_status != "proposed" && cm.job_status != "failed" {
+	if cm.job_status != "proposed" && cm.job_status != "failed" && cm.job_status != "stopped" {
 		set_toast(app, vault.is_locked(cm) ? "already being worked on" : "nothing to approve")
 		return
 	}
@@ -1050,7 +1059,7 @@ approve_work :: proc(app: ^App_State, cm: vault.Comment) {
 	si := vault.find_section(secs[:], cm.section)
 	if si < 0 do return
 	vault.approve_job(app.db, cm.job_id, text[secs[si].start:secs[si].end])
-	set_toast(app, cm.job_status == "failed" ? "work retried" : "work approved")
+	set_toast(app, cm.job_status == "proposed" ? "work approved" : "work retried")
 }
 
 @(private)
@@ -1364,6 +1373,21 @@ app_event :: proc "c" (state: rawptr, host: ^shared.Host_API, event: ^sdl.Event)
 			if point_in_rect(mx, my, app.btn_agent_plus) {
 				agent.pool_scale(&app.pool, agent.pool_count(&app.pool) + 1)
 				return
+			}
+			if point_in_rect(mx, my, app.btn_work_pause) {
+				paused := !agent.pool_work_paused(&app.pool)
+				agent.pool_set_work_paused(&app.pool, paused)
+				set_toast(app, paused ? "work agents paused" : "work agents resumed")
+				return
+			}
+			for &hit in app.work_stop_btns {
+				if point_in_rect(mx, my, hit.rect) {
+					name := string(hit.name[:hit.name_len])
+					if agent.pool_stop_work_agent(&app.pool, name) {
+						set_toast(app, fmt.tprintf("stopping %s", name))
+					}
+					return
+				}
 			}
 			if point_in_rect(mx, my, app.btn_usage) {
 				app.usage_open = !app.usage_open
@@ -3006,6 +3030,49 @@ render_explorer_agent :: proc(r: ^ui.Renderer, w: f32, y: ^f32, ag: vault.Agent_
 }
 
 @(private)
+render_explorer_work_agent :: proc(app: ^App_State, r: ^ui.Renderer, w: f32, y: ^f32, ag: vault.Agent_Record) {
+	m_sm := r.atlas.metrics[.Small]
+	col := agent_state_color(ag.state)
+	ui.draw_text(r, 12, y^, ag.state == "idle" ? "○" : "●", col, .Small)
+	ui.draw_text(r, 24, y^, ag.name, ag.state == "idle" ? ui.COL_OLD_WHITE : ui.COL_FUJI_WHITE, .Small)
+
+	stop_label := "Stop"
+	sw := ui.measure_text(r, stop_label, .Small) + 10
+	sh := m_sm.line_height + 2
+	stop_rect := [4]f32{w - sw - 12, y^ - 1, sw, sh}
+	ui.draw_box(r, stop_rect.x, stop_rect.y, stop_rect.z, stop_rect.w, ui.COL_SUMI1, ui.COL_SUMI6, 1)
+	ui.draw_text(r, stop_rect.x + 5, y^, stop_label, ui.COL_PEACH_RED, .Small)
+
+	hit: Work_Stop_Hit
+	hit.rect = stop_rect
+	n := min(len(ag.name), len(hit.name))
+	copy(hit.name[:n], ag.name[:n])
+	hit.name_len = n
+	append(&app.work_stop_btns, hit)
+
+	badge := agent_model_badge(ag.model)
+	badge_x := stop_rect.x - ui.measure_text(r, badge, .Small) - 6
+	if badge_x > 24 + ui.measure_text(r, ag.name, .Small) + 6 {
+		ui.draw_text(r, badge_x, y^, badge, ui.COL_FUJI_GRAY, .Small)
+	}
+	y^ += m_sm.line_height + 1
+
+	feature := strings.trim_space(ag.status)
+	if len(feature) == 0 {
+		for job in app.jobs_cache {
+			if job.status == "running" && job.agent == ag.name && len(strings.trim_space(job.summary)) > 0 {
+				feature = strings.trim_space(job.summary)
+				break
+			}
+		}
+	}
+	if len(feature) > 0 {
+		y^ += draw_wrapped_small(r, 24, y^, w - 36, feature, col, max_lines = 3)
+	}
+	y^ += 3
+}
+
+@(private)
 render_explorer :: proc(app: ^App_State, r: ^ui.Renderer, h: f32) {
 	w := ui.EXPLORER_W
 	focused := app.focus == .Explorer
@@ -3016,6 +3083,7 @@ render_explorer :: proc(app: ^App_State, r: ^ui.Renderer, h: f32) {
 	m_sm := r.atlas.metrics[.Small]
 	m_reg := r.atlas.metrics[.Regular]
 	clear(&app.page_rows)
+	clear(&app.work_stop_btns)
 	y := f32(14)
 
 	n := agent.pool_count(&app.pool)
@@ -3043,15 +3111,24 @@ render_explorer :: proc(app: ^App_State, r: ^ui.Renderer, h: f32) {
 		if ag.role == "work" do work_n += 1
 	}
 	y += 6
+	work_paused := agent.pool_work_paused(&app.pool)
 	ui.draw_text(r, 12, y, fmt.tprintf("WORK AGENTS (%d)", work_n), ui.COL_FUJI_GRAY, .Small)
+	pause_label := work_paused ? "Resume" : "Pause"
+	pw := ui.measure_text(r, pause_label, .Small) + 12
+	app.btn_work_pause = {w - pw - 12, y - 1, pw, bh}
+	pause_bg := work_paused ? ui.COL_SUMI3 : ui.COL_SUMI1
+	pause_border := work_paused ? ui.COL_CARP_YELLOW : ui.COL_SUMI6
+	pause_fg := work_paused ? ui.COL_CARP_YELLOW : ui.COL_OLD_WHITE
+	ui.draw_box(r, app.btn_work_pause.x, app.btn_work_pause.y, app.btn_work_pause.z, app.btn_work_pause.w, pause_bg, pause_border, 1)
+	ui.draw_text(r, app.btn_work_pause.x + 6, y, pause_label, pause_fg, .Small)
 	y += m_sm.line_height + 6
 	if work_n == 0 {
-		ui.draw_text(r, 12, y, "none running", ui.COL_FUJI_GRAY, .Small)
+		ui.draw_text(r, 12, y, work_paused ? "paused" : "none running", work_paused ? ui.COL_CARP_YELLOW : ui.COL_FUJI_GRAY, .Small)
 		y += m_sm.line_height + 2
 	} else {
 		for ag in app.agents_cache {
 			if ag.role == "work" {
-				render_explorer_agent(r, w, &y, ag)
+				render_explorer_work_agent(app, r, w, &y, ag)
 			}
 		}
 	}
@@ -3121,6 +3198,7 @@ render_explorer :: proc(app: ^App_State, r: ^ui.Renderer, h: f32) {
 			case "running": col = ui.COL_SURIMI_ORANGE
 			case "landed":  col = ui.COL_SPRING_GREEN
 			case "failed":  col = ui.COL_PEACH_RED
+			case "stopped": col = ui.COL_FUJI_GRAY
 			}
 			label := len(job.section) > 0 ? job.section : job.page
 			if i := strings.last_index(label, " > "); i >= 0 do label = label[i + 3:]
@@ -3184,7 +3262,7 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 			hint = "j/k  y/1-9 apply  n/x dismiss  a edit  r reply  Esc"
 		} else if ok && vault.is_locked(sel_cm) {
 			hint = "j/k  r reply  Esc  (being worked on)"
-		} else if ok && sel_cm.kind == "work" && sel_cm.job_status == "failed" {
+		} else if ok && sel_cm.kind == "work" && (sel_cm.job_status == "failed" || sel_cm.job_status == "stopped") {
 			hint = "j/k  y retry  n/x drop  r reply  Esc"
 		} else if ok && sel_cm.kind == "work" {
 			hint = "j/k  y approve work  n/x deny  r reply  Esc"
@@ -3281,6 +3359,7 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 		case "queued":   header = fmt.tprintf("%s · queued", header)
 		case "running":  header = fmt.tprintf("%s · in progress", header)
 		case "failed":   header = fmt.tprintf("%s · failed", header)
+		case "stopped":  header = fmt.tprintf("%s · stopped", header)
 		}
 		ui.draw_text(r, x + pad + 9, y + 5, header, col, .Small)
 		au := cm.author
