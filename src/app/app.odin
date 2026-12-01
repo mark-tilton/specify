@@ -2819,6 +2819,22 @@ render_vis_cards :: proc(app: ^App_State, r: ^ui.Renderer, px, py, pw, ph: f32) 
 }
 
 @(private)
+render_explorer_agent :: proc(r: ^ui.Renderer, w: f32, y: ^f32, ag: vault.Agent_Record) {
+	m_sm := r.atlas.metrics[.Small]
+	col := agent_state_color(ag.state)
+	ui.draw_text(r, 12, y^, ag.state == "idle" ? "○" : "●", col, .Small)
+	ui.draw_text(r, 24, y^, ag.name, ag.state == "idle" ? ui.COL_OLD_WHITE : ui.COL_FUJI_WHITE, .Small)
+	badge := agent_model_badge(ag.model)
+	ui.draw_text(r, w - ui.measure_text(r, badge, .Small) - 12, y^, badge, ui.COL_FUJI_GRAY, .Small)
+	y^ += m_sm.line_height
+	if ag.state != "idle" && len(ag.status) > 0 {
+		ui.draw_text(r, 24, y^, truncate(ag.status, 28), col, .Small)
+		y^ += m_sm.line_height
+	}
+	y^ += 2
+}
+
+@(private)
 render_explorer :: proc(app: ^App_State, r: ^ui.Renderer, h: f32) {
 	w := ui.EXPLORER_W
 	focused := app.focus == .Explorer
@@ -2832,7 +2848,7 @@ render_explorer :: proc(app: ^App_State, r: ^ui.Renderer, h: f32) {
 	y := f32(14)
 
 	n := agent.pool_count(&app.pool)
-	ui.draw_text(r, 12, y, fmt.tprintf("AGENTS (%d)", n), ui.COL_FUJI_GRAY, .Small)
+	ui.draw_text(r, 12, y, fmt.tprintf("SPEC AGENTS (%d)", n), ui.COL_FUJI_GRAY, .Small)
 	bh := m_sm.line_height + 2
 	app.btn_agent_minus = {w - 52, y - 1, 18, bh}
 	app.btn_agent_plus = {w - 30, y - 1, 18, bh}
@@ -2846,17 +2862,27 @@ render_explorer :: proc(app: ^App_State, r: ^ui.Renderer, h: f32) {
 		y += m_sm.line_height + 2
 	}
 	for ag in app.agents_cache {
-		col := agent_state_color(ag.state)
-		ui.draw_text(r, 12, y, ag.state == "idle" ? "○" : "●", col, .Small)
-		ui.draw_text(r, 24, y, ag.name, ag.state == "idle" ? ui.COL_OLD_WHITE : ui.COL_FUJI_WHITE, .Small)
-		badge := agent_model_badge(ag.model)
-		ui.draw_text(r, w - ui.measure_text(r, badge, .Small) - 12, y, badge, ui.COL_FUJI_GRAY, .Small)
-		y += m_sm.line_height
-		if ag.state != "idle" && len(ag.status) > 0 {
-			ui.draw_text(r, 24, y, truncate(ag.status, 28), col, .Small)
-			y += m_sm.line_height
+		if ag.role == "review" {
+			render_explorer_agent(r, w, &y, ag)
 		}
-		y += 2
+	}
+
+	work_n := 0
+	for ag in app.agents_cache {
+		if ag.role == "work" do work_n += 1
+	}
+	y += 6
+	ui.draw_text(r, 12, y, fmt.tprintf("WORK AGENTS (%d)", work_n), ui.COL_FUJI_GRAY, .Small)
+	y += m_sm.line_height + 6
+	if work_n == 0 {
+		ui.draw_text(r, 12, y, "none running", ui.COL_FUJI_GRAY, .Small)
+		y += m_sm.line_height + 2
+	} else {
+		for ag in app.agents_cache {
+			if ag.role == "work" {
+				render_explorer_agent(r, w, &y, ag)
+			}
+		}
 	}
 	y += 4
 	uw := ui.measure_text(r, "Usage", .Small) + 14
