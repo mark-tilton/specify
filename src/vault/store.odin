@@ -340,6 +340,10 @@ kv_set :: proc(db: ^DB, key: string, val: string) {
 	_ = exec_args(db, "INSERT INTO kv (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value;", key, val)
 }
 
+kv_delete :: proc(db: ^DB, key: string) {
+	_ = exec_args(db, "DELETE FROM kv WHERE key = ?1;", key)
+}
+
 // --- claims (short-lived task ownership between agent threads) ---
 
 try_claim :: proc(db: ^DB, key: string, owner: string) -> bool {

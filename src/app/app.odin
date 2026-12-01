@@ -312,6 +312,12 @@ app_init :: proc "c" (host: ^shared.Host_API) -> rawptr {
 		free(app)
 		return nil
 	}
+	if saved_font, has_font := vault.kv_get(app.db, FONT_SIZE_KV_KEY, context.temp_allocator); has_font {
+		if px, parsed := strconv.parse_f32(saved_font); parsed && px > 0 {
+			_ = ui.atlas_set_base_size(&app.renderer.atlas, px, host.dpi_scale)
+			app.font_size_custom = true
+		}
+	}
 	_ = virtual.arena_init_growing(&app.cache_arena)
 	_ = virtual.arena_init_growing(&app.vis_arena)
 	_ = virtual.arena_init_growing(&app.global_search_arena)
@@ -1642,10 +1648,17 @@ set_mode :: proc(app: ^App_State, mode: editor.Vim_Mode) {
 	agent.pool_set_editing(&app.pool, app.buf.slug, mode == .Insert)
 }
 
+FONT_SIZE_KV_KEY :: "font_size_px"
+
 @(private)
 set_font_size :: proc(app: ^App_State, host: ^shared.Host_API, px: f32, custom := true) {
 	actual := ui.atlas_set_base_size(&app.renderer.atlas, px, host.dpi_scale)
 	app.font_size_custom = custom
+	if custom {
+		vault.kv_set(app.db, FONT_SIZE_KV_KEY, fmt.tprintf("%g", actual))
+	} else {
+		vault.kv_delete(app.db, FONT_SIZE_KV_KEY)
+	}
 	app.buf.layout_width = -1
 	app.vis_width = -1
 	set_toast(app, fmt.tprintf("font size: %dpx", int(math.round(actual))))

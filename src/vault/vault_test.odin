@@ -179,6 +179,9 @@ test_store :: proc(t: ^testing.T) {
 	val, kok := kv_get(db, "k", context.temp_allocator)
 	testing.expect(t, kok)
 	testing.expect_value(t, val, "v")
+	kv_delete(db, "k")
+	_, kok2 := kv_get(db, "k", context.temp_allocator)
+	testing.expect(t, !kok2)
 }
 
 @(test)
