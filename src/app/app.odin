@@ -100,6 +100,10 @@ Anchor :: struct {
 PAGE_CARD_GAP_TOP    :: f32(8)
 PAGE_CARD_GAP_BOTTOM :: f32(8)
 
+PANEL_MIN_W        :: f32(220.0)
+PANEL_MIN_EDITOR_W :: f32(200.0)
+PANEL_RESIZE_HIT   :: f32(5.0)
+
 Active_Diff_Preview :: struct {
 	comment_id:        i64,
 	kind:              string,
@@ -123,6 +127,7 @@ Session_Snapshot :: struct {
 	scroll_y:         f32    `json:"scroll_y"`,
 	explorer_open:    bool   `json:"explorer_open"`,
 	panel_open:       bool   `json:"panel_open"`,
+	panel_w:          f32    `json:"panel_w"`,
 	selected_comment: i64    `json:"selected_comment"`,
 	font_size_px:     f32    `json:"font_size_px"`,
 	compose_text:     string `json:"compose_text"`,
@@ -181,6 +186,10 @@ App_State :: struct {
 	explorer_open:            bool,
 	explorer_sel:             int,
 	panel_open:               bool,
+	panel_w:                  f32,
+	panel_resizing:           bool,
+	panel_resize_hover:       bool,
+	cursor_resize_ew:         ^sdl.Cursor,
 	help_open:                bool,
 	usage_open:               bool,
 	cmd_open:                 bool,
@@ -258,6 +267,8 @@ app_init :: proc "c" (host: ^shared.Host_API) -> rawptr {
 	_ = virtual.arena_init_growing(&app.cache_arena)
 	_ = virtual.arena_init_growing(&app.vis_arena)
 	_ = virtual.arena_init_growing(&app.global_search_arena)
+	app.panel_w = ui.AUX_W
+	app.cursor_resize_ew = sdl.CreateSystemCursor(.EW_RESIZE)
 
 	agent.pool_start(&app.pool, app.root, shared.get_fixed_str(host.shader_dir[:], host.shader_dir_len))
 	refresh_caches(app)
@@ -273,6 +284,7 @@ app_init :: proc "c" (host: ^shared.Host_API) -> rawptr {
 		app.buf.scroll_y = snap.scroll_y
 		app.explorer_open = snap.explorer_open
 		app.panel_open = snap.panel_open
+		if snap.panel_w > 0 do app.panel_w = snap.panel_w
 		app.selected_comment = snap.selected_comment
 		shared.set_fixed_str(app.compose_buf[:], &app.compose_len, snap.compose_text)
 		if snap.font_size_px > 0 do _ = ui.atlas_set_base_size(&app.renderer.atlas, snap.font_size_px, host.dpi_scale)
@@ -292,6 +304,8 @@ app_shutdown :: proc "c" (state: rawptr, host: ^shared.Host_API, for_reload: boo
 	app := cast(^App_State)state
 	save_page(app)
 	if for_reload do save_reload_snapshot(app, host)
+	stop_panel_resize(app)
+	if app.cursor_resize_ew != nil do sdl.DestroyCursor(app.cursor_resize_ew)
 	agent.pool_stop(&app.pool)
 	video_manager_destroy(&app.videos)
 	editor.buffer_destroy(&app.buf)
@@ -323,6 +337,7 @@ save_reload_snapshot :: proc(app: ^App_State, host: ^shared.Host_API) {
 		scroll_y         = app.buf.scroll_y,
 		explorer_open    = app.explorer_open,
 		panel_open       = app.panel_open,
+		panel_w          = app.panel_w,
 		selected_comment = app.selected_comment,
 		font_size_px     = app.renderer.atlas.base_px,
 		compose_text     = shared.get_fixed_str(app.compose_buf[:], app.compose_len),
@@ -1188,10 +1203,56 @@ set_font_size :: proc(app: ^App_State, host: ^shared.Host_API, px: f32) {
 }
 
 @(private)
+panel_width_bounds :: proc(app: ^App_State, host: ^shared.Host_API) -> (min_w, max_w: f32) {
+	left := app.explorer_open ? ui.EXPLORER_W : 0
+	max_w = max(host.logical_w - left - PANEL_MIN_EDITOR_W, 120.0)
+	min_w = min(PANEL_MIN_W, max_w)
+	return min_w, max_w
+}
+
+@(private)
+effective_panel_width :: proc(app: ^App_State, host: ^shared.Host_API) -> f32 {
+	w := app.panel_w > 0 ? app.panel_w : ui.AUX_W
+	min_w, max_w := panel_width_bounds(app, host)
+	return clamp(w, min_w, max_w)
+}
+
+@(private)
+any_modal_open :: proc(app: ^App_State) -> bool {
+	return app.picker_open || app.global_search_open || app.cmd_open || app.search_open || app.capture_open || app.usage_open || app.help_open
+}
+
+@(private)
+point_on_panel_divider :: proc(app: ^App_State, host: ^shared.Host_API, mx, my: f32) -> bool {
+	if !app.panel_open || any_modal_open(app) do return false
+	panel_h := max(host.logical_h - ui.STATUS_BAR_H, 100)
+	if my < 0 || my >= panel_h do return false
+	panel_x := host.logical_w - effective_panel_width(app, host)
+	return math.abs(mx - panel_x) <= PANEL_RESIZE_HIT
+}
+
+@(private)
+update_resize_cursor :: proc(app: ^App_State) {
+	if app.panel_resizing || app.panel_resize_hover {
+		if app.cursor_resize_ew != nil do _ = sdl.SetCursor(app.cursor_resize_ew)
+	} else {
+		if def := sdl.GetDefaultCursor(); def != nil do _ = sdl.SetCursor(def)
+	}
+}
+
+@(private)
+stop_panel_resize :: proc(app: ^App_State) {
+	if !app.panel_resizing && !app.panel_resize_hover do return
+	app.panel_resizing = false
+	app.panel_resize_hover = false
+	update_resize_cursor(app)
+}
+
+@(private)
 editor_pane_bounds :: proc(app: ^App_State, host: ^shared.Host_API) -> (x, y, w, h: f32) {
 	x = app.explorer_open ? ui.EXPLORER_W : 0
-	right := app.panel_open ? ui.AUX_W : 0
-	return x, 0, max(host.logical_w - x - right, 200), max(host.logical_h - ui.STATUS_BAR_H, 100)
+	right := app.panel_open ? effective_panel_width(app, host) : 0
+	return x, 0, max(host.logical_w - x - right, PANEL_MIN_EDITOR_W), max(host.logical_h - ui.STATUS_BAR_H, 100)
 }
 
 @(export)
@@ -1213,6 +1274,50 @@ app_event :: proc "c" (state: rawptr, host: ^shared.Host_API, event: ^sdl.Event)
 		app.buf.layout_width = -1
 		host.needs_redraw = true
 
+	case .WINDOW_MOUSE_LEAVE:
+		if !app.panel_resizing && app.panel_resize_hover {
+			app.panel_resize_hover = false
+			update_resize_cursor(app)
+			host.needs_redraw = true
+		}
+
+	case .WINDOW_FOCUS_LOST:
+		if app.panel_resizing || app.panel_resize_hover {
+			stop_panel_resize(app)
+			host.needs_redraw = true
+		}
+
+	case .MOUSE_MOTION:
+		mx, my := event.motion.x, event.motion.y
+		if app.panel_resizing {
+			if !app.panel_open {
+				stop_panel_resize(app)
+				host.needs_redraw = true
+				return
+			}
+			min_w, max_w := panel_width_bounds(app, host)
+			new_w := clamp(host.logical_w - mx, min_w, max_w)
+			if new_w != app.panel_w {
+				app.panel_w = new_w
+				host.needs_redraw = true
+			}
+		} else {
+			hover := point_on_panel_divider(app, host, mx, my)
+			if hover != app.panel_resize_hover {
+				app.panel_resize_hover = hover
+				update_resize_cursor(app)
+				host.needs_redraw = true
+			}
+		}
+
+	case .MOUSE_BUTTON_UP:
+		if event.button.button == 1 && app.panel_resizing {
+			app.panel_resizing = false
+			app.panel_resize_hover = point_on_panel_divider(app, host, event.button.x, event.button.y)
+			update_resize_cursor(app)
+			host.needs_redraw = true
+		}
+
 	case .MOUSE_WHEEL:
 		app.leap_active = false
 		mods := sdl.GetModState()
@@ -1227,7 +1332,7 @@ app_event :: proc "c" (state: rawptr, host: ^shared.Host_API, event: ^sdl.Event)
 			return
 		}
 		_, _, _, ph := editor_pane_bounds(app, host)
-		if app.panel_open && event.wheel.mouse_x >= host.logical_w - ui.AUX_W {
+		if app.panel_open && event.wheel.mouse_x >= host.logical_w - effective_panel_width(app, host) {
 			app.panel_scroll = max(app.panel_scroll - event.wheel.y * 42.0, 0)
 		} else {
 			app.buf.scroll_y = clamp(app.buf.scroll_y - event.wheel.y * 48.0, 0, max(app.buf.total_height - ph, 0))
@@ -1245,6 +1350,12 @@ app_event :: proc "c" (state: rawptr, host: ^shared.Host_API, event: ^sdl.Event)
 		if event.button.button != 1 do return
 		mx, my := event.button.x, event.button.y
 		host.needs_redraw = true
+		if point_on_panel_divider(app, host, mx, my) {
+			app.panel_resizing = true
+			app.panel_resize_hover = true
+			update_resize_cursor(app)
+			return
+		}
 		if app.explorer_open && mx < ui.EXPLORER_W {
 			if point_in_rect(mx, my, app.btn_agent_minus) {
 				agent.pool_scale(&app.pool, agent.pool_count(&app.pool) - 1)
@@ -1272,7 +1383,7 @@ app_event :: proc "c" (state: rawptr, host: ^shared.Host_API, event: ^sdl.Event)
 			app.focus = .Explorer
 			return
 		}
-		if app.panel_open && mx >= host.logical_w - ui.AUX_W {
+		if app.panel_open && mx >= host.logical_w - effective_panel_width(app, host) {
 			if app.buf.mode != .Normal do set_mode(app, .Normal)
 			app.focus = .Panel
 			for card in app.comment_cards {
@@ -1971,6 +2082,7 @@ handle_pending :: proc(app: ^App_State, host: ^shared.Host_API, pk: Pending_Key,
 				app.focus = .Panel
 			} else {
 				app.panel_open = false
+				stop_panel_resize(app)
 				app.focus = .Editor
 			}
 		case sdl.K_C:
@@ -3039,20 +3151,25 @@ truncate :: proc(s: string, max_runes: int) -> string {
 
 @(private)
 render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h: f32, secs: []vault.Section, anchors: []Anchor) {
-	w := ui.AUX_W
+	w := effective_panel_width(app, host)
 	x := host.logical_w - w
 	m := r.atlas.metrics[.Small]
 	pad := f32(10)
 	inner := w - pad * 2
+	max_chars := max(int(inner / max(m.cell_w, 1.0)), 8)
 	focused := app.focus == .Panel || app.focus == .Compose
 	ui.draw_rect(r, x, 0, w, h, ui.COL_SUMI0)
-	ui.draw_rect(r, x, 0, 1, h, focused ? ui.COL_SPRING_BLUE : ui.COL_SUMI4)
+	if app.panel_resizing || app.panel_resize_hover {
+		ui.draw_rect(r, x - 1, 0, 3, h, ui.COL_CRYSTAL_BLUE)
+	} else {
+		ui.draw_rect(r, x, 0, 1, h, focused ? ui.COL_SPRING_BLUE : ui.COL_SUMI4)
+	}
 	ui.push_clip(r, x + 1, 0, w - 1, h)
 	defer ui.pop_clip(r)
 
 	sec, has_sec := cursor_section(app, secs)
 	title := has_sec && len(sec.key) > 0 ? sec.key : app.buf.slug
-	ui.draw_text(r, x + pad, 7, truncate(fmt.tprintf("THREADS · %s", title), 44), focused ? ui.COL_SPRING_BLUE : ui.COL_CRYSTAL_BLUE, .Small)
+	ui.draw_text(r, x + pad, 7, truncate(fmt.tprintf("THREADS · %s", title), max_chars), focused ? ui.COL_SPRING_BLUE : ui.COL_CRYSTAL_BLUE, .Small)
 	ui.draw_rect(r, x + 1, 28, w - 1, 1, ui.COL_SUMI4)
 
 	hint := ""
@@ -3170,7 +3287,8 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 		ui.draw_text(r, x + pad + inner - ui.measure_text(r, au, .Small) - 6, y + 5, au, ui.COL_FUJI_GRAY, .Small)
 		ly := y + 7 + m.line_height
 		if selected && len(cm.quote) > 0 {
-			ui.draw_text(r, x + pad + 9, ly, truncate(fmt.tprintf("“%s”", cm.quote), 44), ui.with_alpha(col, 0.8), .Small)
+			quote_chars := max(int((inner - 18) / max(m.cell_w, 1.0)), 8)
+			ui.draw_text(r, x + pad + 9, ly, truncate(fmt.tprintf("“%s”", cm.quote), quote_chars), ui.with_alpha(col, 0.8), .Small)
 			ly += m.line_height + 2
 		}
 		for i in 0 ..< shown {
@@ -3214,7 +3332,7 @@ render_panel :: proc(app: ^App_State, r: ^ui.Renderer, host: ^shared.Host_API, h
 		if app.compose_mode == .Answer {
 			label = "Your answer (agent drafts an edit request; number picks an option)"
 		}
-		ui.draw_text(r, x + pad, by, truncate(label, 52), ui.COL_SPRING_GREEN, .Small)
+		ui.draw_text(r, x + pad, by, truncate(label, max_chars), ui.COL_SPRING_GREEN, .Small)
 		ui.draw_box(r, x + pad, by + m.line_height + 4, inner, compose_h - m.line_height - 8, ui.COL_SUMI1, ui.COL_SPRING_GREEN, 1)
 		txt := shared.get_fixed_str(app.compose_buf[:], app.compose_len)
 		lines := wrap_input_lines(r, txt, inner - 14, .Small)
