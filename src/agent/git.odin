@@ -256,7 +256,35 @@ land_work_worktree :: proc(pool: ^Pool, agent_name: string, stop_flag: ^bool, ta
 			return .Build_Failed, build_err
 		}
 	}
+	push_origin(target_repo, agent_name, stop_flag)
 	return .Landed, ""
+}
+
+// Pushes HEAD to `origin` when the repo has an `origin` remote configured.
+// Push failures are logged and do not undo an already-landed commit.
+@(private)
+push_origin :: proc(target_repo, agent_name: string, stop_flag: ^bool) {
+	url_out, _, url_code, url_cancelled, url_ok := run_cmd_cancelable(
+		target_repo,
+		stop_flag,
+		[]string{"git", "remote", "get-url", "origin"},
+		context.temp_allocator,
+	)
+	if url_cancelled || !url_ok || url_code != 0 || len(strings.trim_space(url_out)) == 0 {
+		return
+	}
+	p_out, p_err, p_code, p_cancelled, p_ok := run_cmd_cancelable(
+		target_repo,
+		stop_flag,
+		[]string{"git", "push", "origin", "HEAD"},
+		context.temp_allocator,
+	)
+	if p_cancelled do return
+	if !p_ok || p_code != 0 {
+		msg := strings.trim_space(p_err)
+		if len(msg) == 0 do msg = strings.trim_space(p_out)
+		log_agent_error(agent_name, fmt.tprintf("git push origin HEAD failed in %s: %s", target_repo, msg))
+	}
 }
 
 // Rebuilds shaders (when they changed since `pre_head`) and the app, which the host hot-reloads.
