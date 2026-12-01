@@ -353,6 +353,15 @@ test_edit_request_schema_and_apply :: proc(t: ^testing.T) {
 	testing.expect_value(t, after_empty.kind, "question")
 	testing.expect(t, !after_empty.awaiting_agent)
 
+	// An answer that asks something back gets a reply instead of an edit.
+	_ = vault.add_reply(db, qid, "You", "answer", "What is the question here?")
+	back, _ := json.parse_string(`{"kind": "keep", "quote": "", "replacement": "", "summary": "", "reply": "Whether to confirm before deleting."}`, allocator = context.temp_allocator)
+	testing.expect(t, !apply_edit_request_result(&p, db, cm, "Nadia", back.(json.Object)))
+	testing.expect(t, answered_since(db, cm))
+	after_back, _ := vault.get_comment(db, qid, context.temp_allocator)
+	testing.expect_value(t, after_back.kind, "question")
+	testing.expect(t, !after_back.awaiting_agent)
+
 	// An edit that rewrites text another thread is about folds that thread in.
 	res, _ := json.parse_string(`{"quote": "An old sentence here. Another line.", "replacement": "A confirmed sentence. Another line.", "summary": "Add y/n confirmation"}`, allocator = context.temp_allocator)
 	testing.expect(t, apply_edit_request_result(&p, db, cm, "Nadia", res.(json.Object)))

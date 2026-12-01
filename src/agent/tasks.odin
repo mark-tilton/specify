@@ -93,14 +93,15 @@ SCHEMA_JSON := [Schema]string{
 }`,
 	.Edit_Request = `{
   "type": "object", "additionalProperties": false,
-  "required": ["kind", "quote", "replacement", "summary", "options", "target_repo"],
+  "required": ["kind", "quote", "replacement", "summary", "options", "target_repo", "reply"],
   "properties": {
     "kind": { "type": "string", "enum": ["keep", "grammar", "structure", "suggestion", "note", "question", "answer", "edit", "duplicate", "contradiction", "disagreement", "work"] },
     "quote": { "type": "string" },
     "replacement": { "type": "string" },
     "summary": { "type": "string" },
     "options": { "type": "array", "items": { "type": "string" } },
-    "target_repo": { "type": "string" }
+    "target_repo": { "type": "string" },
+    "reply": { "type": "string" }
   }
 }`,
 	.Answer = `{
@@ -447,6 +448,9 @@ apply_threads :: proc(db: ^vault.DB, root, slug, sec_key, worked_text, target_re
 			cur, cur_ok := vault.get_comment(db, id, context.temp_allocator)
 			if !cur_ok || cur.page != slug || cur.section != sec_key {
 				conflict = .Closed
+			} else if cur.awaiting_agent {
+				conflict = .Locked
+				other = cur
 			} else {
 				if cur.kind == "work" do t.job_id = cur.job_id
 				conflict, other = vault.update_thread(db, text, secs[:], id, t, context.temp_allocator)
@@ -519,6 +523,8 @@ write_page_threads :: proc(sb: ^strings.Builder, db: ^vault.DB, slug, sec_key: s
 		fmt.sbprintf(sb, ": %s\n", cm.body)
 		if vault.is_locked(cm) {
 			strings.write_string(sb, "  - locked: being implemented now\n")
+		} else if cm.awaiting_agent {
+			strings.write_string(sb, "  - locked: another agent is answering the user's reply\n")
 		} else if cm.job_status == "failed" {
 			strings.write_string(sb, "  - its work failed; the user can retry it\n")
 		} else if cm.job_status == "proposed" {
@@ -820,7 +826,8 @@ reclassify_thread :: proc(
 			}
 			return true, false
 		case .Overlap:
-			if !fold_overlaps {
+			// A thread another agent is answering isn't folded away under it.
+			if !fold_overlaps || other.awaiting_agent {
 				if t.quote != cm.quote {
 					t.quote = cm.quote
 					continue
@@ -848,14 +855,17 @@ reclassify_thread :: proc(
 apply_edit_request_result :: proc(p: ^Pool, db: ^vault.DB, cm: vault.Comment, author: string, obj: json.Object) -> bool {
 	raw_kind := json_str(obj, "kind")
 	kind := len(raw_kind) > 0 && raw_kind != "keep" ? raw_kind : "edit"
+	quote := strings.trim_space(json_str(obj, "quote"))
+	replacement := strings.trim_space(json_str(obj, "replacement"))
+	summary := strings.trim_space(json_str(obj, "summary"))
+	if reply := json_str(obj, "reply"); len(reply) > 0 && kind == "edit" && len(replacement) == 0 {
+		vault.add_reply(db, cm.id, author, "agent", reply)
+		return false
+	}
 	if !is_valid_reclassify_kind(kind) {
 		vault.set_comment_awaiting(db, cm.id, false)
 		return false
 	}
-
-	quote := strings.trim_space(json_str(obj, "quote"))
-	replacement := strings.trim_space(json_str(obj, "replacement"))
-	summary := strings.trim_space(json_str(obj, "summary"))
 
 	if kind == "edit" {
 		if len(replacement) == 0 {
@@ -958,11 +968,25 @@ apply_reply_result :: proc(p: ^Pool, db: ^vault.DB, cm: vault.Comment, author: s
 	}
 }
 
+// Tells the user their reply wasn't processed, so it isn't dropped silently.
+@(private)
+report_reply_failure :: proc(db: ^vault.DB, cm: vault.Comment, author: string) {
+	vault.add_reply(db, cm.id, author, "agent", "My agent call failed, so I couldn't process your reply. Reply again to retry.")
+}
+
+// Whether an agent replied to the thread after the user's last message.
+@(private)
+answered_since :: proc(db: ^vault.DB, cm: vault.Comment) -> bool {
+	replies := vault.list_replies(db, cm.id, context.temp_allocator)
+	return len(replies) > 0 && replies[len(replies) - 1].role == "agent"
+}
+
 reply_to_comment :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
 	p := slot.pool
 	for cm in vault.list_comments_awaiting_agent(db, context.temp_allocator) {
-		if !lock_page(db, cm.page, slot.name) do continue
-		defer unlock_page(db, cm.page)
+		claim := fmt.tprintf("thread:%d", cm.id)
+		if !vault.try_claim(db, claim, slot.name) do continue
+		defer vault.release_claim(db, claim)
 
 		text, _ := vault.read_page(p.root, cm.page, context.temp_allocator)
 		secs := vault.parse_sections(text, context.temp_allocator)
@@ -986,6 +1010,7 @@ reply_to_comment :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
 				"(`grammar`, `structure`, `suggestion`, `note`, `question`, `answer`, `edit`, `duplicate`, `contradiction`, `disagreement`, or `work`):\n" +
 				"- For `work`: put a one-line summary of the code change in `summary`, set `target_repo` to the absolute git repo path, and leave `replacement` empty.\n" +
 				"- For other non-`edit` kinds: put the updated thread body in `summary`, any choices or suggested replacements in `options`, and leave `replacement` and `target_repo` empty.\n" +
+				"If the answer doesn't settle anything yet (for example the user asks you something back), set `kind` to \"keep\", leave `replacement` empty and answer them in `reply`.\n" +
 				"- Leave unused string fields as \"\" and unused array fields as [].\n\n")
 			fmt.sbprintf(&sb, "## Page `%s` — section \"%s\"\n\n%s\n\n", page_ref(p, cm.page), cm.section, sec_text)
 			fmt.sbprintf(&sb, "## Comment (%s) on \"%s\"\n\n%s\n", cm.kind, cm.quote, cm.body)
@@ -1011,10 +1036,12 @@ reply_to_comment :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
 
 			obj, ok := ask(slot, db, .Edit_Request, strings.to_string(sb))
 			if !ok {
-				vault.set_comment_awaiting(db, cm.id, false)
+				report_reply_failure(db, cm, slot.name)
 				return true
 			}
-			_ = apply_edit_request_result(p, db, cm, slot.name, obj)
+			if !apply_edit_request_result(p, db, cm, slot.name, obj) && !answered_since(db, cm) {
+				vault.add_reply(db, cm.id, slot.name, "agent", "I couldn't turn that into an edit. Could you say what the page should say?")
+			}
 			return true
 		}
 
@@ -1044,7 +1071,7 @@ reply_to_comment :: proc(slot: ^Agent_Slot, db: ^vault.DB) -> bool {
 
 		obj, ok := ask(slot, db, .Reply, strings.to_string(sb))
 		if !ok {
-			vault.set_comment_awaiting(db, cm.id, false)
+			report_reply_failure(db, cm, slot.name)
 			return true
 		}
 		apply_reply_result(p, db, cm, slot.name, obj)
